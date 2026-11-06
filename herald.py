@@ -1,0 +1,7178 @@
+#!/usr/bin/env python3
+"""
+Herald - Telegram advertising bot
+=================================
+
+Posts your ads in groups that exist for advertising, on a schedule that looks
+like a person rather than a cron job. Tracks which groups are actually alive,
+leaves the ones that are not, and bridges direct messages to your team.
+
+This is a SEPARATE program from Radar and must run on a SEPARATE account with
+its own session file. Radar's account is read-only and must stay that way.
+
+    python herald.py setup       first login, creates the session
+    python herald.py run         start posting
+    python herald.py groups      list groups and their activity
+    python herald.py texts       list ad texts
+
+Everything else is driven from the bot's private chat (admins only):
+
+    /texts /addtext /deltext     manage ad texts
+    /join <link>                 queue a group to join
+    /groups /leave <id>          manage groups
+    /peak                        best hours to post
+    /stats                       how it is going
+    /pause /resume               stop or start posting
+    /now                         post once immediately (test)
+
+Direct messages to the account appear in the admin's chat. Reply to one and
+the reply is delivered to that person.
+
+Layout
+------
+    1. CONFIG        .env handling
+    2. STORAGE       SQLite
+    3. SCHEDULING    when to post, which group, which text
+    4. POSTER        the Telethon account that sends
+    5. CONTROL       the control bot for your team (Telethon, bot session)
+    6. CLI
+"""
+
+from __future__ import annotations
+
+from telethon.errors.rpcbaseerrors import ForbiddenError
+import argparse
+import asyncio
+import gc
+import pathlib
+import html
+import logging
+import os
+import random
+import re
+import sqlite3
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+try:
+    from telethon import Button, TelegramClient, events, functions
+    from telethon import utils as tg_utils
+    from telethon.errors import (
+        ChannelPrivateError,
+        ChannelsTooMuchError,
+        MessageNotModifiedError,
+        PasswordHashInvalidError,
+        PhoneCodeExpiredError,
+        PhoneCodeInvalidError,
+        PhoneNumberBannedError,
+        PhoneNumberFloodError,
+        PhoneNumberInvalidError,
+        SessionPasswordNeededError,
+        ChatAdminRequiredError,
+        ChatWriteForbiddenError,
+        FloodWaitError,
+        InviteHashExpiredError,
+        InviteRequestSentError,
+        SlowModeWaitError,
+        UserAlreadyParticipantError,
+        UserBannedInChannelError,
+    )
+    from telethon.tl import types as tl_types
+    from telethon.tl.types import Channel, Chat, User
+
+    TELEGRAM_READY = True
+except ImportError:  # pragma: no cover
+
+    class _Missing:
+        pass
+
+    TELEGRAM_READY = False
+    Button = TelegramClient = events = functions = tg_utils = tl_types = _Missing
+    Channel = Chat = User = MessageNotModifiedError = _Missing
+    ChannelPrivateError = ChatAdminRequiredError = ChatWriteForbiddenError = _Missing
+    FloodWaitError = InviteHashExpiredError = InviteRequestSentError = _Missing
+    SlowModeWaitError = UserAlreadyParticipantError = UserBannedInChannelError = _Missing
+    ChannelsTooMuchError = PasswordHashInvalidError = PhoneCodeExpiredError = _Missing
+    PhoneCodeInvalidError = PhoneNumberBannedError = PhoneNumberFloodError = _Missing
+    PhoneNumberInvalidError = SessionPasswordNeededError = _Missing
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_ADMIN_IDS = "508156801"
+log = logging.getLogger("herald")
+
+
+# ---------------------------------------------------------------------------
+# Lead radar v2
+#
+# Every message gets two independent scores: how much it reads like someone
+# ASKING for a VPN, and how much it reads like someone SELLING one. A message
+# is reported only when it is about VPNs, carries a real request, and does not
+# look like an ad. Message metadata (forwarded, buttons, links, posted as a
+# channel) is the strongest seller signal and is checked first.
+# ---------------------------------------------------------------------------
+
+LEAD_RULESET_VERSION = "v2"
+LEAD_REPORT_MIN = 60  # score needed to send a report
+
+PERSIAN_TRANSLATION = str.maketrans({
+    "ي": "ی", "ى": "ی", "ئ": "ی", "ك": "ک", "ۀ": "ه", "ة": "ه", "ؤ": "و", "إ": "ا",
+    "أ": "ا", "ٱ": "ا", "آ": "ا",
+    "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4", "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+    "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4", "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+    "؟": "?", "،": ",",
+})
+_EMOJI_RE = re.compile(
+    "[\U0001F300-\U0001FAFF☀-➿⬀-⯿\U0001F000-\U0001F2FF‼-㊙]"
+)
+
+
+def normalize_lead_text(value: str) -> str:
+    value = (value or "").translate(PERSIAN_TRANSLATION).lower()
+    value = re.sub(r"[ً-ٰٟـ]", "", value)  # harakat, tatweel
+    value = value.replace("‌", "").replace("‍", "").replace("‏", "")
+    value = re.sub(r"(.)\1{2,}", r"\1\1", value)  # "سلاااام" -> "سلاام"
+    value = re.sub(r"[^\w\s@.+:/?$%-]", " ", value, flags=re.UNICODE)
+    value = re.sub(r"\bمی\s+(?=[آ-ی])", "می", value)  # "می خوام" -> "میخوام"
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _rx(*parts: str) -> re.Pattern:
+    return re.compile("|".join(f"(?:{p})" for p in parts), re.I)
+
+
+# -- what the message is about ----------------------------------------------
+
+VPN_RE = _rx(
+    r"\bvpn", r"وی\s?پی\s?ان", r"ویپیان", r"فیلتر\s?شکن", r"ضد\s?فیلتر", r"\bv2ray", r"\bv2rayng",
+    r"وی\s?تو\s?ری", r"\bv2\b", r"کانفیگ", r"کانفیک", r"\bconfig", r"پرو?کسی", r"پراکسی", r"\bproxy",
+    r"وا?یرگارد", r"wire\s?guard", r"open\s?vpn", r"\bvless", r"\bvmess", r"\btrojan", r"تروجان",
+    r"shadow\s?socks", r"شادو\s?ساکس", r"\boutline", r"اوت\s?لاین", r"hiddify", r"هیدیفای",
+    r"napster", r"ناپستر", r"psiphon", r"سایفون", r"express\s?vpn", r"اکسپرس", r"nord\s?vpn",
+    r"\bnekobox", r"\bstreisand", r"ای\s?پی\s?ثابت", r"\bip\s?ثابت", r"\bsocks5?\b", r"ساکس",
+)
+# proxy requests get their own category so they can be switched off
+PROXY_RE = _rx(r"پرو?کسی", r"پراکسی", r"\bproxy", r"\bproxies", r"\bmtproto", r"\bsocks5?\b", r"\bپروکسی\s?تلگرام")
+# "کانفیگ" of a router or a game is not a VPN
+NOT_VPN_CONFIG_RE = _rx(r"کانفیگ\s+(?:مودم|روتر|سرور\s+ماینکرفت|بازی|گرافیک|کالاف|پابجی)", r"config\s+(?:modem|router)")
+
+# other products sold in the same groups - not our lead
+OTHER_PRODUCT_RE = _rx(
+    r"اکانت\s+(?:اینستا|تلگرام|پریمیوم|پرمیوم|نتفلیکس|اسپاتیفای|پابجی|کالاف|فری\s?فایر|کلش|چت\s?جی\s?پی\s?تی|جی\s?پی\s?تی|جمنای|یوتیوب|تیک\s?تاک|اپل|گوگل|استیم|پلی\s?استیشن)",
+    r"(?:تلگرام|تل)\s+(?:پریمیوم|پرمیوم)", r"\bpremium\b", r"پریمیوم", r"پرمیوم", r"استارز", r"\bstars\b",
+    r"chat\s?gpt", r"\bgpt", r"سیم\s?کارت", r"\bشارژ\s+(?:ایرانسل|همراه|رایتل|سیم)", r"مودم", r"روتر",
+    r"گیفت\s?کارت", r"gift\s?card", r"ممبر", r"فالوور", r"فالور", r"\bلایک", r"\bویو\b", r"\bسین\b",
+    r"سرور\s+مجازی", r"\bvps\b", r"وی\s?پی\s?اس", r"هاست", r"دامنه", r"ماینکرفت", r"\bسی\s?پی\b", r"یوسی",
+)
+
+# -- someone asking for one --------------------------------------------------
+
+BUY_STRONG_RE = _rx(
+    # "does anyone have / sell ..."
+    r"(?:کسی|کی|هرکی|هر\s?کس|یکی|کسایی)\b(?:\s+\S+){0,8}?\s+(?:داره|دارن|نداره|ندارن|داشته\s?باشه|سراغ\s?داره|میشناسه|بفروشه|بفروشن|میفروشه|میفروشن)\b",
+    r"سراغ\s?(?:دارین|دارید|داری|داره|دارن)\b", r"\b(?:ندارین|ندارید|نداری)\s*\?",
+    r"(?:کسی|کی)\s+(?:هست|هستش|اینجا\s+هست)\b(?:\s+\S+){0,5}?\s+(?:بفروشه|داشته\s?باشه|داره)",
+    r"(?:فروشنده|فروشنده\s?ی|فروشنده\s?ها)\b(?:\s+\S+){0,4}?\s*(?:کسی|هست|سراغ|معرفی|میشناس|خوب|معتبر\s+(?:معرفی|سراغ|کسی))",
+    r"(?:کسی|کی)\b(?:\s+\S+){0,3}?\s+فروشنده",
+    # first person: I want / need / am looking for
+    r"\bمیخوام\b", r"\bمیخام\b", r"\bمیخواستم\b", r"\bمیخاستم\b", r"\bمیخواهم\b", r"\bلازم\s?دارم",
+    r"\bنیاز\s?دارم", r"\bنیاز\s+به\b(?:\s+\S+){0,5}?\s+دارم", r"\bاحتیاج\s+به\b(?:\s+\S+){0,5}?\s+دارم", r"\bنیازمندم", r"\bاحتیاج\s?دارم", r"\bلازمم\s?(?:میشه|شده)", r"\bلازمه\s*\?", r"\bلازممه\b", r"\bلازمم\b",
+    r"دنبال\b(?:\s+\S+){0,5}?\s+(?:هستم|میگردم|بودم|میگشتم)",
+    r"\bخریدارم", r"\bخریدار\s+(?:هستم|vpn|وی|فیلتر|کانفیگ|هستیم)", r"\bبخرم\b", r"\bمیخرم\b", r"\bبخریم\b",
+    r"\bمیخریم\b", r"\bتهیه\s+کنم",
+    # asking for a recommendation
+    r"معرفی\s?(?:کنید|کنین|کن|بفرمایید|میکنید)", r"پیشنهاد\s?(?:بدید|بدین|بده|میدید|میدین|میکنید|میکنین|دارید)",
+    r"(?:چی|کدوم|کدام|کدومش|کدومشون)\s+(?:خوبه|بهتره|بهترینه|پیشنهاد)", r"بهترین\b(?:\s+\S+){0,3}?\s+(?:چیه|کدومه|کدامه)", r"\b(?:چی|کدوم|کدام)\s+(?:هست|هستش|است)\s*\?", r"\bچیه\s*\?",
+    r"(?:از\s+)?کجا\b(?:\s+\S+){0,5}?\s+(?:بخرم|بگیرم|بخریم|خرید|بخریم|تهیه|پیدا\s+کنم|گرفت)\b", r"(?:چجوری|چطوری|چطور)\s+(?:بخرم|بگیرم|تهیه)",
+    # asking the price (a seller states it instead)
+    r"(?:قیمت|قیمتش|قیمتاش|هزینه)\b(?:\s+\S+){0,3}?\s*(?:چنده|چند|چقدره|چقده|چقد|چطوره)", r"(?:چند|چقدر)\s+(?:میدی|میدین|میدید|میفروشی|میفروشید|حساب\s?میکنی)",
+    r"\b(?:چنده|چقدره|چقده)\s*\?", r"\bچند\s*\?", r"\bچند\s+(?:در\s?میاد|میشه|میفته|حساب\s?میکنید)",
+    # give me one / do you have one
+    r"(?:یه|یک|یکی)\b(?:\s+\S+){0,5}?\s+(?:بده|بدید|بدین|بفرسته|بفرستید|بفرستین|بدن)\b",
+    r"(?:یکی|کسی|یه\s+نفر)\b(?:\s+\S+){0,6}?\s+(?:بگه|بگید|بگین|راهنمایی\s?کنه|کمک\s?کنه)\b", r"\bبدید\s+تست\s+کنم",
+    r"(?:میشه|میتونی|میتونید|میتونین)\b(?:\s+\S+){0,6}?\s+(?:بدی|بدید|بدین|بفرستی|بفرستید)",
+    r"\b(?:داری|دارید|دارین)\s*\?", r"\b(?:داره|دارن)\s*\?",
+    # Finglish
+    r"\b(?:kasi|ki|hark[iy]|yeki)\b(?:\s+\S+){0,6}?\s+(?:dare|daran|nadare|dari|darid|darin|befroshe)\b",
+    r"\b(?:mikham|mikhastam|mikhaam|mikhasam|lazem\s?daram|niaz\s?daram|lazemam|bekharam|mikharam|kharidaram)\b",
+    r"\b(?:moarefi|mo3refi)\s?(?:kon|konid|konin)\b", r"\bpishnahad\s?(?:bedid|bedin|bede)\b", r"\bgheymat(?:esh)?\s+(?:chande|chand|cheghadre)\b",
+    r"\b(?:dari|darid|darin|dare)\s*\?",
+    # English
+    r"\bneed\s+(?:a\s+|some\s+)?(?:\w+\s+)?(?:vpn|proxy|config|v2ray)", r"\blooking\s+for\s+(?:a\s+|some\s+)?(?:\w+\s+)?(?:vpn|proxy|config|seller)",
+    r"\bany(?:one|body)?\s+(?:has|have|got|sell|selling)\b", r"\bany\b(?:\s+\w+){0,2}\s+(?:sellers?|vendors?)\b", r"\bsuggest", r"\bwhere\s+(?:can\s+i|to|do\s+i)\s+(?:buy|get)",
+    r"\brecommend\s+(?:a\s+|me\s+)?(?:good\s+)?(?:vpn|proxy)", r"\bwant\s+to\s+buy", r"\bi\s+want\s+(?:a\s+)?(?:vpn|proxy)",
+)
+# "what works right now?" - the most common way people ask in these groups
+WORKS_Q_RE = _rx(
+    r"(?:چی|چه|کدوم|کدام)\b(?:\s+\S+){0,5}?\s+(?:وصله|وصل\s?میشه|وصل\s?هست|کار\s?میکنه|جواب\s?میده)\b",
+    r"با\s+(?:چی|چه|کدوم|کدام)\b(?:\s+\S+){0,4}?\s*(?:وصل|میاید|میاین|اومدید|اومدین|وصلید|وصلین|وصلی|انلاینید|انلاین)",
+    r"\bwhat\s+(?:vpn\s+)?(?:works|is\s+working)",
+    r"\b(?:chi|kodom)\b(?:\s+\S+){0,2}?\s+(?:vasle|vasl\s?mishe|kar\s?mikone)\b", r"\bba\s+(?:chi|kodom)\s+(?:vasl|vasli|vaslid|vaslin|miayd|miain)\b",
+)
+# something does not connect: a lead only together with a question or a VPN word
+PAIN_RE = _rx(
+    r"وصل\s?نمیشه", r"وصل\s?نمیشم", r"وصل\s?نمیشن", r"وصل\s?نشد", r"کانکت\s?نمیشه", r"کار\s?نمیکنه", r"کار\s?نمیکنن",
+    r"قطع\s?(?:شده|شدن|میشه|میشن|کرده)", r"\bقطعه\b", r"اتصال\s?(?:ندارم|نداره|نمیده)", r"باز\s?نمیشه", r"بالا\s?نمیاد",
+    r"لود\s?نمیشه", r"پینگ\s?بالا", r"خیلی\s+(?:کنده|ضعیفه)", r"\bnot\s+(?:working|connecting)", r"\bcan.?t\s+connect", r"\bdoesn.?t\s+work",
+)
+APP_BLOCKED_RE = _rx(
+    r"(?:اینستا|اینستاگرام|یوتیوب|واتساپ|توییتر|تویتر|ایکس|تلگرام|تلگرامم|اینستام|دیسکورد|chatgpt|جی\s?پی\s?تی)\b(?:\s+\S+){0,2}?\s*(?:باز\s?نمیشه|وصل\s?نمیشه|بالا\s?نمیاد|لود\s?نمیشه|کار\s?نمیکنه)",
+)
+BUY_FIRST_RE = _rx(
+    r"\b(?:mikham|mikhastam|lazem\s?daram|niaz\s?daram|bekharam|mikharam|kharidaram)\b", r"\bلازمم(?:ه)?\b",
+    r"\bمیخوام\b", r"\bمیخام\b", r"\bمیخواستم\b", r"\bمیخاستم\b", r"\bلازم\s?دارم", r"\bنیاز\s?دارم",
+    r"\bنیاز\s+به\b(?:\s+\S+){0,5}?\s+دارم", r"\bخریدارم", r"\bبخرم\b", r"\bمیخرم\b",
+    r"دنبال\b(?:\s+\S+){0,5}?\s+(?:هستم|میگردم|بودم)", r"\bi\s+(?:need|want)\b",
+)
+# a budget ("up to 200 toman") is a buyer talking about price
+BUDGET_RE = _rx(r"(?:تا|زیر|حداکثر|نهایتا|بودجه\w*|بودجم)\s+\d[\d,.]*\s*(?:تومان|تومن|هزار|ت\b|k\b|دلار)")
+# phrases removed before the opposite side is scored, so that "I need" is not
+# read as a seller's "I have" and "do you need?" is not read as "do you have?"
+SELLERISH_NEED_RE = _rx(r"(?:نیاز|لازم|احتیاج)(?:\s+به\b(?:\s+\S+){0,5}?)?\s+(?:دارید|دارین|داری|دارن|داره)\b")
+BUYERISH_RE = _rx(
+    r"(?:نیاز|لازم|احتیاج)(?:\s+به\b(?:\s+\S+){0,5}?)?\s+دارم\b", r"\bمشکل\s+دارم", r"\bسوال\s+دارم", r"\bقصد\b(?:\s+\S+){0,3}?\s+دارم",
+    r"فروشنده\b(?:\s+\S+){0,4}?\s*(?:کسی|هست|سراغ|معرفی|میشناس)", r"(?:کسی|کی)\b(?:\s+\S+){0,3}?\s+فروشنده",
+)
+FREE_RE = _rx(r"رایگان", r"مجانی", r"\bفری\b", r"\bfree\b")
+QUESTION_RE = _rx(r"\?", r"\bایا\b", r"\bکسی\b", r"\bچطور", r"\bچجوری", r"\bکجا\b", r"\bچی\b", r"\bکدوم")
+
+# -- someone selling ----------------------------------------------------------
+
+SELL_STRONG_RE = _rx(
+    r"\bمیفروشم", r"\bمیفروشیم", r"\bبه\s+فروش\s+(?:میرسد|میرسه)", r"\bفروش\b(?!\s?نده)", r"\bفروشی\b", r"\bفروشگاه",
+    r"\bداریم\b", r"\bموجوده\b", r"\bموجود\s+(?:است|هست|شد)", r"\bارائه\b", r"\bعرضه\b",
+    r"تست\s+رایگان", r"تست\s+(?:بگیرید|بگیرین|داریم|میدیم)", r"\bنمایندگی", r"\bعمده\b", r"همکار\s?(?:فروش|عزیز|گرامی)",
+    r"(?:جهت|برای)\s+(?:خرید|سفارش|تهیه|دریافت|تست)", r"ثبت\s+سفارش", r"\bسفارش\s+(?:بدید|بدین|دهید)", r"\bسفارشات",
+    r"خرید\s+(?:اسان|سریع|امن|مطمئن|از\s+(?:ربات|طریق|ما|کانال|ایدی))", r"از\s+ما\s+(?:بخرید|بگیرید|تهیه)", r"\bبخرید\b",
+    r"تحویل\s+(?:فوری|اتوماتیک|انی|سریع|انلاین)", r"\bضمانت", r"\bتضمین", r"\bگارانتی", r"بازگشت\s+وجه",
+    r"پشتیبانی\s+(?:24|۲۴|شبانه|دائمی|کامل)", r"\bتخفیف", r"\bجشنواره", r"\bحراج", r"فروش\s+ویژه",
+    r"(?:نیاز|احتیاج|لازم)\s+(?:دارید|دارین|داری)\s*\??", r"\bمیخوای\b", r"\bمیخواید\b", r"\bمیخواین\b", r"\bمیخاین\b", r"\bمیخاید\b",
+    r"\bخواستی\b", r"\bخواستید\b", r"\bخواستین\b",
+    r"(?:کسی|هرکی|هر\s?کس|هر\s?کسی|کیا|کسایی|کسانی)\b(?:\s+\S+){0,6}?\s+(?:میخواد|میخاد|میخوان|لازم\s?(?:داره|دارن)|نیاز\s?(?:داره|دارن)|خواست|خواستن|میخواست)\b",
+    r"(?:نیاز|لازم|احتیاج)(?:\s+به\b(?:\s+\S+){0,5}?)?\s+(?:دارید|دارین|داری)\b",
+    r"(?:بیاید|بیاین|بیان|بیا|تشریف\s+بیارید|مراجعه\s+کنید)\s+(?:پیوی|پی\s?وی|دایرکت|خصوصی|کانال)", r"(?:پیوی|پی\s?وی)\s+(?:بیاید|بیاین|بیان|بیا)",
+    r"\bما\s+(?:اینجاییم|هستیم|در\s+خدمتیم)", r"در\s+خدمت(?:یم|تون|تونیم)",
+    r"\b(?:mifrosham|mifroshim|darim|forosh|foroosh)\b", r"\b(?:mikhay|mikhaid|mikhayn|niaz\s?dari|lazem\s?dari)\b", r"\bsell(?:ing)?\b", r"\bfor\s+sale\b", r"\bdm\s+(?:me|to|for)\b", r"\bcheap\b", r"\bbest\s+price", r"\bdiscount",
+    r"(?:کانال|گروه)\s+ما\b", r"(?:عضو|جوین)\s+(?:شید|بشید|شوید)", r"\bسرویس\s?(?:های|ها)?\s+ما\b", r"با\s+ما\s+(?:همراه|متصل|وصل)",
+    r"\bدارم\b(?!\s*(?:مشکل|میگردم|میخرم))",
+)
+SELL_WEAK_RE = _rx(
+    r"پر\s?سرعت", r"بدون\s+قطعی", r"قطعی\s+(?:نداره|ندارد|نداریم)", r"نامحدود", r"\bحجمی\b", r"کاربره\b", r"\bاختصاصی",
+    r"مناسب\s?ترین", r"بهترین\s+قیمت", r"قیمت\s+(?:مناسب|عالی|استثنایی|باورنکردنی)", r"\bارزان", r"\bارزون", r"\bاقتصادی",
+    r"\bکیفیت\s+(?:عالی|بالا)", r"همه\s+(?:اپراتورها|اپراتور)", r"تمامی\s+(?:اپراتورها|اپراتور)", r"\bپشتیبانی",
+    r"\bپیوی\b", r"\bپی\s?وی\b", r"\bدایرکت", r"\bpv\b", r"\bdm\b", r"\bتماس\b", r"\bایدی\b",
+)
+PRICE_RE = _rx(
+    r"\d[\d,.]*\s*(?:تومان|تومن|تومنی|هزار|هزارتومان|ت\b|k\b|کا\b|دلار|\$|usdt|تتر|ترون)",
+    r"(?:تومان|تومن)\s*\d",
+)
+PLAN_RE = _rx(r"\d+\s*(?:گیگ|گیگابایت|gb\b|ماهه|روزه|کاربره|کاربر\b|user)", r"(?:یک|دو|سه|شش)\s+(?:ماهه|کاربره)")
+LINK_RE = _rx(r"t\.me/", r"telegram\.me/", r"https?://", r"www\.")
+MENTION_RE = re.compile(r"@[a-z][a-z0-9_]{3,}", re.I)
+BOT_HANDLE_RE = re.compile(r"@[a-z0-9_]+bot\b|ربات\s+(?:خرید|فروش|ما)", re.I)
+
+
+@dataclass
+class LeadVerdict:
+    score: int
+    category: str          # purchase / connectivity / free / proxy / seller / irrelevant
+    reasons: list[str]
+    normalized: str
+
+    @property
+    def report(self) -> bool:
+        return self.category in ("purchase", "connectivity", "free", "proxy") and self.score >= LEAD_REPORT_MIN
+
+
+def classify_lead(text: str, meta: dict[str, Any] | None = None) -> LeadVerdict:
+    """meta: forwarded, buttons, via_bot, from_channel, links (entity count), media."""
+    meta = meta or {}
+    raw = (text or "")[:1500]  # buyers write short messages; this caps the work on huge ads
+    norm = normalize_lead_text(raw)
+    why: list[str] = []
+
+    vpn = bool(VPN_RE.search(norm)) and not (NOT_VPN_CONFIG_RE.search(norm) and len(VPN_RE.findall(norm)) <= 1)
+    # only a proxy is asked for, no VPN / config / v2ray
+    proxy_only = vpn and bool(PROXY_RE.search(norm)) and not VPN_RE.search(PROXY_RE.sub(" ", norm))
+    other = bool(OTHER_PRODUCT_RE.search(norm))
+    works_q = bool(WORKS_Q_RE.search(norm))
+    app_blocked = bool(APP_BLOCKED_RE.search(norm))
+    pain = bool(PAIN_RE.search(norm))
+    free = bool(FREE_RE.search(norm))
+    question = bool(QUESTION_RE.search(norm))
+    buy_view = SELLERISH_NEED_RE.sub(" ", norm)
+    sell_view = BUYERISH_RE.sub(" ", norm)
+    buy_hits = len(BUY_STRONG_RE.findall(buy_view))
+    first_person = bool(BUY_FIRST_RE.search(buy_view))
+    budget = bool(BUDGET_RE.search(norm))
+
+    # ---- seller score
+    sell = 0
+    for key, points, label in (
+        ("from_channel", 8, "ارسال با نام کانال"),
+        ("forwarded_channel", 8, "فوروارد از کانال"),
+        ("forwarded", 3, "فوروارد"),
+        ("buttons", 6, "دکمه شیشه‌ای"),
+        ("via_bot", 6, "ارسال با ربات"),
+    ):
+        if meta.get(key):
+            sell += points
+            why.append(label)
+    strong = SELL_STRONG_RE.findall(sell_view)
+    if strong:
+        sell += 3 * min(len(strong), 3)
+        why.append("لحن فروشنده")
+    weak = SELL_WEAK_RE.findall(sell_view)
+    sell += min(len(weak), 4)
+    if PRICE_RE.search(norm) and not budget:
+        sell += 4
+        why.append("قیمت")
+    if PLAN_RE.search(norm):
+        sell += 2
+        why.append("پلن/حجم")
+    links = len(LINK_RE.findall(norm)) + int(meta.get("links") or 0)
+    if links:
+        sell += 3
+        why.append("لینک")
+    mentions = len(MENTION_RE.findall(raw))
+    if mentions:
+        sell += 2 if mentions == 1 else 3
+    if BOT_HANDLE_RE.search(raw):
+        sell += 3
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    if len(lines) >= 4:
+        sell += 2
+        why.append("چندخطی")
+    if len(norm) > 220:
+        sell += 2
+    if len(text or "") > 600:
+        sell += 3
+    if len(_EMOJI_RE.findall(raw)) >= 4:
+        sell += 2
+        why.append("ایموجی زیاد")
+    if meta.get("media") and len(norm) > 60:
+        sell += 1
+
+    # ---- buyer score
+    buy = 0
+    if buy_hits:
+        buy += 4 + 2 * min(buy_hits - 1, 2)
+        why.append("درخواست")
+    if first_person:
+        buy += 3
+    if budget:
+        buy += 2
+        why.append("بودجه")
+    if works_q:
+        buy += 5
+        why.append("سؤال «چی وصله»")
+    if pain and (vpn or app_blocked):
+        buy += 3
+        why.append("مشکل اتصال")
+    if app_blocked:
+        buy += 2
+    if question:
+        buy += 1
+    if len(norm) <= 120:
+        buy += 1
+    if len(lines) <= 2:
+        buy += 1
+
+    target = vpn or works_q or app_blocked
+
+    # ---- decide
+    if not target:
+        cat, score = "irrelevant", 0
+        why.append("درباره VPN نیست")
+    elif other and not vpn:
+        cat, score = "irrelevant", 5
+        why.append("محصول دیگر")
+    elif any(meta.get(k) for k in ("from_channel", "forwarded_channel", "buttons", "via_bot")) or sell >= 9:
+        cat, score = "seller", 5
+    elif sell >= 5 and sell >= buy:
+        cat, score = "seller", 10
+    elif buy < 4:
+        cat, score = "irrelevant", 20 + buy * 5
+        why.append("بدون درخواست")
+    else:
+        if free and not PRICE_RE.search(norm) and not re.search(r"\bبخرم|\bخرید|\bمیخرم|قیمت", norm):
+            cat = "free"
+        elif buy_hits == 0 and (works_q or pain or app_blocked):
+            cat = "connectivity"
+        else:
+            cat = "purchase"
+        if proxy_only:
+            cat = "proxy"
+            why.append("پروکسی")
+        score = max(0, min(100, 55 + buy * 5 - sell * 6))
+        if not vpn:  # "Instagram does not open" / "what works?" - a lead, but a weaker one
+            score = min(score, 75)
+    return LeadVerdict(score, cat, why, norm)
+
+
+# Kept so older call sites keep working.
+def score_lead(value: str) -> tuple[int, str, str, str]:
+    v = classify_lead(value)
+    return v.score, v.category, ",".join(v.reasons), v.normalized
+
+
+
+# ==========================================================================
+# 1. CONFIG
+# ==========================================================================
+
+
+def load_env(path: Path | None = None) -> None:
+    path = path or HERE / ".env"
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
+
+
+class Config:
+    def __init__(self) -> None:
+        self.api_id = int(os.getenv("TG_API_ID", "0"))
+        self.api_hash = os.getenv("TG_API_HASH", "")
+        self.session = os.getenv("TG_SESSION", "herald")
+        self.bot_token = os.getenv("BOT_TOKEN", "")
+        # the control bot logs in over MTProto (Telethon) with this session file
+        self.bot_session = os.getenv("BOT_SESSION", str(HERE / "herald_bot"))
+        # Who may control the bot. Numeric Telegram user ids, comma separated.
+        self.admin_ids = [
+            int(x) for x in re.split(r"[,\s]+", os.getenv("ADMIN_IDS", DEFAULT_ADMIN_IDS))
+            if x.strip().isdigit()
+        ]
+        # The bot is run from the first admin's private chat: the panel,
+        # notices and forwarded DMs land there. (A private chat's id is the
+        # user's id.)
+        self.control_chat_id = self.admin_ids[0] if self.admin_ids else 0
+        # Lead reports go to the management group (CONTROL_CHAT_ID) so the
+        # team can rate them; without a group they fall back to the PV.
+        self.lead_chat_id = int(os.getenv("CONTROL_CHAT_ID", "0")) or self.control_chat_id
+        self.db_path = os.getenv("DB_PATH", str(HERE / "herald.db"))
+
+        # posting
+        self.posts_per_group = int(os.getenv("POSTS_PER_GROUP_PER_DAY", "3"))
+        self.gap_min = int(os.getenv("POST_GAP_MIN_MINUTES", "8"))
+        self.gap_max = int(os.getenv("POST_GAP_MAX_MINUTES", "25"))
+        self.quiet_start = int(os.getenv("QUIET_START_HOUR", "23"))
+        self.quiet_end = int(os.getenv("QUIET_END_HOUR", "7"))
+        self.tz_offset = float(os.getenv("TZ_OFFSET_HOURS", "3.5"))
+
+        # joining
+        self.joins_per_day = int(os.getenv("JOINS_PER_DAY", "3"))
+        self.join_gap_min = int(os.getenv("JOIN_GAP_MIN_MINUTES", "20"))
+        self.join_gap_max = int(os.getenv("JOIN_GAP_MAX_MINUTES", "120"))
+
+        # pruning dead groups
+        self.min_members = int(os.getenv("MIN_MEMBERS", "300"))
+        self.min_msgs_per_day = int(os.getenv("MIN_MSGS_PER_DAY", "50"))
+        self.judge_after_days = int(os.getenv("JUDGE_AFTER_DAYS", "3"))
+        self.auto_leave = os.getenv("AUTO_LEAVE", "1") == "1"
+
+        # Telegram allows ~500 groups per account; keep a margin.
+        self.max_groups = int(os.getenv("MAX_GROUPS_PER_ACCOUNT", "480"))
+
+        self.paused = os.getenv("START_PAUSED", "1") == "1"
+        self.log_level = os.getenv("LOG_LEVEL", "INFO")
+
+    def check(self, need_telegram: bool = True) -> None:
+        missing = []
+        if need_telegram:
+            if not self.api_id or not self.api_hash:
+                missing.append("TG_API_ID / TG_API_HASH")
+            if not self.bot_token:
+                missing.append("BOT_TOKEN")
+            if not self.admin_ids:
+                missing.append("ADMIN_IDS")
+        if missing:
+            print("تنظیمات ناقص است. این موارد در .env نیست:")
+            for m in missing:
+                print(f"  - {m}")
+            raise SystemExit(1)
+
+    def local_now(self) -> datetime:
+        return datetime.now(timezone.utc) + timedelta(hours=self.tz_offset)
+
+    def in_quiet_hours(self) -> bool:
+        h = self.local_now().hour
+        if self.quiet_start > self.quiet_end:  # spans midnight
+            return h >= self.quiet_start or h < self.quiet_end
+        return self.quiet_start <= h < self.quiet_end
+
+
+# ==========================================================================
+# 2. STORAGE
+# ==========================================================================
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+
+CREATE TABLE IF NOT EXISTS groups (
+    chat_id       INTEGER PRIMARY KEY,
+    title         TEXT,
+    username      TEXT,
+    members       INTEGER DEFAULT 0,
+    enabled       INTEGER DEFAULT 1,
+    daily_limit   INTEGER,
+    joined_at     TEXT,
+    left_at       TEXT,
+    left_reason   TEXT,
+    last_post_at  TEXT,
+    posts_total   INTEGER DEFAULT 0,
+    fail_streak   INTEGER DEFAULT 0,
+    note          TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ad_texts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    body       TEXT NOT NULL,
+    enabled    INTEGER DEFAULT 1,
+    times_sent INTEGER DEFAULT 0,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS post_log (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id INTEGER,
+    text_id  INTEGER,
+    sent_at  TEXT,
+    ok       INTEGER,
+    error    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_post_time ON post_log(sent_at);
+CREATE INDEX IF NOT EXISTS idx_post_group ON post_log(group_id, sent_at);
+
+-- One row per group per local hour. This is what makes the peak-hours report
+-- and the "is this group alive" decision possible.
+CREATE TABLE IF NOT EXISTS activity (
+    group_id INTEGER,
+    day      TEXT,
+    hour     INTEGER,
+    n        INTEGER DEFAULT 0,
+    PRIMARY KEY (group_id, day, hour)
+);
+
+CREATE TABLE IF NOT EXISTS join_queue (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    link         TEXT UNIQUE,
+    status       TEXT DEFAULT 'pending',
+    requested_at TEXT,
+    done_at      TEXT,
+    error        TEXT
+);
+
+-- Direct messages. Only people who wrote first ever get a reply.
+CREATE TABLE IF NOT EXISTS dm_threads (
+    user_id        INTEGER PRIMARY KEY,
+    username       TEXT,
+    name           TEXT,
+    first_seen     TEXT,
+    last_seen      TEXT,
+    msg_count      INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS dm_map (
+    control_msg_id INTEGER PRIMARY KEY,
+    user_id        INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS vpn_approved (
+    chat_id INTEGER PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS vpn_leads (
+    group_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL,
+    report_text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    PRIMARY KEY (group_id, msg_id)
+);
+
+
+CREATE TABLE IF NOT EXISTS vpn_lead_feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL,
+    feedback TEXT NOT NULL CHECK(feedback IN ('relevant','irrelevant','seller','wrong_category','unsure')),
+    actor_id INTEGER,
+    created_at TEXT NOT NULL,
+    previous_feedback TEXT,
+    UNIQUE(group_id,msg_id,actor_id)
+);
+CREATE TABLE IF NOT EXISTS vpn_lead_candidates (
+    group_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL,
+    original_text TEXT NOT NULL,
+    normalized_text TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    reasons TEXT NOT NULL,
+    ruleset_version TEXT NOT NULL,
+    sampled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(group_id,msg_id)
+);
+
+CREATE TABLE IF NOT EXISTS daily_stats (
+    day   TEXT,
+    key   TEXT,
+    value INTEGER DEFAULT 0,
+    PRIMARY KEY (day, key)
+);
+
+-- One row per person the radar has reported: the 6-hour rule and the
+-- "this one is a seller" mark live here.
+CREATE TABLE IF NOT EXISTS lead_senders (
+    user_id      INTEGER PRIMARY KEY,
+    last_lead_at TEXT,
+    leads        INTEGER DEFAULT 0,
+    seller       INTEGER DEFAULT 0,
+    seller_at    TEXT,
+    seller_by    TEXT
+);
+
+-- Things that hurt an account: kicked, muted, flood waits. They drive the
+-- automatic brake on its speed.
+CREATE TABLE IF NOT EXISTS account_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL,
+    kind       TEXT NOT NULL,
+    chat_id    INTEGER,
+    at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_account_events ON account_events(account_id, at);
+
+-- Ready-made answers the team sends to a lead with one tap.
+CREATE TABLE IF NOT EXISTS reply_templates (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    body       TEXT NOT NULL,
+    uses       INTEGER DEFAULT 0,
+    created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS lead_replies (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id    INTEGER NOT NULL,
+    msg_id      INTEGER NOT NULL,
+    actor_id    INTEGER,
+    actor_name  TEXT,
+    mode        TEXT,
+    template_id INTEGER,
+    body        TEXT,
+    ok          INTEGER,
+    error       TEXT,
+    created_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_lead_replies_lead ON lead_replies(group_id, msg_id);
+
+-- The Telegram accounts that post. Each group belongs to exactly one of them.
+CREATE TABLE IF NOT EXISTS accounts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    label       TEXT,
+    session     TEXT UNIQUE NOT NULL,
+    phone       TEXT,
+    user_id     INTEGER,
+    username    TEXT,
+    name        TEXT,
+    enabled     INTEGER DEFAULT 1,
+    status      TEXT DEFAULT 'new',
+    status_note TEXT,
+    added_at    TEXT,
+    removed_at  TEXT
+);
+"""
+
+# Columns added after the first release. Only ever ADDED, never changed, so an
+# older herald.py still runs against a migrated database.
+MIGRATIONS: list[tuple[str, str, str]] = [
+    ("groups", "account_id", "INTEGER DEFAULT 1"),
+    # set when an account was muted, banned or kicked: no other account of
+    # ours joins that group afterwards
+    ("groups", "blocked", "INTEGER DEFAULT 0"),
+    ("join_queue", "account_id", "INTEGER"),
+    ("dm_map", "account_id", "INTEGER DEFAULT 1"),
+    # lead reports v2: everything needed to re-draw a report and to answer it
+    ("vpn_leads", "fmt", "INTEGER DEFAULT 1"),
+    ("vpn_leads", "account_id", "INTEGER"),
+    ("vpn_leads", "sender_id", "INTEGER"),
+    ("vpn_leads", "sender_name", "TEXT"),
+    ("vpn_leads", "sender_username", "TEXT"),
+    ("vpn_leads", "group_title", "TEXT"),
+    ("vpn_leads", "msg_link", "TEXT"),
+    ("vpn_leads", "body", "TEXT"),
+    ("vpn_leads", "category", "TEXT"),
+    ("vpn_leads", "score", "INTEGER"),
+    ("vpn_leads", "created_at", "TEXT"),
+    ("vpn_leads", "report_msg_id", "INTEGER"),
+    ("vpn_leads", "feedback", "TEXT"),
+    ("vpn_leads", "feedback_by", "TEXT"),
+    ("vpn_leads", "reply_mode", "TEXT"),
+    ("vpn_lead_candidates", "sender_id", "INTEGER"),
+    # per-account speed: warm-up start (NULL = trusted, no warm-up), manual override
+    ("accounts", "warm_start", "TEXT"),
+    ("accounts", "speed_mode", "TEXT DEFAULT 'auto'"),
+    ("accounts", "speed_pct", "INTEGER DEFAULT 100"),
+    ("accounts", "health_level", "INTEGER DEFAULT 0"),
+    # every ad has a with-link version (body) and optionally a no-link one
+    ("ad_texts", "body_nolink", "TEXT"),
+    ("ad_texts", "sent_nolink", "INTEGER DEFAULT 0"),
+    # per group: may we post links? link_mode = auto / on / off (by hand)
+    ("groups", "link_mode", "TEXT DEFAULT 'auto'"),
+    ("groups", "links_ok", "INTEGER"),          # NULL unknown, 1 yes, 0 no (detected)
+    ("groups", "links_note", "TEXT"),
+    ("groups", "links_checked", "TEXT"),
+    ("groups", "deleted_posts", "INTEGER DEFAULT 0"),
+    ("post_log", "msg_id", "INTEGER"),
+    ("post_log", "with_link", "INTEGER"),
+    ("post_log", "deleted", "INTEGER"),
+    # cannot write: wait (temporary) or give a second chance before leaving
+    ("groups", "muted_until", "TEXT"),
+    ("groups", "write_strikes", "INTEGER DEFAULT 0"),
+    ("groups", "no_voice", "INTEGER DEFAULT 0"),
+    # low-activity clean-up: never touch (keep) / scheduled to leave (prune_at)
+    ("groups", "keep", "INTEGER DEFAULT 0"),
+    ("groups", "prune_at", "TEXT"),
+    ("groups", "prune_reason", "TEXT"),
+    # a kick / mute right after a post is blamed on that post's text
+    ("post_log", "kicked", "INTEGER"),
+]
+
+
+def account_label(account_id: int) -> str:
+    return f"اکانت {account_id}".translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Store:
+    def __init__(self, path: str, tz_offset: float = 3.5) -> None:
+        self.tz_offset = tz_offset
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        # WAL + NORMAL: a write is no longer a disk flush; the file is
+        # checkpointed in the background. Small page cache, temp tables in RAM.
+        for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "temp_store=MEMORY",
+                       "cache_size=-2048", "busy_timeout=5000", "journal_size_limit=8388608"):
+            try:
+                self._conn.execute(f"PRAGMA {pragma}")
+            except sqlite3.DatabaseError:
+                pass
+        self._tz_s = tz_offset * 3600
+        self._activity: dict[tuple[int, str, int], int] = {}  # counted in RAM, written in batches
+        self._stats: dict[tuple[str, str], int] = {}
+        with self._lock:
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
+            self._conn.executescript("""
+                CREATE TABLE IF NOT EXISTS vpn_lead_candidates (
+                    group_id INTEGER NOT NULL, msg_id INTEGER NOT NULL,
+                    original_text TEXT NOT NULL, normalized_text TEXT NOT NULL,
+                    score INTEGER NOT NULL, category TEXT NOT NULL, reasons TEXT NOT NULL,
+                    ruleset_version TEXT NOT NULL, sampled INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, PRIMARY KEY(group_id,msg_id));
+                CREATE TABLE IF NOT EXISTS vpn_lead_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, group_id INTEGER NOT NULL,
+                    msg_id INTEGER NOT NULL, feedback TEXT NOT NULL,
+                    actor_id INTEGER, created_at TEXT NOT NULL, previous_feedback TEXT,
+                    UNIQUE(group_id,msg_id,actor_id));
+                CREATE INDEX IF NOT EXISTS idx_vpn_feedback_created ON vpn_lead_feedback(created_at);
+            """)
+            self._conn.commit()
+            for table, column, decl in MIGRATIONS:
+                cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+                if column not in cols:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_groups_account ON groups(account_id, left_at)"
+            )
+            self._conn.commit()
+            # groups the radar watches: checked for every incoming message, so kept in a set
+            self.vpn_ok: set[int] = {r[0] for r in self._conn.execute("SELECT chat_id FROM vpn_approved")}
+
+    def local_day(self) -> str:
+        return (datetime.now(timezone.utc) + timedelta(hours=self.tz_offset)).strftime("%Y-%m-%d")
+
+    def _exec(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            self._conn.commit()
+            return cur
+
+    def _query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    # Queries run right here on the event loop: with WAL each takes microseconds,
+    # and a thread pool would cost a thread stack and a malloc arena per thread.
+    async def ex(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+        return self._exec(sql, params)
+
+    async def q(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        return self._query(sql, params)
+
+    def _many(self, sql: str, rows: list[tuple]) -> None:
+        with self._lock:
+            self._conn.executemany(sql, rows)
+            self._conn.commit()
+
+    # -- settings --------------------------------------------------------
+
+    async def get(self, key: str, default: str | None = None) -> str | None:
+        rows = await self.q("SELECT value FROM settings WHERE key=?", (key,))
+        return rows[0]["value"] if rows else default
+
+    async def set(self, key: str, value: str) -> None:
+        await self.ex(
+            "INSERT INTO settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+
+    async def bump_stat(self, key: str, n: int = 1) -> None:
+        """Counted in memory; written with the activity counters."""
+        k = (self.local_day(), key)
+        self._stats[k] = self._stats.get(k, 0) + n
+
+    def _flush_stats(self) -> None:
+        if not self._stats:
+            return
+        rows, self._stats = self._stats, {}
+        self._many(
+            "INSERT INTO daily_stats(day,key,value) VALUES(?,?,?) "
+            "ON CONFLICT(day,key) DO UPDATE SET value=value+excluded.value",
+            [(d, k, n) for (d, k), n in rows.items()],
+        )
+
+    async def is_vpn_approved(self, chat_id: int) -> bool:
+        return chat_id in self.vpn_ok
+        rows = await self.q("SELECT 1 FROM vpn_approved WHERE chat_id=?", (chat_id,))
+        return bool(rows)
+
+    async def lead_exists(self, group_id: int, msg_id: int) -> bool:
+        rows = await self.q(
+            "SELECT 1 FROM vpn_leads WHERE group_id=? AND msg_id=?",
+            (group_id, msg_id),
+        )
+        return bool(rows)
+
+    async def queue_lead(self, group_id: int, msg_id: int, report_text: str) -> None:
+        await self.ex(
+            "INSERT OR IGNORE INTO vpn_leads(group_id,msg_id,report_text,status) "
+            "VALUES(?,?,?,'pending')",
+            (group_id, msg_id, report_text),
+        )
+
+    async def save_lead_candidate(self, group_id: int, msg_id: int, original: str, normalized: str, score: int, category: str, reasons: str, sampled: bool=False, sender_id: int | None = None) -> None:
+        await self.ex("INSERT OR IGNORE INTO vpn_lead_candidates(group_id,msg_id,original_text,normalized_text,score,category,reasons,ruleset_version,sampled,created_at,sender_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (group_id,msg_id,original,normalized,score,category,reasons,LEAD_RULESET_VERSION,int(sampled),utcnow(),sender_id))
+
+    async def queue_lead_v2(self, **f: Any) -> None:
+        await self.ex(
+            "INSERT OR IGNORE INTO vpn_leads(group_id,msg_id,report_text,status,fmt,account_id,"
+            "sender_id,sender_name,sender_username,group_title,msg_link,body,category,score,created_at) "
+            "VALUES(?,?,'','pending',2,?,?,?,?,?,?,?,?,?,?)",
+            (f["group_id"], f["msg_id"], f["account_id"], f["sender_id"], f["sender_name"],
+             f["sender_username"], f["group_title"], f["msg_link"], f["body"], f["category"],
+             f["score"], utcnow()),
+        )
+
+    async def lead(self, group_id: int, msg_id: int) -> sqlite3.Row | None:
+        rows = await self.q("SELECT * FROM vpn_leads WHERE group_id=? AND msg_id=?", (group_id, msg_id))
+        return rows[0] if rows else None
+
+    async def lead_by_report(self, report_msg_id: int) -> sqlite3.Row | None:
+        rows = await self.q("SELECT * FROM vpn_leads WHERE report_msg_id=?", (report_msg_id,))
+        return rows[0] if rows else None
+
+    async def update_lead(self, group_id: int, msg_id: int, **fields: Any) -> None:
+        allowed = {"report_msg_id", "feedback", "feedback_by", "reply_mode"}
+        cols = [k for k in fields if k in allowed]
+        if cols:
+            await self.ex(
+                f"UPDATE vpn_leads SET {', '.join(f'{c}=?' for c in cols)} WHERE group_id=? AND msg_id=?",
+                tuple(fields[c] for c in cols) + (group_id, msg_id),
+            )
+
+    def _claim_lead_slot(self, user_id: int, cooldown_h: int) -> str:
+        """Atomically: 'seller', 'cooldown' or 'ok' (and then the slot is taken)."""
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_lead_at, seller FROM lead_senders WHERE user_id=?", (user_id,)
+            ).fetchone()
+            if row is not None and row["seller"]:
+                return "seller"
+            if row is not None and row["last_lead_at"] and cooldown_h > 0:
+                try:
+                    last = datetime.fromisoformat(row["last_lead_at"])
+                    if now - last < timedelta(hours=cooldown_h):
+                        return "cooldown"
+                except ValueError:
+                    pass
+            self._conn.execute(
+                "INSERT INTO lead_senders(user_id,last_lead_at,leads) VALUES(?,?,1) "
+                "ON CONFLICT(user_id) DO UPDATE SET last_lead_at=excluded.last_lead_at, leads=leads+1",
+                (user_id, now.isoformat(timespec="seconds")),
+            )
+            self._conn.commit()
+            return "ok"
+
+    async def claim_lead_slot(self, user_id: int, cooldown_h: int) -> str:
+        return self._claim_lead_slot(user_id, cooldown_h)
+
+    async def set_seller(self, user_id: int, on: bool, by: str = "team") -> None:
+        if on:
+            await self.ex(
+                "INSERT INTO lead_senders(user_id,seller,seller_at,seller_by) VALUES(?,1,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET seller=1, seller_at=excluded.seller_at, "
+                "seller_by=excluded.seller_by",
+                (user_id, utcnow(), by),
+            )
+        else:
+            await self.ex("UPDATE lead_senders SET seller=0 WHERE user_id=?", (user_id,))
+
+    async def sellers_count(self) -> int:
+        rows = await self.q("SELECT COUNT(*) c FROM lead_senders WHERE seller=1")
+        return rows[0]["c"] if rows else 0
+
+    # reply templates
+    async def templates(self) -> list[sqlite3.Row]:
+        return await self.q("SELECT * FROM reply_templates ORDER BY id")
+
+    async def template(self, template_id: int) -> sqlite3.Row | None:
+        rows = await self.q("SELECT * FROM reply_templates WHERE id=?", (template_id,))
+        return rows[0] if rows else None
+
+    async def add_template(self, body: str) -> int:
+        cur = await self.ex("INSERT INTO reply_templates(body,created_at) VALUES(?,?)", (body, utcnow()))
+        return int(cur.lastrowid or 0)
+
+    async def del_template(self, template_id: int) -> bool:
+        cur = await self.ex("DELETE FROM reply_templates WHERE id=?", (template_id,))
+        return cur.rowcount > 0
+
+    async def log_reply(self, group_id: int, msg_id: int, **f: Any) -> None:
+        await self.ex(
+            "INSERT INTO lead_replies(group_id,msg_id,actor_id,actor_name,mode,template_id,body,ok,error,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (group_id, msg_id, f.get("actor_id"), f.get("actor_name"), f.get("mode"),
+             f.get("template_id"), f.get("body"), int(bool(f.get("ok"))), f.get("error"), utcnow()),
+        )
+        if f.get("ok") and f.get("template_id"):
+            await self.ex("UPDATE reply_templates SET uses=uses+1 WHERE id=?", (f["template_id"],))
+
+    async def lead_replies(self, group_id: int, msg_id: int) -> list[sqlite3.Row]:
+        return await self.q(
+            "SELECT * FROM lead_replies WHERE group_id=? AND msg_id=? AND ok=1 ORDER BY id",
+            (group_id, msg_id),
+        )
+
+    async def recent_same_reply(self, group_id: int, msg_id: int, template_id: int | None, body: str) -> bool:
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(timespec="seconds")
+        rows = await self.q(
+            "SELECT 1 FROM lead_replies WHERE group_id=? AND msg_id=? AND ok=1 AND created_at>=? "
+            "AND (template_id IS ? OR body=?) LIMIT 1",
+            (group_id, msg_id, cutoff, template_id, body),
+        )
+        return bool(rows)
+
+    async def save_lead_feedback(self, group_id: int, msg_id: int, feedback: str, actor_id: int) -> str:
+        allowed = {'relevant','irrelevant','seller','wrong_category','unsure'}
+        if feedback not in allowed: raise ValueError('invalid feedback')
+        old = await self.q("SELECT feedback FROM vpn_lead_feedback WHERE group_id=? AND msg_id=? AND actor_id=?", (group_id,msg_id,actor_id))
+        previous = old[0]['feedback'] if old else None
+        await self.ex("INSERT INTO vpn_lead_feedback(group_id,msg_id,feedback,actor_id,created_at,previous_feedback) VALUES(?,?,?,?,?,?) ON CONFLICT(group_id,msg_id,actor_id) DO UPDATE SET previous_feedback=vpn_lead_feedback.feedback, feedback=excluded.feedback, created_at=excluded.created_at", (group_id,msg_id,feedback,actor_id,utcnow(),previous))
+        return previous or ''
+
+    async def lead_feedback_export(self) -> list[sqlite3.Row]:
+        return await self.q("SELECT c.*, f.feedback, f.actor_id, f.created_at AS feedback_at FROM vpn_lead_candidates c LEFT JOIN vpn_lead_feedback f USING(group_id,msg_id) ORDER BY c.created_at")
+
+    async def pending_leads(self, limit: int = 5) -> list[sqlite3.Row]:
+        return await self.q(
+            "SELECT * FROM vpn_leads "
+            "WHERE status='pending' AND attempts < ? ORDER BY rowid LIMIT ?",
+            (8, limit),
+        )
+
+    async def mark_lead_reported(self, group_id: int, msg_id: int) -> None:
+        await self.ex(
+            "UPDATE vpn_leads SET status='reported',last_error=NULL "
+            "WHERE group_id=? AND msg_id=?",
+            (group_id, msg_id),
+        )
+
+    async def record_lead_failure(self, group_id: int, msg_id: int, error: str) -> None:
+        await self.ex(
+            "UPDATE vpn_leads SET attempts=attempts+1, last_error=?, "
+            "status=CASE WHEN attempts+1 >= 8 THEN 'failed' ELSE 'pending' END "
+            "WHERE group_id=? AND msg_id=? AND status='pending'",
+            (error[:500], group_id, msg_id),
+        )
+
+    async def stats(self, day: str | None = None) -> dict[str, int]:
+        self._flush_stats()
+        rows = await self.q(
+            "SELECT key,value FROM daily_stats WHERE day=?", (day or self.local_day(),)
+        )
+        return {r["key"]: r["value"] for r in rows}
+
+    # -- groups ----------------------------------------------------------
+
+    async def upsert_group(
+        self, chat_id: int, title: str | None, username: str | None, members: int,
+        account_id: int = 1,
+    ) -> None:
+        # enabled/left_reason are reset too: a group we rejoin must be posted
+        # to again (before, a rejoined group stayed disabled forever).
+        await self.ex(
+            "INSERT INTO groups(chat_id,title,username,members,joined_at,account_id) "
+            "VALUES(?,?,?,?,?,?) "
+            "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, "
+            "username=excluded.username, members=excluded.members, left_at=NULL, "
+            "left_reason=NULL, enabled=1, account_id=excluded.account_id",
+            (chat_id, title, username, members, utcnow(), account_id),
+        )
+
+    async def active_groups(self, account_id: int | None = None) -> list[sqlite3.Row]:
+        if account_id is None:
+            return await self.q("SELECT * FROM groups WHERE enabled=1 AND left_at IS NULL")
+        return await self.q(
+            "SELECT * FROM groups WHERE enabled=1 AND left_at IS NULL AND account_id=?",
+            (account_id,),
+        )
+
+    async def group_by_username(self, username: str) -> sqlite3.Row | None:
+        rows = await self.q(
+            "SELECT * FROM groups WHERE lower(username)=lower(?)", (username,)
+        )
+        return rows[0] if rows else None
+
+    async def all_groups(self) -> list[sqlite3.Row]:
+        return await self.q("SELECT * FROM groups ORDER BY left_at IS NOT NULL, posts_total DESC")
+
+    async def group(self, chat_id: int) -> sqlite3.Row | None:
+        rows = await self.q("SELECT * FROM groups WHERE chat_id=?", (chat_id,))
+        return rows[0] if rows else None
+
+    async def posts_today(self, chat_id: int) -> int:
+        rows = await self.q(
+            "SELECT COUNT(*) c FROM post_log WHERE group_id=? AND ok=1 AND sent_at>=?",
+            (chat_id, self._day_start()),
+        )
+        return rows[0]["c"] if rows else 0
+
+    def _day_start(self) -> str:
+        local = datetime.now(timezone.utc) + timedelta(hours=self.tz_offset)
+        start_local = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        return (start_local - timedelta(hours=self.tz_offset)).isoformat(timespec="seconds")
+
+    async def set_group_limit(self, chat_id: int, limit: int | None) -> None:
+        await self.ex("UPDATE groups SET daily_limit=? WHERE chat_id=?", (limit, chat_id))
+
+    async def mark_left(self, chat_id: int, reason: str, blocked: bool = False) -> None:
+        await self.ex(
+            "UPDATE groups SET left_at=?, left_reason=?, enabled=0, "
+            "blocked=MAX(COALESCE(blocked,0),?) WHERE chat_id=?",
+            (utcnow(), reason, int(blocked), chat_id),
+        )
+
+    async def log_post(self, group_id: int, text_id: int, ok: bool, error: str = "",
+                       with_link: bool = True, msg_id: int | None = None) -> None:
+        await self.ex(
+            "INSERT INTO post_log(group_id,text_id,sent_at,ok,error,with_link,msg_id) VALUES(?,?,?,?,?,?,?)",
+            (group_id, text_id, utcnow(), int(ok), error, int(with_link), msg_id),
+        )
+        if ok:
+            await self.ex(
+                "UPDATE groups SET last_post_at=?, posts_total=posts_total+1, fail_streak=0, "
+                "write_strikes=0, muted_until=NULL WHERE chat_id=?",
+                (utcnow(), group_id),
+            )
+            column = "times_sent" if with_link else "sent_nolink"
+            await self.ex(
+                f"UPDATE ad_texts SET {column}=COALESCE({column},0)+1 WHERE id=?", (text_id,)
+            )
+        else:
+            await self.ex(
+                "UPDATE groups SET fail_streak=fail_streak+1 WHERE chat_id=?", (group_id,)
+            )
+
+    # -- ad texts --------------------------------------------------------
+
+    async def add_text(self, body: str) -> int:
+        cur = await self.ex(
+            "INSERT INTO ad_texts(body,created_at) VALUES(?,?)", (body, utcnow())
+        )
+        return int(cur.lastrowid or 0)
+
+    async def texts(self, only_enabled: bool = True) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM ad_texts"
+        if only_enabled:
+            sql += " WHERE enabled=1"
+        return await self.q(sql + " ORDER BY id")
+
+    async def del_text(self, text_id: int) -> bool:
+        cur = await self.ex("UPDATE ad_texts SET enabled=0 WHERE id=?", (text_id,))
+        return cur.rowcount > 0
+
+    async def set_text(self, text_id: int, link: str | None = None, nolink: str | None = None,
+                       clear_nolink: bool = False) -> bool:
+        if link is not None:
+            cur = await self.ex("UPDATE ad_texts SET body=? WHERE id=? AND enabled=1", (link, text_id))
+            if not cur.rowcount:
+                return False
+        if nolink is not None or clear_nolink:
+            cur = await self.ex("UPDATE ad_texts SET body_nolink=? WHERE id=? AND enabled=1",
+                                (None if clear_nolink else nolink, text_id))
+            if not cur.rowcount:
+                return False
+        return True
+
+    # -- links per group -------------------------------------------------
+
+    async def set_link_status(self, chat_id: int, ok: int | None, note: str, checked: bool = True) -> None:
+        await self.ex(
+            "UPDATE groups SET links_ok=?, links_note=?, links_checked=COALESCE(links_checked, ?) WHERE chat_id=?",
+            (ok, note, utcnow() if checked else None, chat_id),
+        )
+
+    async def activity_window(self, days: int) -> tuple[int, dict[int, int]]:
+        """(days we were watching, {group: messages}) for the last N local days."""
+        await self.flush_activity()
+        cutoff = (datetime.now(timezone.utc) + timedelta(hours=self.tz_offset) - timedelta(days=days)).strftime("%Y-%m-%d")
+        observed = await self.q("SELECT COUNT(DISTINCT day) c FROM activity WHERE day>=?", (cutoff,))
+        rows = await self.q("SELECT group_id, SUM(n) n FROM activity WHERE day>=? GROUP BY group_id", (cutoff,))
+        return (observed[0]["c"] if observed else 0), {r["group_id"]: r["n"] for r in rows}
+
+    async def lead_groups(self, days: int = 30) -> set[int]:
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+        rows = await self.q("SELECT DISTINCT group_id FROM vpn_leads WHERE created_at>=?", (since,))
+        return {r["group_id"] for r in rows}
+
+    async def prune_list(self, account_id: int | None = None) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM groups WHERE prune_at IS NOT NULL AND left_at IS NULL"
+        params: tuple = ()
+        if account_id is not None:
+            sql += " AND COALESCE(account_id,1)=?"
+            params = (account_id,)
+        return await self.q(sql + " ORDER BY prune_at", params)
+
+    async def clear_prunes(self, account_id: int | None = None) -> int:
+        sql = "UPDATE groups SET prune_at=NULL, prune_reason=NULL WHERE prune_at IS NOT NULL"
+        params: tuple = ()
+        if account_id is not None:
+            sql += " AND COALESCE(account_id,1)=?"
+            params = (account_id,)
+        cur = await self.ex(sql, params)
+        return cur.rowcount
+
+    async def blame_last_post(self, chat_id: int, hours: int = 24) -> None:
+        """Mark the last post in this group (within N hours) as the one that got us kicked."""
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+        await self.ex(
+            "UPDATE post_log SET kicked=1 WHERE id=(SELECT id FROM post_log WHERE group_id=? AND ok=1 "
+            "AND sent_at>=? ORDER BY id DESC LIMIT 1)",
+            (chat_id, since),
+        )
+
+    async def text_results(self, days: int = 30) -> dict[tuple[int, bool], dict[str, int]]:
+        """{(text id, with link): {sent, deleted, kicked}} over the last N days."""
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+        rows = await self.q(
+            "SELECT text_id, COALESCE(with_link,1) wl, COUNT(*) sent, COALESCE(SUM(deleted),0) del, "
+            "COALESCE(SUM(kicked),0) kick FROM post_log WHERE ok=1 AND sent_at>=? GROUP BY text_id, wl",
+            (since,),
+        )
+        return {(r["text_id"], bool(r["wl"])): {"sent": r["sent"], "deleted": r["del"], "kicked": r["kick"]} for r in rows}
+
+    def day_bounds(self, days_ago: int = 1) -> tuple[str, str, str]:
+        """(local date, UTC start, UTC end) of the local day N days ago."""
+        start = datetime.fromisoformat(self._day_start()) - timedelta(days=days_ago)
+        end = start + timedelta(days=1)
+        local = (start + timedelta(seconds=self._tz_s)).strftime("%Y-%m-%d")
+        return local, start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")
+
+    async def day_summary(self, days_ago: int = 1) -> dict[str, Any]:
+        day, a, b = self.day_bounds(days_ago)
+        posts = await self.q(
+            "SELECT COALESCE(g.account_id,1) acc, COALESCE(p.with_link,1) wl, COUNT(*) n, "
+            "COALESCE(SUM(p.deleted),0) del, COALESCE(SUM(p.kicked),0) kick FROM post_log p "
+            "LEFT JOIN groups g ON g.chat_id=p.group_id WHERE p.ok=1 AND p.sent_at>=? AND p.sent_at<? GROUP BY acc, wl",
+            (a, b),
+        )
+        events = await self.q(
+            "SELECT account_id acc, kind, COUNT(*) n FROM account_events WHERE at>=? AND at<? GROUP BY acc, kind", (a, b)
+        )
+        joins = await self.q(
+            "SELECT COALESCE(account_id,1) acc, COUNT(*) n FROM join_queue WHERE status='joined' AND done_at>=? AND done_at<? "
+            "GROUP BY acc", (a, b)
+        )
+        per: dict[int, dict[str, int]] = {}
+        def bucket(acc: int) -> dict[str, int]:
+            return per.setdefault(acc or 1, {"posts": 0, "link": 0, "nolink": 0, "deleted": 0, "kicks": 0, "joins": 0})
+        for r in posts:
+            x = bucket(r["acc"])
+            x["posts"] += r["n"]
+            x["link" if r["wl"] else "nolink"] += r["n"]
+            x["deleted"] += r["del"]
+        for r in events:
+            if r["kind"] in ("kick", "mute"):
+                bucket(r["acc"])["kicks"] += r["n"]
+        for r in joins:
+            bucket(r["acc"])["joins"] += r["n"]
+        return {"day": day, "stats": await self.stats(day), "accounts": per}
+
+    def snapshot(self, path: str) -> None:
+        """A consistent copy of the database, even while it is being written."""
+        dst = sqlite3.connect(path)
+        try:
+            with self._lock:
+                self._conn.backup(dst)
+        finally:
+            dst.close()
+
+    async def set_group_fields(self, chat_id: int, **fields: Any) -> None:
+        allowed = {"muted_until", "write_strikes", "no_voice", "keep", "prune_at", "prune_reason"}
+        cols = [k for k in fields if k in allowed]
+        if cols:
+            await self.ex(
+                f"UPDATE groups SET {', '.join(f'{c}=?' for c in cols)} WHERE chat_id=?",
+                tuple(fields[c] for c in cols) + (chat_id,),
+            )
+
+    async def set_link_mode(self, chat_id: int, mode: str) -> None:
+        await self.ex("UPDATE groups SET link_mode=? WHERE chat_id=?", (mode, chat_id))
+
+    async def reset_link_detection(self) -> int:
+        cur = await self.ex(
+            "UPDATE groups SET links_ok=NULL, links_note=NULL, links_checked=NULL "
+            "WHERE COALESCE(link_mode,'auto')='auto'"
+        )
+        return cur.rowcount
+
+    async def link_summary(self) -> dict[str, int]:
+        rows = await self.q(
+            "SELECT COALESCE(link_mode,'auto') m, links_ok k, COUNT(*) c FROM groups "
+            "WHERE enabled=1 AND left_at IS NULL GROUP BY m, k"
+        )
+        out = {"yes": 0, "no": 0, "unknown": 0}
+        for r in rows:
+            if r["m"] == "on" or (r["m"] == "auto" and r["k"] == 1):
+                out["yes"] += r["c"]
+            elif r["m"] == "off" or (r["m"] == "auto" and r["k"] == 0):
+                out["no"] += r["c"]
+            else:
+                out["unknown"] += r["c"]
+        return out
+
+    async def post_checked(self, chat_id: int, msg_id: int, deleted: bool) -> None:
+        await self.ex("UPDATE post_log SET deleted=? WHERE group_id=? AND msg_id=?", (int(deleted), chat_id, msg_id))
+        if deleted:
+            await self.ex("UPDATE groups SET deleted_posts=COALESCE(deleted_posts,0)+1 WHERE chat_id=?", (chat_id,))
+
+    # -- activity --------------------------------------------------------
+
+    def bump_activity(self, group_id: int) -> None:
+        """Called for every message in every group: counted in memory only.
+        flush_activity() writes the counters in one go every few minutes."""
+        t = time.gmtime(time.time() + self._tz_s)
+        key = (group_id, f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d}", t.tm_hour)
+        self._activity[key] = self._activity.get(key, 0) + 1
+
+    async def flush_activity(self) -> None:
+        self._flush_stats()
+        if not self._activity:
+            return
+        rows, self._activity = self._activity, {}
+        self._many(
+            "INSERT INTO activity(group_id,day,hour,n) VALUES(?,?,?,?) "
+            "ON CONFLICT(group_id,day,hour) DO UPDATE SET n=n+excluded.n",
+            [(g, d, h, n) for (g, d, h), n in rows.items()],
+        )
+
+    async def cleanup(self) -> int:
+        """Old rows nobody reads any more. Keeps the file (and its page cache) small."""
+        now = datetime.now(timezone.utc)
+
+        def ago(days: int) -> str:
+            return (now - timedelta(days=days)).isoformat(timespec="seconds")
+
+        def local_day(days: int) -> str:
+            return (now + timedelta(seconds=self._tz_s) - timedelta(days=days)).strftime("%Y-%m-%d")
+
+        jobs = [
+            ("DELETE FROM post_log WHERE sent_at<?", ago(30)),
+            ("DELETE FROM activity WHERE day<?", local_day(30)),
+            ("DELETE FROM census WHERE day<?", local_day(14)),
+            ("DELETE FROM account_events WHERE at<?", ago(7)),
+            # candidate messages that were never reported or rated
+            ("DELETE FROM vpn_lead_candidates WHERE created_at<? AND NOT EXISTS (SELECT 1 FROM vpn_lead_feedback f "
+             "WHERE f.group_id=vpn_lead_candidates.group_id AND f.msg_id=vpn_lead_candidates.msg_id) AND NOT EXISTS "
+             "(SELECT 1 FROM vpn_leads l WHERE l.group_id=vpn_lead_candidates.group_id AND l.msg_id=vpn_lead_candidates.msg_id)",
+             ago(30)),
+            ("DELETE FROM vpn_leads WHERE created_at<? AND status!='pending'", ago(120)),
+            ("DELETE FROM lead_replies WHERE created_at<?", ago(120)),
+            ("DELETE FROM join_queue WHERE status!='pending' AND done_at<?", ago(60)),
+            ("DELETE FROM daily_stats WHERE day<?", local_day(120)),
+        ]
+        removed = 0
+        for sql, arg in jobs:
+            try:
+                removed += (await self.ex(sql, (arg,))).rowcount
+            except sqlite3.DatabaseError:
+                pass  # table not there (yet)
+        for pragma in ("optimize", "wal_checkpoint(TRUNCATE)"):
+            try:
+                self._conn.execute(f"PRAGMA {pragma}")
+            except sqlite3.DatabaseError:
+                pass
+        return removed
+
+    async def peak_hours_normalized(self, days: int = 7) -> list[sqlite3.Row]:
+        """Average messages per hour, counting only groups with a full day of
+        history.
+
+        Two things would otherwise skew this while the account is still
+        joining groups: every new group inflates whatever hour it was added
+        in, and a group joined at 8pm has no morning data at all. Dividing by
+        the number of groups fixes the first; ignoring a group until the first
+        midnight after it was joined fixes the second. Every hour then covers
+        the same set of groups.
+        """
+        await self.flush_activity()
+        cutoff = (
+            datetime.now(timezone.utc) + timedelta(hours=self.tz_offset) - timedelta(days=days)
+        ).strftime("%Y-%m-%d")
+        return await self.q(
+            """SELECT a.hour,
+                      SUM(a.n) AS total,
+                      COUNT(DISTINCT a.group_id) AS groups,
+                      CAST(SUM(a.n) AS REAL) / COUNT(DISTINCT a.group_id) AS n
+               FROM activity a
+               JOIN groups g ON g.chat_id = a.group_id
+               WHERE a.day >= ? AND a.day > date(g.joined_at)
+               GROUP BY a.hour ORDER BY a.hour""",
+            (cutoff,),
+        )
+
+    async def peak_coverage(self, days: int = 7) -> tuple[int, int]:
+        """How many groups qualify for the peak calculation, out of the total."""
+        await self.flush_activity()
+        cutoff = (
+            datetime.now(timezone.utc) + timedelta(hours=self.tz_offset) - timedelta(days=days)
+        ).strftime("%Y-%m-%d")
+        a = await self.q(
+            "SELECT COUNT(DISTINCT a.group_id) c FROM activity a "
+            "JOIN groups g ON g.chat_id = a.group_id "
+            "WHERE a.day >= ? AND a.day > date(g.joined_at)",
+            (cutoff,),
+        )
+        b = await self.q("SELECT COUNT(*) c FROM groups WHERE left_at IS NULL")
+        return (a[0]["c"] if a else 0), (b[0]["c"] if b else 0)
+
+    async def peak_hours(self, days: int = 7, group_id: int | None = None) -> list[sqlite3.Row]:
+        await self.flush_activity()
+        cutoff = (
+            datetime.now(timezone.utc) + timedelta(hours=self.tz_offset) - timedelta(days=days)
+        ).strftime("%Y-%m-%d")
+        if group_id:
+            return await self.q(
+                "SELECT hour, SUM(n) n FROM activity WHERE day>=? AND group_id=? "
+                "GROUP BY hour ORDER BY hour",
+                (cutoff, group_id),
+            )
+        return await self.q(
+            "SELECT hour, SUM(n) n FROM activity WHERE day>=? GROUP BY hour ORDER BY hour",
+            (cutoff,),
+        )
+
+    async def record_census(self, group_id: int, last_id: int) -> None:
+        await self.ex(
+            "CREATE TABLE IF NOT EXISTS census ("
+            "group_id INTEGER, day TEXT, last_id INTEGER, "
+            "PRIMARY KEY (group_id, day))"
+        )
+        local = datetime.now(timezone.utc) + timedelta(hours=self.tz_offset)
+        await self.ex(
+            "INSERT INTO census(group_id,day,last_id) VALUES(?,?,?) "
+            "ON CONFLICT(group_id,day) DO UPDATE SET last_id=excluded.last_id",
+            (group_id, local.strftime("%Y-%m-%d"), last_id),
+        )
+
+    async def census_activity(self, days: int = 7) -> dict[int, float]:
+        """میانگین پیام روزانه از روی اختلاف آیدی‌ها."""
+        await self.ex(
+            "CREATE TABLE IF NOT EXISTS census ("
+            "group_id INTEGER, day TEXT, last_id INTEGER, "
+            "PRIMARY KEY (group_id, day))"
+        )
+        cutoff = (
+            datetime.now(timezone.utc) + timedelta(hours=self.tz_offset) - timedelta(days=days)
+        ).strftime("%Y-%m-%d")
+        rows = await self.q(
+            "SELECT group_id, MIN(last_id) lo, MAX(last_id) hi, COUNT(*) n "
+            "FROM census WHERE day>=? GROUP BY group_id",
+            (cutoff,),
+        )
+        out: dict[int, float] = {}
+        for r in rows:
+            if r["n"] < 2:
+                continue  # هنوز دو نقطه نداریم، قضاوت نکن
+            out[r["group_id"]] = (r["hi"] - r["lo"]) / max(1, r["n"] - 1)
+        return out
+
+    async def group_activity(self, days: int = 7) -> dict[int, float]:
+        """Average messages per day for each group."""
+        await self.flush_activity()
+        cutoff = (
+            datetime.now(timezone.utc) + timedelta(hours=self.tz_offset) - timedelta(days=days)
+        ).strftime("%Y-%m-%d")
+        rows = await self.q(
+            "SELECT group_id, SUM(n) total, COUNT(DISTINCT day) d FROM activity "
+            "WHERE day>=? GROUP BY group_id",
+            (cutoff,),
+        )
+        return {r["group_id"]: r["total"] / max(1, r["d"]) for r in rows}
+
+    # -- join queue ------------------------------------------------------
+
+    async def queue_join(self, link: str) -> bool:
+        # New links enter the queue; failed/requested links can be retried by resending.
+        cur = await self.ex(
+            "INSERT INTO join_queue(link,status,requested_at) VALUES(?,'pending',?) "
+            "ON CONFLICT(link) DO UPDATE SET status='pending', requested_at=excluded.requested_at, "
+            "done_at=NULL, error=NULL WHERE join_queue.status IN ('failed','requested')",
+            (link, utcnow()),
+        )
+        return cur.rowcount > 0
+
+    async def next_join(self) -> sqlite3.Row | None:
+        rows = await self.q(
+            "SELECT * FROM join_queue WHERE status='pending' ORDER BY id LIMIT 1"
+        )
+        return rows[0] if rows else None
+
+    async def finish_join(
+        self, jid: int, status: str, error: str = "", account_id: int | None = None
+    ) -> None:
+        await self.ex(
+            "UPDATE join_queue SET status=?, done_at=?, error=?, "
+            "account_id=COALESCE(?, account_id) WHERE id=?",
+            (status, utcnow(), error, account_id, jid),
+        )
+
+    async def joins_today(self, account_id: int | None = None) -> int:
+        sql = "SELECT COUNT(*) c FROM join_queue WHERE status='joined' AND done_at>=?"
+        params: tuple = (self._day_start(),)
+        if account_id is not None:
+            sql += " AND account_id=?"
+            params += (account_id,)
+        rows = await self.q(sql, params)
+        return rows[0]["c"] if rows else 0
+
+    async def queue_summary(self) -> dict[str, int]:
+        rows = await self.q("SELECT status, COUNT(*) c FROM join_queue GROUP BY status")
+        return {r["status"]: r["c"] for r in rows}
+
+    async def queue_head(self, limit: int = 10) -> list[sqlite3.Row]:
+        return await self.q(
+            "SELECT link FROM join_queue WHERE status='pending' ORDER BY id LIMIT ?", (limit,)
+        )
+
+    async def recent_failures(self, limit: int = 5) -> list[sqlite3.Row]:
+        return await self.q(
+            "SELECT link, error FROM join_queue WHERE status='failed' "
+            "ORDER BY done_at DESC LIMIT ?", (limit,)
+        )
+
+    async def left_summary(self) -> list[sqlite3.Row]:
+        return await self.q(
+            "SELECT title, left_reason, left_at FROM groups WHERE left_at IS NOT NULL "
+            "ORDER BY left_at DESC"
+        )
+
+    async def pending_joins(self) -> int:
+        rows = await self.q("SELECT COUNT(*) c FROM join_queue WHERE status='pending'")
+        return rows[0]["c"] if rows else 0
+
+    # -- direct messages -------------------------------------------------
+
+    async def touch_dm(self, user_id: int, username: str | None, name: str | None) -> None:
+        await self.ex(
+            "INSERT INTO dm_threads(user_id,username,name,first_seen,last_seen,msg_count) "
+            "VALUES(?,?,?,?,?,1) ON CONFLICT(user_id) DO UPDATE SET "
+            "username=excluded.username, name=excluded.name, last_seen=excluded.last_seen, "
+            "msg_count=msg_count+1",
+            (user_id, username, name, utcnow(), utcnow()),
+        )
+
+    async def map_control_msg(self, control_msg_id: int, user_id: int, account_id: int = 1) -> None:
+        await self.ex(
+            "INSERT OR REPLACE INTO dm_map(control_msg_id,user_id,account_id) VALUES(?,?,?)",
+            (control_msg_id, user_id, account_id),
+        )
+
+    async def user_for_control_msg(self, control_msg_id: int) -> tuple[int, int] | None:
+        """(user_id, account_id) of the person behind a forwarded DM."""
+        rows = await self.q(
+            "SELECT user_id, account_id FROM dm_map WHERE control_msg_id=?", (control_msg_id,)
+        )
+        return (rows[0]["user_id"], rows[0]["account_id"] or 1) if rows else None
+
+    async def knows_user(self, user_id: int) -> bool:
+        """Replies only go to people who wrote first. Never cold-message."""
+        rows = await self.q("SELECT 1 FROM dm_threads WHERE user_id=?", (user_id,))
+        return bool(rows)
+
+    # -- accounts --------------------------------------------------------
+
+    async def accounts(self) -> list[sqlite3.Row]:
+        return await self.q("SELECT * FROM accounts WHERE removed_at IS NULL ORDER BY id")
+
+    async def account(self, account_id: int) -> sqlite3.Row | None:
+        rows = await self.q("SELECT * FROM accounts WHERE id=?", (account_id,))
+        return rows[0] if rows else None
+
+    async def add_account(self, session: str, **fields: Any) -> int:
+        cur = await self.ex(
+            "INSERT INTO accounts(session,added_at,status,warm_start) VALUES(?,?,'new',?)",
+            (session, utcnow(), utcnow()),
+        )
+        account_id = int(cur.lastrowid or 0)
+        fields.setdefault("label", account_label(account_id))
+        await self.update_account(account_id, **fields)
+        return account_id
+
+    async def update_account(self, account_id: int, **fields: Any) -> None:
+        allowed = {"label", "phone", "user_id", "username", "name", "enabled",
+                   "status", "status_note", "removed_at", "session", "warm_start",
+                   "speed_mode", "speed_pct", "health_level"}
+        cols = [k for k in fields if k in allowed]
+        if not cols:
+            return
+        await self.ex(
+            f"UPDATE accounts SET {', '.join(f'{c}=?' for c in cols)} WHERE id=?",
+            tuple(fields[c] for c in cols) + (account_id,),
+        )
+
+    async def ensure_first_account(self, session: str) -> None:
+        """The account that ran before multi-account support becomes account 1,
+        and keeps every group it already had."""
+        rows = await self.q("SELECT COUNT(*) c FROM accounts")
+        if rows and rows[0]["c"]:
+            return
+        await self.ex(
+            "INSERT INTO accounts(id,label,session,added_at,status) "
+            "VALUES(1,'اکانت ۱',?,?,'new')",
+            (session, utcnow()),
+        )
+
+    async def account_overview(self) -> dict[int, dict[str, int]]:
+        """Groups, posts today and joins today for every account."""
+        start = self._day_start()
+        out: dict[int, dict[str, int]] = {}
+
+        def put(rows: list[sqlite3.Row], key: str) -> None:
+            for r in rows:
+                out.setdefault(r["a"] or 1, {"groups": 0, "posts": 0, "joins": 0})[key] = r["c"]
+
+        put(await self.q(
+            "SELECT account_id a, COUNT(*) c FROM groups WHERE left_at IS NULL GROUP BY account_id"
+        ), "groups")
+        put(await self.q(
+            "SELECT g.account_id a, COUNT(*) c FROM post_log p JOIN groups g "
+            "ON g.chat_id=p.group_id WHERE p.ok=1 AND p.sent_at>=? GROUP BY g.account_id",
+            (start,),
+        ), "posts")
+        put(await self.q(
+            "SELECT account_id a, COUNT(*) c FROM join_queue WHERE status='joined' "
+            "AND done_at>=? GROUP BY account_id",
+            (start,),
+        ), "joins")
+        return out
+
+    async def add_event(self, account_id: int, kind: str, chat_id: int | None = None) -> None:
+        await self.ex(
+            "INSERT INTO account_events(account_id,kind,chat_id,at) VALUES(?,?,?,?)",
+            (account_id, kind, chat_id, utcnow()),
+        )
+
+    async def account_health_inputs(self, account_id: int, hours: int = 24) -> tuple[int, dict[str, int]]:
+        """(successful posts, {event kind: count}) for the last N hours."""
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+        posts = await self.q(
+            "SELECT COUNT(*) c FROM post_log p JOIN groups g ON g.chat_id=p.group_id "
+            "WHERE p.ok=1 AND p.sent_at>=? AND COALESCE(g.account_id,1)=?",
+            (since, account_id),
+        )
+        events = await self.q(
+            "SELECT kind, COUNT(*) c FROM account_events WHERE account_id=? AND at>=? GROUP BY kind",
+            (account_id, since),
+        )
+        return (posts[0]["c"] if posts else 0), {r["kind"]: r["c"] for r in events}
+
+    async def release_account_groups(self, account_id: int) -> int:
+        cur = await self.ex(
+            "UPDATE groups SET left_at=?, left_reason='اکانت حذف شد', enabled=0 "
+            "WHERE account_id=? AND left_at IS NULL",
+            (utcnow(), account_id),
+        )
+        return cur.rowcount
+
+    # -- panel helpers ---------------------------------------------------
+
+    async def text_by_id(self, text_id: int) -> sqlite3.Row | None:
+        rows = await self.q("SELECT * FROM ad_texts WHERE id=? AND enabled=1", (text_id,))
+        return rows[0] if rows else None
+
+    async def posts_today_all(self) -> dict[int, int]:
+        """Successful posts today for every group, in one query."""
+        rows = await self.q(
+            "SELECT group_id, COUNT(*) c FROM post_log WHERE ok=1 AND sent_at>=? "
+            "GROUP BY group_id",
+            (self._day_start(),),
+        )
+        return {r["group_id"]: r["c"] for r in rows}
+
+    async def post_results_today(self) -> tuple[int, int]:
+        rows = await self.q(
+            "SELECT COALESCE(SUM(ok=1),0) good, COALESCE(SUM(ok=0),0) bad "
+            "FROM post_log WHERE sent_at>=?",
+            (self._day_start(),),
+        )
+        return (rows[0]["good"], rows[0]["bad"]) if rows else (0, 0)
+
+    async def set_vpn_approved(self, chat_id: int, on: bool) -> None:
+        if on:
+            await self.ex("INSERT OR IGNORE INTO vpn_approved(chat_id) VALUES(?)", (chat_id,))
+            self.vpn_ok.add(chat_id)
+        else:
+            await self.ex("DELETE FROM vpn_approved WHERE chat_id=?", (chat_id,))
+            self.vpn_ok.discard(chat_id)
+
+    async def approve_active_groups(self) -> None:
+        await self.ex(
+            "INSERT OR IGNORE INTO vpn_approved(chat_id) "
+            "SELECT chat_id FROM groups WHERE left_at IS NULL AND enabled=1"
+        )
+        self.vpn_ok = {r[0] for r in await self.q("SELECT chat_id FROM vpn_approved")}
+
+    async def retry_failed_joins(self) -> int:
+        cur = await self.ex(
+            "UPDATE join_queue SET status='pending', error=NULL, done_at=NULL, "
+            "requested_at=? WHERE status='failed'",
+            (utcnow(),),
+        )
+        return cur.rowcount
+
+    async def lead_overview(self) -> dict[str, Any]:
+        start = self._day_start()
+        today = await self.q(
+            "SELECT COUNT(*) c, COALESCE(SUM(score>=50),0) hi "
+            "FROM vpn_lead_candidates WHERE created_at>=?",
+            (start,),
+        )
+        status = await self.q("SELECT status, COUNT(*) c FROM vpn_leads GROUP BY status")
+        feedback = await self.q(
+            "SELECT feedback, COUNT(*) c FROM vpn_lead_feedback GROUP BY feedback"
+        )
+        watched = await self.q(
+            "SELECT COUNT(*) c FROM vpn_approved v JOIN groups g ON g.chat_id=v.chat_id "
+            "WHERE g.left_at IS NULL"
+        )
+        return {
+            "cand_today": today[0]["c"] if today else 0,
+            "hi_today": today[0]["hi"] if today else 0,
+            "status": {r["status"]: r["c"] for r in status},
+            "feedback": {r["feedback"]: r["c"] for r in feedback},
+            "watched": watched[0]["c"] if watched else 0,
+        }
+
+    def close(self) -> None:
+        try:
+            self._flush_stats()
+            if self._activity:
+                rows, self._activity = self._activity, {}
+                self._many(
+                    "INSERT INTO activity(group_id,day,hour,n) VALUES(?,?,?,?) "
+                    "ON CONFLICT(group_id,day,hour) DO UPDATE SET n=n+excluded.n",
+                    [(g, d, h, n) for (g, d, h), n in rows.items()],
+                )
+        except Exception:
+            pass
+        with self._lock:
+            self._conn.close()
+
+
+# ==========================================================================
+# 3. SETTINGS
+# ==========================================================================
+
+
+class Settings:
+    """Runtime settings with .env defaults and a live database override."""
+
+    FIELDS: dict[str, tuple[str, str, int, int, int]] = {
+        "gap_min": ("فاصله کمینه ارسال", "دقیقه", 1, 240, 2),
+        "gap_max": ("فاصله بیشینه ارسال", "دقیقه", 2, 480, 5),
+        "posts_per_group": ("سقف روزانه هر گروه", "بار", 1, 20, 1),
+        "joins_per_day": ("سقف روزانه عضویت", "گروه", 0, 40, 1),
+        "join_gap_min": ("فاصله کمینه عضویت", "دقیقه", 5, 240, 5),
+        "join_gap_max": ("فاصله بیشینه عضویت", "دقیقه", 10, 720, 15),
+        "quiet_start": ("شروع سکوت", "ساعت", 0, 23, 1),
+        "quiet_end": ("پایان سکوت", "ساعت", 0, 23, 1),
+        "peak_boost": ("تشدید در ساعات پیک", "درصد", 0, 70, 10),
+        "voice_pct": ("درصد ارسال ویس", "درصد", 0, 100, 10),
+        "min_msgs_per_day": ("حداقل پیام روزانه گروه", "پیام", 0, 5000, 250),
+        "min_members": ("حداقل اعضای گروه", "نفر", 0, 20000, 250),
+        "auto_leave": ("خروج خودکار", "", 0, 1, 1),
+        "warmup_days": ("مدت گرم‌کردن اکانت جدید", "روز", 0, 60, 1),
+        "warmup_start": ("سرعت روز اول", "درصد", 5, 100, 5),
+        "auto_brake": ("ترمز خودکار با اخراج", "", 0, 1, 1),
+        "kick_limit": ("حد مجاز اخراج", "در ۱۰۰ ارسال", 1, 30, 1),
+        "link_probe": ("گروه‌های نامشخص", "", 0, 1, 1),
+        "free_reply": ("جواب خودکار به درخواست رایگان", "", 0, 1, 1),
+        "free_delay_min": ("کمترین تأخیر جواب", "ثانیه", 0, 600, 5),
+        "free_delay_max": ("بیشترین تأخیر جواب", "ثانیه", 1, 1800, 5),
+        "report_on": ("گزارش صبحگاهی", "", 0, 1, 1),
+        "report_hour": ("ساعت گزارش", "ساعت", 0, 23, 1),
+        "backup_days": ("بکاپ خودکار", "روز", 0, 30, 1),
+        "lead_cooldown_h": ("فاصله سرنخ از هر نفر", "ساعت", 0, 72, 1),
+        "lead_free": ("گزارش درخواست رایگان", "", 0, 1, 1),
+        "lead_proxy": ("گزارش درخواست پروکسی", "", 0, 1, 1),
+        "lead_reply_pv": ("محل پیش‌فرض پاسخ", "", 0, 1, 1),
+    }
+    BOOLEAN = {"auto_leave", "lead_free", "lead_proxy", "lead_reply_pv", "auto_brake", "link_probe",
+               "free_reply", "report_on"}
+
+    def __init__(self, store: "Store", cfg: Config) -> None:
+        self.store = store
+        self.cfg = cfg
+        self._cache: dict[str, int] = {}
+
+    def defaults(self) -> dict[str, int]:
+        return {
+            "gap_min": self.cfg.gap_min,
+            "gap_max": self.cfg.gap_max,
+            "posts_per_group": self.cfg.posts_per_group,
+            "joins_per_day": self.cfg.joins_per_day,
+            "join_gap_min": self.cfg.join_gap_min,
+            "join_gap_max": self.cfg.join_gap_max,
+            "quiet_start": self.cfg.quiet_start,
+            "quiet_end": self.cfg.quiet_end,
+            "peak_boost": 40,
+            "voice_pct": 0,
+            "min_msgs_per_day": self.cfg.min_msgs_per_day,
+            "min_members": self.cfg.min_members,
+            "auto_leave": 1 if self.cfg.auto_leave else 0,
+            "warmup_days": int(os.getenv("WARMUP_DAYS", "14")),
+            "warmup_start": 20,
+            "auto_brake": 1,
+            "kick_limit": 5,
+            "link_probe": 1,  # unknown group: try the with-link version and watch
+            "free_reply": 0,
+            "free_delay_min": 10,
+            "free_delay_max": 60,
+            "report_on": 1,
+            "report_hour": 9,
+            "backup_days": 1,
+            "lead_cooldown_h": int(os.getenv("LEAD_COOLDOWN_HOURS", "6")),
+            "lead_free": 1,
+            "lead_proxy": 1,
+            "lead_reply_pv": 0,  # 0 = reply in the group (default), 1 = private message
+        }
+
+    async def load(self) -> None:
+        for key, default in self.defaults().items():
+            raw = await self.store.get(f"set:{key}")
+            self._cache[key] = int(raw) if raw is not None else int(default)
+
+    def get(self, key: str) -> int:
+        return self._cache.get(key, 0)
+
+    async def set(self, key: str, value: int) -> int:
+        _, _, lo, hi, _ = self.FIELDS[key]
+        value = max(lo, min(hi, value))
+        self._cache[key] = value
+        await self.store.set(f"set:{key}", str(value))
+        return value
+
+    async def reset(self, keys: list[str]) -> None:
+        """Drop the stored override so the .env default applies again."""
+        defaults = self.defaults()
+        for key in keys:
+            await self.store.ex("DELETE FROM settings WHERE key=?", (f"set:{key}",))
+            self._cache[key] = int(defaults[key])
+
+    async def nudge(self, key: str, direction: int) -> int:
+        step = self.FIELDS[key][4]
+        return await self.set(key, self.get(key) + direction * step)
+
+    def in_quiet_hours(self) -> bool:
+        h = (datetime.now(timezone.utc) + timedelta(hours=self.cfg.tz_offset)).hour
+        start, end = self.get("quiet_start"), self.get("quiet_end")
+        if start == end:
+            return False
+        if start > end:
+            return h >= start or h < end
+        return start <= h < end
+
+
+# ==========================================================================
+# 4. SCHEDULING
+# ==========================================================================
+
+
+def full_chat_id(chat: Any) -> int:
+    cid = getattr(chat, "id", 0)
+    if isinstance(chat, Channel):
+        return int(f"-100{cid}")
+    if isinstance(chat, Chat):
+        return -cid
+    return cid
+
+
+async def pick_group(
+    store: Store, cfg: Config, st: "Settings", account_id: int | None = None,
+    allow_nolink: bool = True,
+) -> sqlite3.Row | None:
+    """Choose the next group to post in.
+
+    Prefers whichever eligible group has waited longest, so posts spread out
+    instead of clustering. Ties are broken at random so the order is never the
+    same twice.
+    """
+    groups = await store.active_groups(account_id)
+    if not groups:
+        return None
+
+    eligible: list[tuple[float, sqlite3.Row]] = []
+    now = datetime.now(timezone.utc)
+    today = await store.posts_today_all()  # one query instead of one per group
+
+    now_iso = now.isoformat(timespec="seconds")
+    for g in groups:
+        if g["muted_until"] and g["muted_until"] > now_iso:
+            continue  # restricted for now; tried again when it ends
+        if not allow_nolink and not group_wants_link(g, st):
+            continue  # no-link group, but no no-link text to send
+        limit = g["daily_limit"] or st.get("posts_per_group")
+        if today.get(g["chat_id"], 0) >= limit:
+            continue
+
+        # spread the day's allowance across waking hours
+        awake = (24 - st.get("quiet_start") + st.get("quiet_end")) % 24
+        active_hours = 24 - awake
+        min_gap = timedelta(hours=max(1.0, active_hours / max(1, limit)))
+
+        last = g["last_post_at"]
+        if last:
+            try:
+                last_dt = datetime.fromisoformat(last)
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                if now - last_dt < min_gap:
+                    continue
+                waited = (now - last_dt).total_seconds()
+            except ValueError:
+                waited = 1e9
+        else:
+            waited = 1e9  # never posted, highest priority
+
+        eligible.append((waited + random.uniform(0, 3600), g))
+
+    if not eligible:
+        return None
+    eligible.sort(key=lambda t: t[0], reverse=True)
+    return eligible[0][1]
+
+
+# A link is a URL or an @username: either one gets deleted in no-link groups.
+LINK_IN_TEXT_RE = re.compile(
+    r"(?:https?://|www\.|t\.me/|telegram\.(?:me|dog)/|tg://)\S+"
+    r"|(?<![\w.])@[A-Za-z][A-Za-z0-9_]{3,}"
+    r"|\b[a-z0-9-]{2,}\.(?:com|ir|net|org|me|io|xyz|app|site|link|info)\b",
+    re.I,
+)
+
+
+def has_link(text: str | None) -> bool:
+    return bool(LINK_IN_TEXT_RE.search(text or ""))
+
+
+def nolink_body(t: Any) -> str | None:
+    """The version to send where links are not allowed. A text that has no link
+    in it is fine everywhere, so it doubles as its own no-link version."""
+    if t["body_nolink"]:
+        return t["body_nolink"]
+    return t["body"] if not has_link(t["body"]) else None
+
+
+def group_wants_link(g: Any, st: "Settings") -> bool:
+    mode = g["link_mode"] or "auto"
+    if mode in ("on", "off"):
+        return mode == "on"
+    if g["links_ok"] is not None:
+        return bool(g["links_ok"])
+    return bool(st.get("link_probe"))  # not known yet
+
+
+# Group rules that say what is allowed. Checked once per group, before the first post.
+NO_LINK_RULE_RE = re.compile(
+    r"لینک\s*(?:ممنوع|ممنوعه|نذارید|نزارید|نفرستید|نزنید|=\s*(?:ریمو|بن|اخراج|سیک))"
+    r"|ارسال\s+(?:هرگونه\s+)?(?:لینک|آیدی|ایدی)\s*(?:ممنوع|مجاز\s+نیست|ممنوعه|ممنوع\s+است)"
+    r"|(?:آیدی|ایدی)\s*(?:ممنوع|ممنوعه)|بدون\s+لینک|ضد\s*لینک|anti\s?-?links?|no\s+links?\b|links?\s+(?:are\s+)?not\s+allowed",
+    re.I,
+)
+LINK_OK_RULE_RE = re.compile(
+    r"(?:ارسال\s+)?لینک\s*(?:آزاد|مجاز)|تبلیغ(?:ات)?\s*(?:آزاد|با\s+لینک)|links?\s+(?:are\s+)?allowed",
+    re.I,
+)
+
+
+def link_rule_from_text(text: str | None) -> int | None:
+    t = (text or "").replace("\u200c", " ")
+    if NO_LINK_RULE_RE.search(t):
+        return 0
+    if LINK_OK_RULE_RE.search(t):
+        return 1
+    return None
+
+
+async def pick_text(store: Store, with_link: bool = True) -> sqlite3.Row | None:
+    """Least-used text of the wanted kind wins, with randomness so the rotation
+    is not a cycle."""
+    texts = await store.texts()
+    if with_link:
+        # where links are allowed, an ad that carries one is worth more
+        texts = [t for t in texts if has_link(t["body"])] or texts
+    else:
+        texts = [t for t in texts if nolink_body(t)]
+    if not texts:
+        return None
+    count = (lambda t: t["times_sent"] or 0) if with_link else (lambda t: t["sent_nolink"] or 0)
+    fewest = min(count(t) for t in texts)
+    pool = [t for t in texts if count(t) <= fewest + 1]
+    return random.choice(pool)
+
+
+VOICES_DIR = pathlib.Path(__file__).parent / "voices"
+VOICE_EXT = {".ogg", ".oga", ".opus"}
+
+def pick_voice():
+    """یکی از ویس‌های پوشه را تصادفی برمی‌دارد."""
+    if not VOICES_DIR.is_dir():
+        return None
+    files = [f for f in VOICES_DIR.iterdir() if f.suffix.lower() in VOICE_EXT]
+    return random.choice(files) if files else None
+
+PEAK_START = 22   # شروع پیک به وقت محلی
+PEAK_END = 2      # پایان پیک
+
+
+def in_peak(cfg: Config) -> bool:
+    """ساعات پیک ثابت است. دیگر پیامی شمرده نمی‌شود."""
+    hour = (datetime.now(timezone.utc) + timedelta(hours=cfg.tz_offset)).hour
+    if PEAK_START <= PEAK_END:
+        return PEAK_START <= hour < PEAK_END
+    return hour >= PEAK_START or hour < PEAK_END
+
+
+async def pace_factor(store: Store, cfg: Config, st: "Settings") -> tuple[float, str]:
+    """در ساعات پیک فاصله کمتر، بقیه ساعات عادی."""
+    boost = st.get("peak_boost") / 100
+    if boost <= 0:
+        return 1.0, "عادی"
+    if in_peak(cfg):
+        return max(0.2, 1 - boost), "پیک (۲۲–۲)"
+    return 1.0, "عادی"
+
+# A group that closed only voice messages: send the text, keep the group.
+VOICE_BLOCKED = {"ChatSendVoicesForbiddenError", "ChatSendMediaForbiddenError", "VoiceMessagesForbiddenError"}
+
+# What a removal costs in the health score. A flood wait is a softer warning,
+# PeerFlood (Telegram flagged the account for spam) a harder one.
+EVENT_WEIGHT = {"kick": 1.0, "mute": 1.0, "flood": 0.5, "peerflood": 2.0}
+HEALTH_LEVELS = [  # (removals per 100 posts as a share of the limit, speed, name)
+    (0.5, 1.00, "عالی"),
+    (1.0, 0.75, "زیر نظر"),
+    (2.0, 0.50, "پرخطر"),
+    (float("inf"), 0.25, "بحرانی"),
+]
+
+
+@dataclass
+class Speed:
+    factor: float = 1.0       # applied to posting rate and daily joins
+    mode: str = "auto"
+    warm_day: int | None = None   # 1-based day of warm-up, None = done / not warming
+    warm_days: int = 0
+    warm_factor: float = 1.0
+    posts: int = 0
+    removals: float = 0.0
+    rate: float = 0.0         # removals per 100 posts
+    health: int = 0           # index into HEALTH_LEVELS
+    health_factor: float = 1.0
+
+    @property
+    def pct(self) -> int:
+        return round(self.factor * 100)
+
+    @property
+    def health_name(self) -> str:
+        return HEALTH_LEVELS[self.health][2]
+
+
+def compute_speed(account: Any, posts: int, events: dict[str, int], st: "Settings",
+                  now: datetime | None = None) -> Speed:
+    """Speed of one account = warm-up x health, unless set by hand."""
+    now = now or datetime.now(timezone.utc)
+    sp = Speed(posts=posts)
+
+    days = st.get("warmup_days")
+    if account["warm_start"] and days > 0:
+        try:
+            started = datetime.fromisoformat(account["warm_start"])
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            age = max(0.0, (now - started).total_seconds() / 86400)
+            if age < days:
+                start = st.get("warmup_start") / 100
+                sp.warm_factor = start + (1 - start) * (age / days)
+                sp.warm_day, sp.warm_days = int(age) + 1, days
+        except ValueError:
+            pass
+
+    sp.removals = sum(EVENT_WEIGHT.get(k, 0) * n for k, n in events.items())
+    # at least 40 posts in the denominator: 1 kick out of 2 posts is not "50%"
+    sp.rate = 100 * sp.removals / max(posts, 40)
+    share = sp.rate / max(1, st.get("kick_limit"))
+    for i, (limit, factor, _) in enumerate(HEALTH_LEVELS):
+        if share < limit:
+            sp.health = i
+            sp.health_factor = factor if st.get("auto_brake") else 1.0
+            break
+
+    if (account["speed_mode"] or "auto") == "manual":
+        sp.mode = "manual"
+        sp.factor = max(0.1, min(1.5, (account["speed_pct"] or 100) / 100))
+    else:
+        sp.factor = max(0.1, sp.warm_factor * sp.health_factor)
+    return sp
+
+
+def joins_allowed(sp: Speed, joins_per_day: int) -> int:
+    """Daily joins for one account at its current speed."""
+    if joins_per_day <= 0 or (sp.mode == "auto" and sp.health >= 3):
+        return 0  # a critical account should not join anything
+    return max(1, int(joins_per_day * min(sp.factor, 1.5)))
+
+
+def message_meta(msg: Any) -> dict[str, Any]:
+    """What a Telethon message tells about its sender beyond the text."""
+    meta: dict[str, Any] = {}
+    fwd = getattr(msg, "fwd_from", None)
+    if fwd is not None:
+        # a post forwarded from a channel is an ad; from a person it may be a friend's request
+        if type(getattr(fwd, "from_id", None)).__name__ == "PeerChannel" or getattr(fwd, "channel_post", None):
+            meta["forwarded_channel"] = True
+        else:
+            meta["forwarded"] = True
+    if type(getattr(msg, "reply_markup", None)).__name__ == "ReplyInlineMarkup":
+        meta["buttons"] = True
+    if getattr(msg, "via_bot_id", None):
+        meta["via_bot"] = True
+    sender_id = getattr(msg, "sender_id", None)
+    if sender_id is None or (isinstance(sender_id, int) and sender_id < 0) or getattr(msg, "post", False):
+        meta["from_channel"] = True  # posted as a channel or as the anonymous group admin
+    entities = getattr(msg, "entities", None) or []
+    meta["links"] = sum(1 for e in entities if type(e).__name__ == "MessageEntityTextUrl")
+    if getattr(msg, "media", None) is not None:
+        meta["media"] = True
+    return meta
+
+
+LEAD_CATEGORY = {
+    "purchase": ("🛒", "درخواست خرید"),
+    "connectivity": ("📶", "مشکل اتصال"),
+    "free": ("🆓", "درخواست رایگان"),
+    "proxy": ("🔌", "درخواست پروکسی"),
+}
+FEEDBACK_LABELS = {
+    "relevant": "مرتبط",
+    "irrelevant": "نامرتبط",
+    "seller": "فروشنده",
+    # older reports only
+    "wrong_category": "دسته اشتباه",
+    "unsure": "نامطمئن",
+}
+
+
+def lead_main_kb(gid: int, mid: int, chosen: str | None = None, reply: bool = True) -> Any:
+    def fb(key: str, icon: str) -> InlineKeyboardButton:
+        mark = "● " if chosen == key else ""
+        return InlineKeyboardButton(text=f"{mark}{icon} {FEEDBACK_LABELS[key]}", callback_data=f"vf:{gid}:{mid}:{key}")
+    rows = [[fb("relevant", "✅"), fb("irrelevant", "❌"), fb("seller", "🏷")]]
+    if reply:
+        rows.append([InlineKeyboardButton(text="💬 پاسخ", callback_data=f"ld:r:{gid}:{mid}:-")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+REPLY_ERRORS = {
+    "PeerFloodError": "تلگرام این اکانت را برای پیام دادن به افراد ناشناس محدود کرده. در گروه ریپلای کن.",
+    "UserPrivacyRestrictedError": "تنظیمات حریم خصوصی این کاربر اجازه پیام نمی‌دهد. در گروه ریپلای کن.",
+    "UserIsBlockedError": "این کاربر اکانت ما را بلاک کرده.",
+    "YouBlockedUserError": "اکانت ما این کاربر را بلاک کرده.",
+    "InputUserDeactivatedError": "اکانت این کاربر حذف شده.",
+    "UserDeactivatedError": "اکانت این کاربر حذف شده.",
+    "ChatWriteForbiddenError": "اکانت ما اجازه نوشتن در این گروه را ندارد.",
+    "ChatRestrictedError": "اکانت ما اجازه نوشتن در این گروه را ندارد.",
+    "UserBannedInChannelError": "اکانت ما در این گروه محدود شده.",
+    "ChatSendPlainForbiddenError": "این گروه ارسال متن را بسته.",
+    "ChannelPrivateError": "اکانت ما دیگر در این گروه نیست.",
+    "MsgIdInvalidError": "پیام اصلی پاک شده.",
+    "ReplyMessageIdInvalidError": "پیام اصلی پاک شده.",
+    "LookupError": "این کاربر پیدا نشد (احتمالاً پیامش پاک شده). در گروه ریپلای کن.",
+}
+
+
+def reply_error_text(e: Exception) -> str:
+    name = type(e).__name__
+    if name in REPLY_ERRORS:
+        return REPLY_ERRORS[name]
+    seconds = getattr(e, "seconds", None)
+    if name == "SlowModeWaitError" and seconds:
+        return f"گروه حالت آهسته دارد؛ {seconds} ثانیه دیگر امتحان کن."
+    if seconds:
+        return f"محدودیت تلگرام؛ {seconds} ثانیه دیگر امتحان کن."
+    return str(e)[:150] or name
+
+
+def render_lead(row: Any, replies: Any = (), account: str | None = None, extra: str = "", tz: float = 3.5) -> str:
+    icon, label = LEAD_CATEGORY.get(row["category"], ("🔎", "سرنخ"))
+    body = (row["body"] or "").strip()
+    if len(body) > 700:
+        body = body[:700] + "…"
+    who = _esc(row["sender_name"] or "کاربر")
+    if row["sender_username"]:
+        who += f"  ·  @{_esc(row['sender_username'])}"
+    else:
+        who += f"  ·  <code>{row['sender_id']}</code>"
+    when = ""
+    if row["created_at"]:
+        try:
+            dt = datetime.fromisoformat(row["created_at"])
+            when = (dt + timedelta(hours=tz)).strftime("%H:%M")
+        except ValueError:
+            pass
+    meta_line = "  ·  ".join(filter(None, [f"🤖 {_esc(account)}" if account else "", f"🕐 {when}" if when else ""]))
+    lines = [
+        f"{icon} <b>{label}</b>  ·  امتیاز {row['score']}",
+        f"<blockquote>{_esc(body)}</blockquote>",
+        f"👤 {who}",
+        f"👥 {_esc(row['group_title'])}",
+    ]
+    if meta_line:
+        lines.append(meta_line)
+    lines.append(f'🔗 <a href="{html.escape(row["msg_link"] or "", quote=True)}">مشاهده پیام در گروه</a>')
+
+    status = []
+    if row["feedback"]:
+        line = f"📝 {FEEDBACK_LABELS.get(row['feedback'], row['feedback'])}"
+        if row["feedback_by"]:
+            line += f" — {_esc(row['feedback_by'])}"
+        if row["feedback"] == "seller":
+            line += "\n🚫 پیام‌های بعدی این فرد دیگر گزارش نمی‌شود"
+        status.append(line)
+    for r in replies[-3:]:
+        where = "پیوی" if r["mode"] == "p" else "گروه"
+        text = " ".join((r["body"] or "").split())
+        text = text if len(text) <= 60 else text[:59] + "…"
+        status.append(f"💬 پاسخ در {where}: «{_esc(text)}» — {_esc(r['actor_name'] or '')}")
+    if status or extra:
+        lines.append("┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈")
+        lines += status
+        if extra:
+            lines.append(extra)
+    return "\n".join(lines)
+
+
+# ==========================================================================
+# 5. POSTER
+# ==========================================================================
+
+
+class Poster:
+    """One Telethon account. It posts, joins and watches only its own groups."""
+
+    def __init__(
+        self, client: TelegramClient, store: Store, cfg: Config, st: "Settings | None" = None,
+        account_id: int = 1, label: str = "",
+    ) -> None:
+        self.client = client
+        self.store = store
+        self.cfg = cfg
+        self.st = st or Settings(store, cfg)
+        self.account_id = account_id
+        self.label = label or account_label(account_id)
+        self.paused = cfg.paused
+        self.enabled = True          # per-account switch from the panel
+        self.online = False
+        self.full = False            # Telegram said: too many groups
+        self.join_blocked_until = 0.0  # monotonic time; set by a join flood wait
+        self.notify: Any = None  # set by the control bot
+        self.own_ids: set[int] = set()  # shared with the other accounts
+        self.me_id: int | None = None
+        self.on_private: Any = None     # (user_id, text) -> DM bridge
+        self._ginfo: dict[int, tuple[str | None, str | None]] = {}
+        self.speed = Speed()            # recomputed by Accounts.refresh_speed
+        self._checks: set[asyncio.Task] = set()  # "is my post still there?" checks
+        self.limited_until = 0.0  # monotonic; Telegram spam-limited the whole account
+        self._free_next = 0.0     # monotonic; spacing of automatic free-config answers
+        self.on_event: Any = None       # Accounts.refresh_speed(account_id)
+        self._watched: set[int] = set()
+
+    async def _event(self, kind: str, chat_id: int | None = None) -> None:
+        """Something that hurts the account. Recorded, and the brake reacts at once."""
+        await self.store.add_event(self.account_id, kind, chat_id)
+        if chat_id is not None and kind in ("kick", "mute"):
+            await self.store.blame_last_post(chat_id)  # shows up in the text's numbers
+        if self.on_event:
+            try:
+                await self.on_event(self.account_id)
+            except Exception:
+                log.warning("speed refresh failed", exc_info=True)
+
+    async def may_own(self, chat_id: int) -> bool:
+        """Every group belongs to exactly one of our accounts. Another account
+        keeps a group it is already in, and a group that muted, banned or
+        kicked one of our accounts is never joined by another one."""
+        g = await self.store.group(chat_id)
+        if g is None or (g["account_id"] or 1) == self.account_id:
+            return True
+        if g["blocked"]:
+            return False
+        return g["left_at"] is not None
+
+    # -- discovery -------------------------------------------------------
+
+    async def sync_dialogs(self) -> int:
+        count = 0
+        seen: set[int] = set()
+        async for dialog in self.client.iter_dialogs():
+            e = dialog.entity
+            if not isinstance(e, (Channel, Chat)):
+                continue
+            if isinstance(e, Channel) and getattr(e, "broadcast", False):
+                continue
+            if not await self.may_own(full_chat_id(e)):
+                continue  # another of our accounts already covers this group
+            await self.store.upsert_group(
+                full_chat_id(e),
+                getattr(e, "title", None),
+                getattr(e, "username", None),
+                int(getattr(e, "participants_count", 0) or 0),
+                account_id=self.account_id,
+            )
+            seen.add(full_chat_id(e))
+            count += 1
+
+        # Groups we are no longer in - usually an old id left behind when a
+        # basic group was upgraded to a supergroup and Telegram issued a new
+        # one. Without this they linger forever and get posted to.
+        for g in await self.store.active_groups(self.account_id):
+            if g["chat_id"] not in seen:
+                await self.store.mark_left(g["chat_id"], "دیگر عضو نیستیم")
+
+        await self.refresh()
+        return count
+
+    async def refresh(self) -> None:
+        rows = await self.store.active_groups(self.account_id)
+        self._watched = {r["chat_id"] for r in rows}
+        self._ginfo = {r["chat_id"]: (r["title"], r["username"]) for r in rows}
+
+    # -- activity tracking ----------------------------------------------
+
+    async def on_raw(self, update: Any) -> None:
+        """Every update of this account comes through here. A message in a
+        group we do not watch costs one type check and one set lookup - no
+        event objects, no network, no database."""
+        try:
+            kind = type(update).__name__
+            if kind in ("UpdateNewChannelMessage", "UpdateNewMessage"):
+                msg = update.message
+                mtype = type(msg).__name__
+                if mtype == "MessageService":
+                    await self._on_service(msg)
+                    return
+                if mtype != "Message":
+                    return
+                peer = msg.peer_id
+                if type(peer).__name__ == "PeerUser":
+                    if not msg.out and self.on_private:
+                        await self.on_private(peer.user_id, msg.message or "")
+                    return
+                chat_id = tg_utils.get_peer_id(peer)
+            elif kind == "UpdateShortMessage":
+                if not update.out and self.on_private:
+                    await self.on_private(update.user_id, update.message or "")
+                return
+            elif kind == "UpdateShortChatMessage":
+                chat_id = -update.chat_id
+                msg = SimpleNamespace(
+                    id=update.id, message=update.message, out=update.out, sender_id=update.from_id,
+                    fwd_from=update.fwd_from, reply_markup=None, via_bot_id=update.via_bot_id,
+                    entities=update.entities, media=None, post=False,
+                )
+            else:
+                return
+            if chat_id not in self._watched:
+                return
+            self.store.bump_activity(chat_id)  # in memory, written in batches
+            if msg.out or chat_id not in self.store.vpn_ok:
+                return
+            await self._radar(chat_id, msg, None)
+        except Exception:
+            log.exception("update handler failed")
+
+    async def _on_service(self, msg: Any) -> None:
+        """We were added to / joined / removed from a group."""
+        action = msg.action
+        name = type(action).__name__
+        me = self.me_id
+        if not me:
+            return
+        chat_id = msg.chat_id
+        joined = (name == "MessageActionChatAddUser" and me in (getattr(action, "users", None) or [])) or (
+            name in ("MessageActionChatJoinedByLink", "MessageActionChatJoinedByRequest") and msg.sender_id == me
+        )
+        if joined:
+            try:
+                await self._register_chat(await self.client.get_entity(chat_id))
+            except Exception:
+                log.debug("could not register new group", exc_info=True)
+        elif name == "MessageActionChatDeleteUser" and action.user_id == me and msg.sender_id != me:
+            if chat_id in self._watched:  # kicked
+                await self.store.mark_left(chat_id, "اخراج از گروه", blocked=True)
+                await self.refresh()
+                await self._event("kick", chat_id)
+                g = await self.store.group(chat_id)
+                await self._say(f"🚪 از «{g['title'] if g else chat_id}» اخراج شدیم")
+
+    async def on_new_chat(self, event) -> None:
+        """Telethon ChatAction adapter (kept for tools and tests)."""
+        try:
+            chat = await event.get_chat()
+        except Exception:
+            return
+        await self._register_chat(chat)
+
+    async def _register_chat(self, chat: Any) -> None:
+        """Register a group the moment we are added, instead of waiting for
+        someone to run sync by hand."""
+        if not isinstance(chat, (Channel, Chat)):
+            return
+        if isinstance(chat, Channel) and getattr(chat, "broadcast", False):
+            return
+        chat_id = full_chat_id(chat)
+        if chat_id in self._watched or not await self.may_own(chat_id):
+            return
+        await self.store.upsert_group(
+            chat_id,
+            getattr(chat, "title", None),
+            getattr(chat, "username", None),
+            int(getattr(chat, "participants_count", 0) or 0),
+            account_id=self.account_id,
+        )
+        await self.refresh()
+        log.info("new group registered: %s", getattr(chat, "title", chat_id))
+
+    async def on_message(self, event) -> None:
+        """Telethon NewMessage adapter (kept for tools and tests)."""
+        try:
+            chat = await event.get_chat()
+            chat_id = full_chat_id(chat)
+            if chat_id not in self._watched:
+                return
+            self.store.bump_activity(chat_id)
+            if chat_id not in self.store.vpn_ok:
+                return
+            await self._radar(chat_id, event.message, event.get_sender)
+        except Exception:
+            log.exception("on_message failed to score/queue lead")
+
+    async def _radar(self, chat_id: int, msg: Any, get_sender: Any) -> None:
+        """Run the radar on one message of a watched, manually approved group."""
+        try:
+            body = getattr(msg, "message", "") or ""
+            if len(body.strip()) < 3:
+                return
+            sender_id = getattr(msg, "sender_id", None)
+            if sender_id in self.own_ids:
+                return
+            verdict = classify_lead(body, message_meta(msg))
+            if verdict.category == "irrelevant" and not VPN_RE.search(verdict.normalized):
+                return  # not about VPNs at all: not even kept for analysis
+            msg_id = int(msg.id)
+            if await self.store.lead_exists(chat_id, msg_id):
+                return
+            await self.store.save_lead_candidate(
+                chat_id, msg_id, body[:4000], verdict.normalized, verdict.score,
+                verdict.category, ",".join(verdict.reasons), False, sender_id,
+            )
+            if verdict.category == "seller":
+                await self.store.bump_stat("lead_seller")
+                return
+            if not verdict.report:
+                await self.store.bump_stat("lead_irrelevant")
+                return
+            free = verdict.category == "free"
+            auto_text = (await self.store.get("free_reply_text") or "").strip() if free and self.st.get("free_reply") else ""
+            report = not (free and not self.st.get("lead_free"))
+            if verdict.category == "proxy" and not self.st.get("lead_proxy"):
+                await self.store.bump_stat("lead_proxy_off")
+                return
+            if not report and not auto_text:
+                return
+            if not isinstance(sender_id, int) or sender_id <= 0:
+                return
+            try:
+                sender = await (get_sender() if get_sender else self.client.get_entity(sender_id))
+            except Exception:
+                return
+            if sender is None or getattr(sender, "bot", False):
+                return
+            # one report per person per N hours, never for someone marked as a seller
+            slot = await self.store.claim_lead_slot(sender_id, self.st.get("lead_cooldown_h"))
+            if slot != "ok":
+                await self.store.bump_stat("lead_" + slot)
+                return
+
+            name = " ".join(filter(None, [getattr(sender, "first_name", None), getattr(sender, "last_name", None)]))
+            title, public_name = self._ginfo.get(chat_id) or (None, None)
+            if title is None:
+                g = await self.store.group(chat_id)
+                title, public_name = (g["title"], g["username"]) if g else (str(chat_id), None)
+            if public_name:
+                link = f"https://t.me/{public_name}/{msg_id}"
+            else:
+                raw_id = str(chat_id)
+                internal = raw_id[4:] if raw_id.startswith("-100") else raw_id.lstrip("-")
+                link = f"https://t.me/c/{internal}/{msg_id}"
+            if report:
+                await self.store.queue_lead_v2(
+                    group_id=chat_id, msg_id=msg_id, account_id=self.account_id, sender_id=sender_id,
+                    sender_name=(name or "کاربر")[:80], sender_username=getattr(sender, "username", None),
+                    group_title=str(title or chat_id)[:120], msg_link=link,
+                    body=body[:1500], category=verdict.category, score=verdict.score,
+                )
+                await self.store.bump_stat("lead_reported")
+            if auto_text:
+                await self._schedule_free_reply(chat_id, msg_id, auto_text, (name or "").split(" ")[0])
+        except Exception:
+            log.exception("radar failed")
+
+    # -- automatic answer to "anyone have a free config?" ------------------
+
+    FREE_GAP = 30          # seconds between two automatic answers of one account, at least
+    FREE_MAX_WAIT = 600    # an answer that would wait longer than this is dropped
+
+    async def _schedule_free_reply(self, chat_id: int, msg_id: int, text: str, first_name: str) -> None:
+        g = await self.store.group(chat_id)
+        if g is None or self.paused or self.limited_until > time.monotonic():
+            return
+        if has_link(text) and not group_wants_link(g, self.st):
+            await self.store.bump_stat("free_auto_nolink")  # a link here would be deleted, maybe muted
+            return
+        lo, hi = sorted((self.st.get("free_delay_min"), self.st.get("free_delay_max")))
+        now = time.monotonic()
+        delay = max(random.uniform(lo, hi), self._free_next - now)
+        if delay > self.FREE_MAX_WAIT:
+            await self.store.bump_stat("free_auto_dropped")
+            return
+        self._free_next = now + delay + self.FREE_GAP
+        body = text.replace("{name}", first_name or "دوست")
+        task = asyncio.create_task(self._free_reply(chat_id, msg_id, body, delay))
+        self._checks.add(task)
+        task.add_done_callback(self._checks.discard)
+
+    async def _free_reply(self, chat_id: int, msg_id: int, body: str, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            if not self.online or self.paused:
+                return
+            await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False)
+            await self.store.log_reply(chat_id, msg_id, actor_id=0, actor_name="🤖 جواب خودکار", mode="g",
+                                       template_id=None, body=body, ok=True)
+            await self.store.bump_stat("free_auto")
+        except asyncio.CancelledError:
+            raise
+        except UserBannedInChannelError:
+            await self._account_limited()
+        except Exception:
+            log.warning("automatic free reply failed", exc_info=True)
+            await self.store.bump_stat("free_auto_failed")
+
+    # -- posting ---------------------------------------------------------
+
+    async def post_once(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool = True) -> tuple[bool, str]:
+        body = text["body"] if with_link else nolink_body(text)
+        if not body:
+            return False, "no text for this group"
+        chat_id = group["chat_id"]
+        pct = self.st.get("voice_pct")
+        voice = pick_voice() if pct and not group["no_voice"] and random.randint(1, 100) <= pct else None
+        try:
+            sent, link_used = None, False
+            if voice:
+                try:
+                    sent = await self.client.send_file(chat_id, str(voice), voice_note=True)
+                except Exception as e:  # noqa: BLE001
+                    if type(e).__name__ not in VOICE_BLOCKED:
+                        raise
+                    # only voice is closed here: remember it and send the text instead
+                    await self.store.set_group_fields(chat_id, no_voice=1)
+            if sent is None:
+                sent = await self.client.send_message(chat_id, body, link_preview=False)
+                link_used = with_link and has_link(body)
+            msg_id = getattr(sent, "id", None)
+            await self.store.log_post(group["chat_id"], text["id"], True, with_link=with_link, msg_id=msg_id)
+            if isinstance(msg_id, int):
+                self._check_later(group["chat_id"], msg_id, link_used)
+            await self.store.bump_stat("posts")
+            log.info("posted in %s", group["title"])
+            return True, ""
+
+        except UserBannedInChannelError:
+            # Not this group: Telegram limited the whole ACCOUNT (spam). Leaving
+            # would throw away every group one by one, so pause the account.
+            await self.store.log_post(chat_id, text["id"], False, "UserBannedInChannel", with_link=with_link)
+            await self._account_limited()
+            return False, "account limited by Telegram"
+
+        except (ChatWriteForbiddenError, ChatAdminRequiredError, ForbiddenError) as e:
+            await self.store.log_post(chat_id, text["id"], False, type(e).__name__, with_link=with_link)
+            return False, await self._cannot_write(group, e)
+
+        except ChannelPrivateError:
+            reason = "اخراج یا حذف گروه"
+            await self.store.log_post(group["chat_id"], text["id"], False, "ChannelPrivate")
+            await self.store.mark_left(group["chat_id"], reason, blocked=True)
+            await self.refresh()
+            await self._say(f"🚪 از «{group['title']}» خارج شدیم — {reason}")
+            await self._event("kick", group["chat_id"])
+            return False, reason
+
+        except SlowModeWaitError as e:
+            await self.store.log_post(
+                group["chat_id"], text["id"], False, f"slowmode {e.seconds}s"
+            )
+            if e.seconds > 6 * 3600:
+                await self.leave(group["chat_id"], f"حالت آهسته {e.seconds//3600} ساعته")
+            return False, "slow mode"
+
+        except FloodWaitError as e:
+            log.warning("flood wait %ss", e.seconds)
+            await self.store.bump_stat("flood_waits")
+            await self._event("flood", group["chat_id"])
+            await self._say(f"⏳ تلگرام {e.seconds} ثانیه محدودیت گذاشت. صبر می‌کنم.")
+            await asyncio.sleep(e.seconds + 5)
+            return False, "flood wait"
+
+        except Exception as e:  # noqa: BLE001
+            log.exception("post failed in %s", group["chat_id"])
+            await self.store.log_post(group["chat_id"], text["id"], False, str(e)[:200])
+            return False, str(e)[:80]
+
+    # -- "I cannot write here" -------------------------------------------
+
+    LIMIT_PAUSE = 6 * 3600
+
+    async def _account_limited(self) -> None:
+        if self.limited_until > time.monotonic():
+            return
+        self.limited_until = time.monotonic() + self.LIMIT_PAUSE
+        await self._event("peerflood")
+        await self._say(
+            "⛔️ تلگرام این اکانت را برای ارسال در گروه‌ها محدود کرده (اسپم). ارسالش ۶ ساعت متوقف شد "
+            "و از هیچ گروهی خارج نمی‌شود. وضعیت دقیق را در @SpamBot ببین."
+        )
+
+    async def _write_block(self, chat_id: int) -> tuple[str, datetime | None]:
+        """Why can't we write? ('temp', until) / ('everyone', None) / ('perm', None) / ('unknown', None)"""
+        try:
+            entity = await self.client.get_entity(chat_id)  # fresh from Telegram, includes our restriction
+        except Exception:
+            return "unknown", None
+        everyone = getattr(entity, "default_banned_rights", None)
+        if everyone is not None and getattr(everyone, "send_messages", False):
+            return "everyone", None  # only admins can write in this group
+        mine = getattr(entity, "banned_rights", None)
+        if mine is not None and (getattr(mine, "send_messages", False) or getattr(mine, "send_plain", False)):
+            until = getattr(mine, "until_date", None)
+            if isinstance(until, datetime):
+                if until.tzinfo is None:
+                    until = until.replace(tzinfo=timezone.utc)
+                if until - datetime.now(timezone.utc) < timedelta(days=7):
+                    return "temp", until
+            return "perm", None
+        return "unknown", None
+
+    async def _cannot_write(self, group: Any, e: Exception) -> str:
+        """A temporary restriction (new members muted for a while, "join our
+        channel first" bots) must not cost us the group. Leave only when it is
+        permanent and still there a day later."""
+        chat_id = group["chat_id"]
+        now = datetime.now(timezone.utc)
+        recent = False  # were we restricted right after posting? then it was a reaction to our ad
+        if group["last_post_at"]:
+            try:
+                last = datetime.fromisoformat(group["last_post_at"])
+                recent = now - (last if last.tzinfo else last.replace(tzinfo=timezone.utc)) < timedelta(hours=3)
+            except ValueError:
+                pass
+        kind, until = await self._write_block(chat_id)
+        if kind == "temp":
+            await self.store.set_group_fields(chat_id, muted_until=(until + timedelta(minutes=2)).isoformat(timespec="seconds"))
+            if recent:
+                await self._event("mute", chat_id)
+            return "محدودیت موقت؛ بعد از پایانش دوباره امتحان می‌شود"
+        if kind == "everyone":
+            await self.leave(chat_id, "فقط ادمین‌ها می‌توانند بنویسند", blocked=True)
+            return "فقط ادمین‌ها می‌نویسند"
+        strikes = (group["write_strikes"] or 0) + 1
+        if strikes >= 2:
+            await self.leave(chat_id, "سکوت/محدودیت دائمی", blocked=True)
+            return "سکوت دائمی؛ خارج شدیم"
+        await self.store.set_group_fields(
+            chat_id, write_strikes=strikes,
+            muted_until=(now + timedelta(hours=24)).isoformat(timespec="seconds"),
+        )
+        if recent:
+            await self._event("mute", chat_id)
+        return "اجازه نوشتن نداریم؛ فردا یک بار دیگر امتحان می‌شود"
+
+    CHECK_AFTER = 90  # seconds; anti-link bots delete within a few seconds
+
+    def _check_later(self, chat_id: int, msg_id: int, link_used: bool) -> None:
+        task = asyncio.create_task(self._check_post(chat_id, msg_id, link_used))
+        self._checks.add(task)
+        task.add_done_callback(self._checks.discard)
+
+    async def _check_post(self, chat_id: int, msg_id: int, link_used: bool) -> None:
+        """Was the post deleted? A deleted link post means: no links in this group."""
+        try:
+            await asyncio.sleep(self.CHECK_AFTER)
+            msg = await self.client.get_messages(chat_id, ids=msg_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug("post check failed", exc_info=True)
+            return
+        deleted = msg is None or type(msg).__name__ == "MessageEmpty"
+        await self.store.post_checked(chat_id, msg_id, deleted)
+        g = await self.store.group(chat_id)
+        if g is None or (g["link_mode"] or "auto") != "auto" or not link_used:
+            return
+        if deleted and g["links_ok"] != 0:
+            await self.store.set_link_status(chat_id, 0, "پیام لینک‌دار پاک شد")
+            await self.store.bump_stat("link_deleted")
+            log.info("links not allowed in %s: our post was deleted", g["title"])
+        elif not deleted and g["links_ok"] is None:
+            await self.store.set_link_status(chat_id, 1, "پیام لینک‌دار ماند")
+
+    async def probe_links(self, g: Any) -> None:
+        """Before the first post: read the rules and the last messages of the
+        group (read only) to tell whether links are allowed."""
+        chat_id = g["chat_id"]
+        verdict, note = None, "نامشخص"
+        try:
+            entity = await self.client.get_entity(chat_id)
+            if isinstance(entity, Channel):
+                full = await self.client(functions.channels.GetFullChannelRequest(entity))
+            else:
+                full = await self.client(functions.messages.GetFullChatRequest(entity.id))
+            about = getattr(getattr(full, "full_chat", None), "about", "") or ""
+            verdict = link_rule_from_text(f"{getattr(entity, 'title', '')}\n{about}")
+            if verdict is not None:
+                note = "طبق قوانین گروه"
+        except Exception:
+            log.debug("could not read group rules", exc_info=True)
+        if verdict is None:
+            try:
+                msgs = await self.client.get_messages(chat_id, limit=40)
+                texts = [m for m in msgs if getattr(m, "message", None)]
+                linked = [m for m in texts if has_link(m.message) and m.sender_id not in self.own_ids]
+                senders = {m.sender_id for m in linked}
+                if len(linked) >= 3 and len(senders) >= 2:
+                    verdict, note = 1, "لینکِ دیگران در گروه می‌ماند"
+                elif len(texts) >= 15 and not linked:
+                    verdict, note = 0, "در پیام‌های اخیر هیچ لینکی نیست"
+            except Exception:
+                log.debug("could not read group history", exc_info=True)
+        await self.store.set_link_status(chat_id, verdict, note)
+
+    async def leave(self, chat_id: int, reason: str, blocked: bool = False, quiet: bool = False) -> None:
+        try:
+            await self.client.delete_dialog(chat_id)
+        except Exception:
+            log.debug("leave failed", exc_info=True)
+        await self.store.mark_left(chat_id, reason, blocked=blocked)
+        await self.refresh()
+        await self.store.bump_stat("left_groups")
+        if quiet:
+            return
+        g = await self.store.group(chat_id)
+        title = g["title"] if g else chat_id
+        await self._say(f"🚪 از «{title}» خارج شدیم — {reason}")
+
+    async def _say(self, text: str) -> bool:
+        if not self.notify:
+            return False
+        try:
+            result = await self.notify(f"👤 {self.label} · {text}")
+            # Older notify callbacks returned None on success; Control.say is
+            # patched below to return a real bool, so only True means success.
+            return result is True
+        except Exception:
+            log.warning("notify failed", exc_info=True)
+            return False
+
+    # -- loops -----------------------------------------------------------
+
+    async def posting_loop(self) -> None:
+        while True:
+            try:
+                if self.paused:
+                    await asyncio.sleep(60)
+                    continue
+                if self.st.in_quiet_hours():
+                    await asyncio.sleep(600)
+                    continue
+                if self.limited_until > time.monotonic():
+                    await asyncio.sleep(600)
+                    continue
+
+                if await pick_text(self.store) is None:
+                    await asyncio.sleep(300)
+                    continue
+                has_nolink = await pick_text(self.store, with_link=False) is not None
+                group = await pick_group(self.store, self.cfg, self.st, self.account_id, allow_nolink=has_nolink)
+                if group is None:
+                    await asyncio.sleep(600)
+                    continue
+                if (group["link_mode"] or "auto") == "auto" and not group["links_checked"]:
+                    await self.probe_links(group)
+                    group = await self.store.group(group["chat_id"]) or group
+                with_link = group_wants_link(group, self.st)
+                text = await pick_text(self.store, with_link)
+                if text is None:  # the group turned out to be no-link and there is no such text
+                    await asyncio.sleep(60)
+                    continue
+                await self.post_once(group, text, with_link)
+
+            except Exception:
+                log.exception("posting loop error")
+
+            await asyncio.sleep(await self.next_gap())
+
+    async def gap_range(self) -> tuple[int, int]:
+        """Seconds between two posts of this account: the settings, shorter in
+        peak hours, longer while warming up or braked."""
+        factor, _ = await pace_factor(self.store, self.cfg, self.st)
+        factor /= max(0.1, self.speed.factor)
+        lo = max(60, int(self.st.get("gap_min") * 60 * factor))
+        hi = max(lo + 60, int(self.st.get("gap_max") * 60 * factor))
+        return lo, hi
+
+    async def next_gap(self) -> int:
+        lo, hi = await self.gap_range()
+        return random.randint(lo, hi)
+
+    async def _join_conflict(self, chat_id: int) -> tuple[str, str] | None:
+        """(queue status, message) if this account must not be in the group."""
+        if await self.may_own(chat_id):
+            return None
+        g = await self.store.group(chat_id)
+        if g is not None and g["blocked"]:
+            return "skipped", "⛔️ یکی از اکانت‌ها قبلاً در این گروه محدود یا بن شده؛ اکانت دیگری عضو نمی‌شود"
+        owner = await self.store.account((g["account_id"] if g else None) or 1)
+        return "duplicate", f"↪️ «{owner['label'] if owner else 'اکانت دیگر'}» از قبل در این گروه است"
+
+    async def _do_join(self, job: sqlite3.Row) -> None:
+        link = job["link"]
+        acc = self.account_id
+        # Private invite links (t.me/+hash or /joinchat/hash) need a different
+        # API call than public @usernames. Using the wrong one just fails.
+        invite_hash = None
+        for marker in ("t.me/+", "t.me/joinchat/"):
+            if marker in link:
+                invite_hash = link.split(marker, 1)[1].split("?")[0].strip("/")
+                break
+
+        try:
+            if invite_hash:
+                updates = await self.client(
+                    functions.messages.ImportChatInviteRequest(invite_hash)
+                )
+                # Telegram does not always echo the chat back the same way, so
+                # ask separately rather than treating a quiet success as a
+                # failure - which is what made joined groups report as errors.
+                entity = None
+                chats = getattr(updates, "chats", None) or []
+                if chats:
+                    entity = chats[0]
+                else:
+                    try:
+                        check = await self.client(
+                            functions.messages.CheckChatInviteRequest(invite_hash)
+                        )
+                        entity = getattr(check, "chat", None)
+                    except Exception:
+                        log.debug("invite check failed", exc_info=True)
+            else:
+                entity = await self.client.get_entity(link)
+                conflict = await self._join_conflict(full_chat_id(entity))
+                if conflict:
+                    await self.store.finish_join(job["id"], conflict[0], conflict[1][:120], acc)
+                    await self._say(f"{conflict[1]}: {link}")
+                    return
+                await self.client(functions.channels.JoinChannelRequest(entity))
+        except UserAlreadyParticipantError:
+            if invite_hash:
+                check = await self.client(
+                    functions.messages.CheckChatInviteRequest(invite_hash)
+                )
+                entity = getattr(check, "chat", None)
+                if entity is None:
+                    await self.store.finish_join(job["id"], "joined", account_id=acc)
+                    await self.sync_dialogs()
+                    await self.store.approve_active_groups()
+                    await self._say(f"از قبل عضو بودیم؛ گروه‌های فعال برای پایش تأیید شدند: {link}")
+                    return
+            else:
+                entity = await self.client.get_entity(link)
+        except InviteRequestSentError:
+            await self.store.finish_join(job["id"], "requested", account_id=acc)
+            await self._say(f"📨 درخواست عضویت فرستاده شد، منتظر تأیید ادمین: {link}")
+            return
+        except (InviteHashExpiredError, ValueError) as e:
+            await self.store.finish_join(job["id"], "failed", str(e)[:120])
+            await self._say(f"❌ لینک نامعتبر یا منقضی: {link}")
+            return
+        except FloodWaitError as e:
+            # only this account waits; the others keep joining
+            self.join_blocked_until = time.monotonic() + e.seconds + 5
+            await self._event("flood")
+            await self._say(
+                f"⏳ تلگرام برای عضویت {e.seconds//60} دقیقه محدودیت گذاشت. "
+                "این اکانت صبر می‌کند، بقیه ادامه می‌دهند."
+            )
+            return
+        except ChannelsTooMuchError:
+            self.full = True  # the link stays queued for another account
+            await self._say("📦 این اکانت به سقف گروه‌های تلگرام رسیده؛ عضویت‌های بعدی با اکانت‌های دیگر است.")
+            return
+        except Exception as e:  # noqa: BLE001
+            await self.store.finish_join(job["id"], "failed", str(e)[:120])
+            await self._say(f"❌ عضویت ناموفق: {link}\n{str(e)[:100]}")
+            return
+
+        if entity is None:
+            await self.store.finish_join(job["id"], "joined", account_id=acc)
+            await self.sync_dialogs()
+            await self.store.approve_active_groups()
+            await self._say(f"✅ عضویت ثبت شد و گروه‌های فعال برای پایش سرنخ تأیید شدند: {link}")
+            return
+
+        try:
+            full = await self.client.get_entity(entity)
+            joined_chat_id = full_chat_id(full)
+            # an invite link only reveals the group after joining
+            conflict = await self._join_conflict(joined_chat_id)
+            if conflict:
+                try:
+                    await self.client.delete_dialog(joined_chat_id)
+                except Exception:
+                    log.debug("leaving duplicate failed", exc_info=True)
+                await self.store.finish_join(job["id"], conflict[0], conflict[1][:120], acc)
+                await self._say(f"{conflict[1]}؛ این اکانت دوباره خارج شد: {getattr(full, 'title', link)}")
+                return
+            await self.store.upsert_group(
+                joined_chat_id,
+                getattr(full, "title", None),
+                getattr(full, "username", None),
+                int(getattr(full, "participants_count", 0) or 0),
+                account_id=acc,
+            )
+            await self.store.set_vpn_approved(joined_chat_id, True)
+        except Exception:
+            log.debug("could not read joined group", exc_info=True)
+
+        await self.store.finish_join(job["id"], "joined", account_id=acc)
+        await self.store.bump_stat("joins")
+        await self.refresh()
+        await self._say(f"✅ عضو شدیم: {getattr(entity, 'title', link)}")
+
+    async def daily_census(self) -> None:
+        """روزی یک بار تعداد پیام هر گروه را از تلگرام می‌پرسد.
+        به‌جای گوش دادن به تک‌تک پیام‌ها، فقط آیدی آخرین پیام را
+        می‌گیرد. اختلافش با دیروز یعنی تعداد پیام ۲۴ ساعت."""
+        while True:
+            try:
+                for g in await self.store.active_groups(self.account_id):
+                    try:
+                        msgs = await self.client.get_messages(g["chat_id"], limit=1)
+                        last_id = msgs[0].id if msgs else 0
+                        await self.store.record_census(g["chat_id"], last_id)
+                        await asyncio.sleep(3)
+                    except Exception:
+                        log.debug("census failed for %s", g["chat_id"], exc_info=True)
+            except Exception:
+                log.exception("census loop error")
+            await asyncio.sleep(24 * 3600)
+
+    PRUNE_GRACE = timedelta(hours=24)  # warning before leaving
+    PRUNE_PER_DAY = 10                  # at most this many low-activity leaves per account per day
+    PRUNE_CONFIRMS = 15                 # Telegram look-ups per round, to stay gentle
+
+    async def _msgs_per_day(self, chat_id: int, days: int) -> float | None:
+        """Messages per day straight from Telegram: in a supergroup message ids
+        count up, so (newest id - id N days ago) / N. Two light calls."""
+        if not str(chat_id).startswith("-100"):
+            return None
+        try:
+            newest = await self.client.get_messages(chat_id, limit=1)
+            if not newest:
+                return 0.0
+            old = await self.client.get_messages(
+                chat_id, limit=1, offset_date=datetime.now(timezone.utc) - timedelta(days=days)
+            )
+            if not old:
+                return None  # the group is younger than the window
+            return max(0, newest[0].id - old[0].id) / days
+        except Exception:
+            log.debug("message count check failed", exc_info=True)
+            return None
+
+    async def _dead_reason(self, g: Any, observed: int, counts: dict[int, int], leads: set[int],
+                           days: int, confirm: bool) -> str | None:
+        """Why this group is not worth its slot, or None."""
+        if g["keep"] or g["chat_id"] in leads:
+            return None
+        joined = g["joined_at"]
+        if joined:
+            try:
+                j = datetime.fromisoformat(joined)
+                if datetime.now(timezone.utc) - (j if j.tzinfo else j.replace(tzinfo=timezone.utc)) < timedelta(days=days):
+                    return None  # too soon to judge
+            except ValueError:
+                pass
+        if g["members"] and g["members"] < self.st.get("min_members"):
+            return f"فقط {fa(g['members'])} عضو"
+        if observed < days:
+            return None  # we have not been watching long enough
+        per_day = counts.get(g["chat_id"], 0) / observed
+        limit = self.st.get("min_msgs_per_day")
+        if per_day >= limit:
+            return None
+        # Telegram does not push every message of every group, so a low count
+        # alone proves nothing: in a supergroup ask Telegram before deciding.
+        if str(g["chat_id"]).startswith("-100"):
+            if not confirm:
+                return None
+            real = await self._msgs_per_day(g["chat_id"], days)
+            if real is None or real >= limit:
+                return None  # could not confirm, or it is alive after all
+            per_day = real
+        return f"روزی حدود {fa(round(per_day))} پیام"
+
+    async def prune_loop(self) -> None:
+        """Leave groups that are too small or too quiet - carefully: never a
+        group marked 'keep' or one that brought a lead, a day's warning first,
+        and at most a few a day."""
+        await asyncio.sleep(1800)
+        while True:
+            try:
+                await self._prune_round()
+            except Exception:
+                log.exception("prune loop error")
+            await asyncio.sleep(6 * 3600)
+
+    async def _prune_round(self) -> None:
+        if not self.st.get("auto_leave"):
+            await self.store.clear_prunes(self.account_id)
+            return
+        days = max(3, self.cfg.judge_after_days)
+        observed, counts = await self.store.activity_window(days)
+        leads = await self.store.lead_groups()
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat(timespec="seconds")
+
+        # 1. groups whose warning ran out: check again, then leave
+        stat_key = f"pruned_{self.account_id}"
+        done_today = (await self.store.stats()).get(stat_key, 0)
+        left: list[str] = []
+        for g in await self.store.prune_list(self.account_id):
+            if g["prune_at"] > now_iso:
+                continue
+            reason = await self._dead_reason(g, observed, counts, leads, days, confirm=True)
+            if reason is None:
+                await self.store.set_group_fields(g["chat_id"], prune_at=None, prune_reason=None)
+                continue
+            if done_today >= self.PRUNE_PER_DAY:
+                break
+            await self.leave(g["chat_id"], f"کم‌فعالیت: {reason}", quiet=True)
+            await self.store.bump_stat(stat_key)
+            done_today += 1
+            left.append(g["title"] or str(g["chat_id"]))
+        if left:
+            await self._say(f"🧹 از {len(left)} گروه کم‌فعالیت خارج شدم: " + "، ".join(left[:10]))
+
+        # 2. new candidates get a day's warning
+        confirms, marked = 0, 0
+        for g in await self.store.active_groups(self.account_id):
+            if g["prune_at"]:
+                continue
+            looks_quiet = observed >= days and counts.get(g["chat_id"], 0) / max(1, observed) < self.st.get("min_msgs_per_day")
+            confirm = confirms < self.PRUNE_CONFIRMS
+            reason = await self._dead_reason(g, observed, counts, leads, days, confirm=confirm)
+            if confirm and looks_quiet and not (g["members"] and g["members"] < self.st.get("min_members")):
+                confirms += 1  # one Telegram look-up spent
+            if reason is None:
+                continue
+            await self.store.set_group_fields(
+                g["chat_id"], prune_at=(now + self.PRUNE_GRACE).isoformat(timespec="seconds"), prune_reason=reason
+            )
+            marked += 1
+        if marked and self.notify:
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🧹 مرور فهرست", callback_data="h:prune")]])
+            try:
+                await self.notify(
+                    f"👤 {self.label} · 🧹 {marked} گروه کم‌فعالیت پیدا شد. ۲۴ ساعت دیگر از آن‌ها خارج می‌شوم، "
+                    "مگر در پنل «📌 نگه‌دار» بزنی.", reply_markup=kb,
+                )
+            except TypeError:
+                await self._say(f"🧹 {marked} گروه کم‌فعالیت پیدا شد؛ ۲۴ ساعت دیگر خارج می‌شوم.")
+
+
+# ==========================================================================
+# 5b. ACCOUNTS - several Telegram accounts side by side
+# ==========================================================================
+#
+# Each account runs in its own supervised task: if one is disconnected,
+# banned or its session expires, the others keep posting. Groups are never
+# shared: every group belongs to one account (see Poster.may_own).
+
+
+class LoginError(Exception):
+    """A login step failed in a way the admin should simply read."""
+
+
+@dataclass
+class LoginFlow:
+    client: Any
+    phone: str
+    session: str
+    code_hash: str = ""
+
+
+def _session_file(session: str) -> Path:
+    return Path(session if session.endswith(".session") else session + ".session")
+
+
+def mask_phone(phone: str | None) -> str:
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) < 6:
+        return "—"
+    return f"+{digits[:4]}…{digits[-2:]}"
+
+
+class Accounts:
+    RECONNECT_DELAYS = (60, 300, 900, 1800)
+
+    def __init__(self, store: Store, cfg: Config, st: "Settings", client_factory: Any = None) -> None:
+        self.store = store
+        self.cfg = cfg
+        self.st = st
+        self.posters: dict[int, Poster] = {}
+        self._tasks: dict[int, asyncio.Task] = {}
+        self._stopping: set[int] = set()
+        self._paused = cfg.paused
+        self.notify: Any = None   # Control.say
+        self.on_dm: Any = None    # Control.on_dm(event, account_id)
+        self.send_lead: Any = None  # Control.send_lead(html, keyboard) -> message id
+        self.own_ids: set[int] = set()  # user ids of our accounts: never a lead
+        self.logins: dict[int, LoginFlow] = {}  # admin user id -> login in progress
+        self.client_factory = client_factory or (
+            # sequential_updates: one update at a time instead of a task per
+            # update - bursts in busy groups no longer pile up in memory
+            lambda session: TelegramClient(
+                session, cfg.api_id, cfg.api_hash, entity_cache_limit=400, sequential_updates=True
+            )
+        )
+
+    # -- pause ------------------------------------------------------------
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @paused.setter
+    def paused(self, value: bool) -> None:
+        self._paused = value
+        for p in self.posters.values():
+            self._apply_pause(p)
+
+    def _apply_pause(self, poster: Poster) -> None:
+        poster.paused = self._paused or not poster.enabled
+
+    async def set_enabled(self, account_id: int, enabled: bool) -> None:
+        await self.store.update_account(account_id, enabled=int(enabled))
+        poster = self.posters.get(account_id)
+        if poster:
+            poster.enabled = enabled
+            self._apply_pause(poster)
+
+    # -- lookup ------------------------------------------------------------
+
+    def poster(self, account_id: int | None) -> Poster | None:
+        return self.posters.get(account_id or 1)
+
+    def online(self) -> list[Poster]:
+        return [p for p in self.posters.values() if p.online]
+
+    async def _say(self, text: str) -> None:
+        if self.notify:
+            try:
+                await self.notify(text)
+            except Exception:
+                log.warning("notify failed", exc_info=True)
+
+    # -- lifecycle ---------------------------------------------------------
+
+    async def start_all(self) -> None:
+        await self.store.ensure_first_account(self.cfg.session)
+        for row in await self.store.accounts():
+            await self.start(row)
+
+    async def start(self, row: sqlite3.Row, client: Any = None, quiet: bool = False) -> bool:
+        """Connect one account and start its loops. Never raises."""
+        account_id, label = row["id"], row["label"] or account_label(row["id"])
+        if account_id in self.posters:
+            return True
+        try:
+            client = client or self.client_factory(row["session"])
+            if not client.is_connected():
+                await client.connect()
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                await self.store.update_account(
+                    account_id, status="needs_login",
+                    status_note="نشست تلگرام معتبر نیست؛ اکانت را حذف و دوباره اضافه کن",
+                )
+                if not quiet:
+                    await self._say(f"🔴 {label}: نشست تلگرام معتبر نیست (احتمالاً از دستگاه دیگری خارج شده). "
+                                    "از پنل حذف و دوباره اضافه‌اش کن.")
+                return False
+            me = await client.get_me()
+        except Exception as e:  # noqa: BLE001
+            log.exception("account %s failed to start", account_id)
+            await self.store.update_account(account_id, status="error", status_note=str(e)[:200])
+            if not quiet:
+                await self._say(f"🔴 {label} وصل نشد: {str(e)[:150]}")
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            return False
+
+        name = " ".join(filter(None, [getattr(me, "first_name", ""), getattr(me, "last_name", "")]))
+        await self.store.update_account(
+            account_id, status="active", status_note=None, user_id=me.id,
+            username=getattr(me, "username", None), name=name or None,
+            phone=getattr(me, "phone", None) or row["phone"],
+        )
+        poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
+        self.own_ids.add(me.id)
+        poster.own_ids = self.own_ids
+        poster.enabled = bool(row["enabled"])
+        poster.notify = self.notify
+        poster.online = True
+        self._apply_pause(poster)
+        self.posters[account_id] = poster
+
+        poster.on_event = self.refresh_speed
+        poster.me_id = me.id
+        await self.refresh_speed(account_id, notify=False)
+
+        async def on_private(user_id: int, text: str, _client=client, _account_id=account_id) -> None:
+            if not self.on_dm:
+                return
+
+            async def get_sender() -> Any:
+                return await _client.get_entity(user_id)
+            await self.on_dm(SimpleNamespace(message=SimpleNamespace(message=text), get_sender=get_sender), _account_id)
+
+        poster.on_private = on_private
+        client.add_event_handler(poster.on_raw, events.Raw(types=[
+            tl_types.UpdateNewChannelMessage, tl_types.UpdateNewMessage,
+            tl_types.UpdateShortMessage, tl_types.UpdateShortChatMessage,
+        ]))
+        try:
+            await poster.sync_dialogs()
+        except Exception:
+            log.exception("dialog sync failed for account %s", account_id)
+        self._tasks[account_id] = asyncio.create_task(self._supervise(poster))
+        log.info("account %s (%s) online", account_id, label)
+        return True
+
+    async def _supervise(self, poster: Poster) -> None:
+        account_id = poster.account_id
+        posting = asyncio.create_task(poster.posting_loop())
+        pruning = asyncio.create_task(poster.prune_loop())
+        reason = ""
+        try:
+            await poster.client.run_until_disconnected()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            reason = f"{type(e).__name__}: {e}"
+            log.exception("account %s crashed", account_id)
+        finally:
+            posting.cancel()
+            pruning.cancel()
+            for t in list(poster._checks):
+                t.cancel()
+            poster.online = False
+            if self.posters.get(account_id) is poster:
+                self.posters.pop(account_id, None)
+            if self._tasks.get(account_id) is asyncio.current_task():
+                self._tasks.pop(account_id, None)
+
+        if account_id in self._stopping:
+            self._stopping.discard(account_id)
+            return
+
+        await self.store.update_account(account_id, status="error", status_note=(reason or "اتصال قطع شد")[:200])
+        await self._say(f"🔴 {poster.label} قطع شد{': ' + reason[:150] if reason else ''}. "
+                        "خودم دوباره وصلش می‌کنم؛ بقیه اکانت‌ها کار می‌کنند.")
+        for delay in self.RECONNECT_DELAYS:
+            await asyncio.sleep(delay)
+            row = await self.store.account(account_id)
+            if row is None or row["removed_at"] or account_id in self.posters:
+                return
+            if await self.start(row, quiet=True):
+                await self._say(f"🟢 {row['label']} دوباره وصل شد.")
+                return
+            row = await self.store.account(account_id)
+            if row is not None and row["status"] == "needs_login":
+                await self._say(f"🔴 {row['label']}: نشست معتبر نیست؛ باید دوباره اضافه شود.")
+                return
+        await self._say(f"🔴 {poster.label} وصل نشد. از پنل «🔄 اتصال دوباره» را بزن.")
+
+    # -- speed: warm-up and the automatic brake ------------------------------
+
+    async def refresh_speed(self, account_id: int, notify: bool = True) -> Speed | None:
+        poster = self.posters.get(account_id)
+        row = await self.store.account(account_id)
+        if poster is None or row is None:
+            return None
+        posts, events = await self.store.account_health_inputs(account_id)
+        sp = compute_speed(row, posts, events, self.st)
+        before, poster.speed = poster.speed, sp
+        if not notify:
+            return sp
+        label = row["label"]
+        stored = row["health_level"] or 0
+        if sp.health != stored:
+            await self.store.update_account(account_id, health_level=sp.health)
+            numbers = (f"{fa(sp.removals, 1 if sp.removals % 1 else 0)} اخراج/محدودیت از "
+                       f"{fa(sp.posts)} ارسال در ۲۴ ساعت گذشته")
+            if sp.health > stored:
+                if sp.mode == "manual":
+                    action = "سرعت دستی است و تغییرش ندادم؛ بهتر است کمش کنی."
+                elif not self.st.get("auto_brake"):
+                    action = "ترمز خودکار خاموش است."
+                else:
+                    action = f"سرعتش خودکار به {fa(sp.pct)}٪ کم شد و با بهتر شدن وضع برمی‌گردد."
+                await self._say(f"⚠️ {label}: وضعیت «{sp.health_name}» — {numbers}. {action}")
+            elif sp.health == 0:
+                await self._say(f"✅ {label}: وضعیت دوباره عادی شد؛ سرعت به {fa(sp.pct)}٪ برگشت.")
+        if before.warm_day is not None and sp.warm_day is None and row["warm_start"]:
+            await self._say(f"🌱 گرم‌کردن {label} تمام شد؛ از این به بعد با سرعت کامل کار می‌کند.")
+        return sp
+
+    async def speed_loop(self) -> None:
+        """Warm-up moves with time and old kicks age out: recompute regularly."""
+        while True:
+            await asyncio.sleep(600)
+            for account_id in list(self.posters):
+                try:
+                    await self.refresh_speed(account_id)
+                except Exception:
+                    log.exception("speed refresh failed for %s", account_id)
+
+    async def set_speed(self, account_id: int, **fields: Any) -> Speed | None:
+        """Panel changes (manual %, auto, warm-up) take effect immediately."""
+        await self.store.update_account(account_id, **fields)
+        return await self.refresh_speed(account_id, notify=False)
+
+    async def stop(self, account_id: int, logout: bool = False) -> None:
+        poster = self.posters.get(account_id)
+        if poster is None:
+            return
+        self._stopping.add(account_id)
+        try:
+            if logout:
+                await poster.client.log_out()
+            else:
+                await poster.client.disconnect()
+        except Exception:
+            log.warning("could not disconnect account %s", account_id, exc_info=True)
+            try:
+                await poster.client.disconnect()
+            except Exception:
+                pass
+        task = self._tasks.pop(account_id, None)
+        if task is not None:
+            try:
+                await asyncio.wait_for(task, 10)
+            except Exception:
+                task.cancel()
+        self.posters.pop(account_id, None)
+        self._stopping.discard(account_id)
+
+    async def reconnect(self, account_id: int) -> bool:
+        row = await self.store.account(account_id)
+        if row is None or row["removed_at"]:
+            return False
+        if account_id in self.posters:
+            await self.stop(account_id)
+        return await self.start(row)
+
+    async def remove(self, account_id: int) -> int:
+        """Log the account out of Telegram and stop managing its groups."""
+        row = await self.store.account(account_id)
+        if row is None:
+            return 0
+        if account_id in self.posters:
+            await self.stop(account_id, logout=True)
+        else:
+            try:
+                _session_file(row["session"]).unlink(missing_ok=True)
+            except Exception:
+                log.debug("session file not removed", exc_info=True)
+        released = await self.store.release_account_groups(account_id)
+        await self.store.update_account(account_id, removed_at=utcnow(), status="removed", enabled=0)
+        return released
+
+    # -- adding an account from the bot ------------------------------------
+
+    def _new_session(self) -> str:
+        folder = HERE / "sessions"
+        folder.mkdir(mode=0o700, exist_ok=True)  # a session file is full access to the account
+        try:
+            folder.chmod(0o700)
+        except OSError:
+            pass
+        return str(folder / f"acc_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{random.randint(100, 999)}")
+
+    async def login_start(self, admin_id: int, phone: str) -> None:
+        await self.login_cancel(admin_id)
+        digits = re.sub(r"\D", "", phone)
+        for row in await self.store.accounts():
+            if row["phone"] and re.sub(r"\D", "", row["phone"]) == digits:
+                raise LoginError(f"این شماره قبلاً به‌عنوان «{row['label']}» اضافه شده.")
+        session = self._new_session()
+        client = self.client_factory(session)
+        try:
+            await client.connect()
+            sent = await client.send_code_request("+" + digits)
+        except Exception:
+            await self._discard(client, session)
+            raise
+        self.logins[admin_id] = LoginFlow(client, "+" + digits, session, sent.phone_code_hash)
+
+    async def login_code(self, admin_id: int, code: str) -> int | None:
+        """Account id when logged in, None when a 2FA password is needed."""
+        flow = self.logins.get(admin_id)
+        if flow is None:
+            raise LoginError("ورود منقضی شده؛ از اول شروع کن.")
+        try:
+            await flow.client.sign_in(phone=flow.phone, code=code, phone_code_hash=flow.code_hash)
+        except SessionPasswordNeededError:
+            return None
+        except PhoneCodeExpiredError:
+            await self.login_cancel(admin_id)
+            raise
+        return await self._login_finish(admin_id)
+
+    async def login_password(self, admin_id: int, password: str) -> int:
+        flow = self.logins.get(admin_id)
+        if flow is None:
+            raise LoginError("ورود منقضی شده؛ از اول شروع کن.")
+        await flow.client.sign_in(password=password)
+        return await self._login_finish(admin_id)
+
+    async def _login_finish(self, admin_id: int) -> int:
+        flow = self.logins.pop(admin_id)
+        me = await flow.client.get_me()
+        for row in await self.store.accounts():
+            if row["user_id"] == me.id:
+                # a second session of an account we already run: drop it
+                try:
+                    await flow.client.log_out()
+                except Exception:
+                    await self._discard(flow.client, flow.session)
+                raise LoginError(f"این اکانت قبلاً به‌عنوان «{row['label']}» اضافه شده.")
+        account_id = await self.store.add_account(flow.session, phone=flow.phone, user_id=me.id)
+        row = await self.store.account(account_id)
+        await self.start(row, client=flow.client)
+        return account_id
+
+    async def login_cancel(self, admin_id: int) -> None:
+        flow = self.logins.pop(admin_id, None)
+        if flow is not None:
+            await self._discard(flow.client, flow.session)
+
+    @staticmethod
+    async def _discard(client: Any, session: str) -> None:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        try:
+            _session_file(session).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    # -- joining: one queue, spread over the accounts -----------------------
+
+    async def pick_join_account(self) -> Poster | None:
+        """The account with the fewest groups that may still join today."""
+        overview = await self.store.account_overview()
+        per_day = self.st.get("joins_per_day")
+        now = time.monotonic()
+        best: tuple[int, float] | None = None
+        choice = None
+        for p in self.online():
+            if not p.enabled or p.full or p.join_blocked_until > now or p.limited_until > now:
+                continue
+            o = overview.get(p.account_id, {})
+            if o.get("joins", 0) >= joins_allowed(p.speed, per_day) or o.get("groups", 0) >= self.cfg.max_groups:
+                continue
+            key = (o.get("groups", 0), random.random())
+            if best is None or key < best:
+                best, choice = key, p
+        return choice
+
+    async def join_loop(self) -> None:
+        while True:
+            try:
+                job = await self.store.next_join()
+                if job is None:
+                    await asyncio.sleep(120)
+                    continue
+                poster = await self.pick_join_account()
+                if poster is None:  # every account is at today's cap, full or waiting
+                    await asyncio.sleep(600)
+                    continue
+                await poster._do_join(job)
+                await asyncio.sleep(self._join_delay())
+            except Exception:
+                log.exception("join loop error")
+                await asyncio.sleep(300)
+
+    def _join_delay(self) -> int:
+        """Space joins so the daily allowance actually fits in the day.
+
+        A fixed 20-120 minute gap caps you at roughly 20 joins a day no matter
+        what the allowance says, which makes a setting of 50 meaningless. The
+        gap is derived from the allowance instead, with the configured values
+        acting as floor and ceiling - per account, so with several accounts
+        the shared queue moves proportionally faster.
+        """
+        per_day = max(1, self.st.get("joins_per_day"))
+        quiet = (24 - self.st.get("quiet_start") + self.st.get("quiet_end")) % 24
+        active_minutes = (24 - quiet) * 60
+        target = active_minutes / per_day
+
+        floor = self.st.get("join_gap_min")
+        ceiling = self.st.get("join_gap_max")
+        base = max(min(target, ceiling), min(floor, target))
+        # several accounts share the queue; a slow (new or braked) one counts less
+        base /= max(1.0, sum(min(1.0, p.speed.factor) for p in self.online() if p.enabled))
+        # keep it irregular: 60% to 140% of the target
+        return max(60, int(random.uniform(base * 0.6, base * 1.4) * 60))
+
+    # -- lead reports (shared by all accounts) -------------------------------
+
+    async def notify_with_markup(self, text: str, markup=None) -> bool:
+        if not self.notify: return False
+        try:
+            try: result = await self.notify(text, reply_markup=markup, chat_id=self.cfg.lead_chat_id)
+            except TypeError: result = await self.notify(text)
+            return result is True
+        except Exception:
+            log.warning("lead notification failed", exc_info=True)
+            return False
+
+    async def lead_account_label(self, account_id: int | None) -> str | None:
+        """The account's name on a report - only worth showing with several accounts."""
+        accounts = await self.store.accounts()
+        if len(accounts) <= 1:
+            return None
+        for a in accounts:
+            if a["id"] == (account_id or 1):
+                return a["label"]
+        return None
+
+    async def retry_pending_leads_loop(self) -> None:
+        """Send queued reports; after 8 failures, leave them marked failed."""
+        while True:
+            try:
+                pending = await self.store.pending_leads(limit=5)
+                for row in pending:
+                    group_id, msg_id = row["group_id"], row["msg_id"]
+                    try:
+                        if (row["fmt"] or 1) >= 2 and self.send_lead:
+                            text = render_lead(
+                                row, account=await self.lead_account_label(row["account_id"]),
+                                tz=self.cfg.tz_offset,
+                            )
+                            message_id = await self.send_lead(text, lead_main_kb(group_id, msg_id))
+                            sent = bool(message_id)
+                            if sent:
+                                await self.store.update_lead(group_id, msg_id, report_msg_id=message_id)
+                        else:  # queued by the old version: plain text, no reply button
+                            markup = lead_main_kb(group_id, msg_id, reply=False) if TELEGRAM_READY else None
+                            sent = await self.notify_with_markup(row["report_text"], markup)
+                        if sent:
+                            await self.store.mark_lead_reported(group_id, msg_id)
+                        else:
+                            await self.store.record_lead_failure(
+                                group_id, msg_id, "notification returned failure"
+                            )
+                    except Exception as exc:
+                        log.exception("lead report retry failed")
+                        await self.store.record_lead_failure(
+                            group_id, msg_id, f"{type(exc).__name__}: {exc}"
+                        )
+                    await asyncio.sleep(3)
+            except Exception:
+                log.exception("retry_pending_leads_loop error")
+            await asyncio.sleep(1)
+
+    # -- answering a lead from the account that saw it ---------------------
+
+    @staticmethod
+    async def _resolve_sender(client: Any, lead: Any) -> Any:
+        try:
+            return await client.get_input_entity(lead["sender_id"])
+        except Exception:
+            pass
+        if lead["sender_username"]:
+            try:
+                return await client.get_input_entity(lead["sender_username"])
+            except Exception:
+                pass
+        # the group message itself carries the access needed to reach its sender
+        msg = await client.get_messages(lead["group_id"], ids=lead["msg_id"])
+        if msg is not None and getattr(msg, "sender_id", None) == lead["sender_id"]:
+            peer = await msg.get_input_sender()
+            if peer is not None:
+                return peer
+        raise LookupError("sender not found")
+
+    async def send_reply(self, lead: Any, text: str, mode: str) -> str | None:
+        """Send text to a lead: mode 'g' = reply in the group, 'p' = private
+        message. Returns None on success, otherwise a reason the team can read."""
+        poster = self.poster(lead["account_id"])
+        if poster is None or not poster.online:
+            return "اکانتی که این پیام را دیده الان وصل نیست."
+        client = poster.client
+        try:
+            if mode == "p":
+                peer = await self._resolve_sender(client, lead)
+                await client.send_message(peer, text, link_preview=False)
+                # if they answer, the conversation shows up in the DM bridge
+                await self.store.touch_dm(lead["sender_id"], lead["sender_username"], lead["sender_name"])
+                await self.store.bump_stat("dm_out")
+            else:
+                await client.send_message(lead["group_id"], text, reply_to=lead["msg_id"], link_preview=False)
+            await self.store.bump_stat("lead_replies")
+            return None
+        except Exception as e:  # noqa: BLE001
+            log.warning("lead reply failed: %s", type(e).__name__, exc_info=True)
+            if type(e).__name__ == "PeerFloodError":
+                await poster._event("peerflood")  # Telegram flagged it for spam: brake hard
+            return reply_error_text(e)
+
+
+# ==========================================================================
+# 6a. BOT LAYER - the control bot runs on Telethon, not aiogram
+# ==========================================================================
+#
+# aiogram builds the whole Bot API as pydantic models when it is imported,
+# about 130 MB of RAM. Telethon is loaded for the accounts anyway and can log
+# in as a bot, so the control bot now costs almost nothing extra. These small
+# classes keep the names the panel code was written against.
+
+
+class ParseMode:
+    HTML = "HTML"
+
+
+class TelegramBadRequest(Exception):
+    pass
+
+
+class TelegramRetryAfter(Exception):
+    def __init__(self, retry_after: int) -> None:
+        super().__init__(f"retry after {retry_after}s")
+        self.retry_after = retry_after
+
+
+@dataclass
+class InlineKeyboardButton:
+    text: str
+    callback_data: str | None = None
+    url: str | None = None
+
+
+@dataclass
+class InlineKeyboardMarkup:
+    inline_keyboard: list
+
+
+@dataclass
+class LinkPreviewOptions:
+    is_disabled: bool = True
+
+
+@dataclass
+class BotCommand:
+    command: str
+    description: str
+
+
+@dataclass
+class BotCommandScopeChat:
+    chat_id: int
+
+
+@dataclass
+class BufferedInputFile:
+    data: bytes
+    filename: str
+
+
+@dataclass
+class FSInputFile:
+    path: Any
+
+
+@dataclass
+class TgUser:
+    id: int
+    first_name: str = ""
+    last_name: str | None = None
+    username: str | None = None
+    is_bot: bool = False
+
+    @classmethod
+    def of(cls, entity: Any, fallback_id: int | None = None) -> "TgUser | None":
+        if entity is None:
+            return cls(id=fallback_id) if fallback_id else None
+        return cls(
+            id=entity.id,
+            first_name=getattr(entity, "first_name", None) or getattr(entity, "title", "") or "",
+            last_name=getattr(entity, "last_name", None),
+            username=getattr(entity, "username", None),
+            is_bot=bool(getattr(entity, "bot", False)),
+        )
+
+
+@dataclass
+class TgChat:
+    id: int
+    type: str = "private"  # private / group / supergroup
+
+    @classmethod
+    def of(cls, chat_id: int) -> "TgChat":
+        if chat_id > 0:
+            return cls(chat_id, "private")
+        return cls(chat_id, "supergroup" if str(chat_id).startswith("-100") else "group")
+
+
+@dataclass
+class MsgRef:
+    message_id: int
+
+
+class Message:
+    """What a handler sees of a message: the fields the panel uses, nothing more."""
+
+    __slots__ = ("bot", "message_id", "chat", "from_user", "text", "caption", "entities",
+                 "caption_entities", "reply_markup", "reply_to_message", "voice", "audio",
+                 "contact", "forwarded", "forwarded_from_channel", "_raw", "_reply")
+
+    def __init__(self, bot: Any, message_id: int, chat: TgChat, from_user: TgUser | None = None,
+                 text: str | None = None, raw: Any = None, reply_to: Any = None, voice: Any = None,
+                 audio: Any = None, contact: Any = None, entities: Any = (), reply_markup: Any = None,
+                 forwarded: bool = False, forwarded_from_channel: bool = False) -> None:
+        self.bot, self.message_id, self.chat, self.from_user = bot, message_id, chat, from_user
+        self.text, self.caption = text, None
+        self.entities, self.caption_entities = list(entities or []), []
+        self.reply_markup = reply_markup
+        self._reply = reply_to if isinstance(reply_to, Message) else None
+        rid = reply_to.message_id if isinstance(reply_to, (Message, MsgRef)) else reply_to
+        self.reply_to_message = MsgRef(rid) if rid else None
+        self.voice, self.audio, self.contact = voice, audio, contact
+        self.forwarded, self.forwarded_from_channel = forwarded, forwarded_from_channel
+        self._raw = raw
+
+    @classmethod
+    def from_telethon(cls, bot: Any, msg: Any, sender: Any) -> "Message":
+        markup = None
+        rm = getattr(msg, "reply_markup", None)
+        if type(rm).__name__ == "ReplyInlineMarkup":
+            markup = InlineKeyboardMarkup([
+                [InlineKeyboardButton(text=b.text, url=getattr(b, "url", None)) for b in row.buttons]
+                for row in rm.rows
+            ])
+        media = getattr(msg, "media", None)
+        contact = None
+        if type(media).__name__ == "MessageMediaContact":
+            contact = SimpleNamespace(phone_number=media.phone_number)
+        fwd = getattr(msg, "fwd_from", None)
+        return cls(
+            bot, msg.id, TgChat.of(msg.chat_id), TgUser.of(sender, msg.sender_id), msg.message or "",
+            raw=msg, reply_to=msg.reply_to_msg_id, voice=msg.voice, audio=msg.audio, contact=contact,
+            entities=msg.entities, reply_markup=markup, forwarded=fwd is not None,
+            forwarded_from_channel=fwd is not None and (
+                type(getattr(fwd, "from_id", None)).__name__ == "PeerChannel" or bool(getattr(fwd, "channel_post", None))
+            ),
+        )
+
+    async def answer(self, text: str, parse_mode: str | None = None, reply_markup: Any = None, **kw: Any) -> "Message":
+        return await self.bot.send_message(self.chat.id, text, parse_mode=parse_mode, reply_markup=reply_markup, **kw)
+
+    async def reply(self, text: str, parse_mode: str | None = None, reply_markup: Any = None, **kw: Any) -> "Message":
+        return await self.bot.send_message(self.chat.id, text, parse_mode=parse_mode, reply_markup=reply_markup,
+                                           reply_to=self.message_id, **kw)
+
+    async def delete(self) -> None:
+        await self.bot.delete_message(self.chat.id, self.message_id)
+
+    async def get_reply(self) -> "Message | None":
+        """The replied-to message in full (one request; only a few commands need it)."""
+        if self._reply is not None or self.reply_to_message is None or self._raw is None:
+            return self._reply
+        r = await self._raw.get_reply_message()
+        if r is None:
+            return None
+        return Message.from_telethon(self.bot, r, await r.get_sender())
+
+
+class CallbackQuery:
+    __slots__ = ("id", "data", "from_user", "message", "_answer", "_get_message")
+
+    def __init__(self, data: str, from_user: TgUser, message: Message, answer: Any = None,
+                 get_message: Any = None, id: str = "") -> None:
+        self.id, self.data, self.from_user, self.message = id, data, from_user, message
+        self._answer, self._get_message = answer, get_message
+
+    async def answer(self, text: str | None = None, show_alert: bool = False) -> None:
+        if self._answer:
+            await self._answer(text, show_alert)
+
+    async def get_message(self) -> Message | None:
+        return await self._get_message() if self._get_message else None
+
+
+class Bot:
+    """The few Bot API calls the panel makes, on a Telethon bot session."""
+
+    def __init__(self, client: Any) -> None:
+        self.client = client
+        self.username: str | None = None
+
+    @staticmethod
+    def _buttons(markup: Any) -> Any:
+        if markup is None:
+            return None
+        rows = [
+            [Button.url(b.text, b.url) if b.url else Button.inline(b.text, (b.callback_data or "").encode())
+             for b in row]
+            for row in markup.inline_keyboard if row
+        ]
+        return rows or None
+
+    @staticmethod
+    def _preview(options: Any, disable: Any) -> bool:
+        if disable is not None:
+            return not disable
+        if options is not None:
+            return not getattr(options, "is_disabled", True)
+        return False  # panel messages never need a link preview
+
+    @staticmethod
+    async def _call(coro: Any) -> Any:
+        try:
+            return await coro
+        except FloodWaitError as e:
+            raise TelegramRetryAfter(e.seconds) from e
+        except MessageNotModifiedError as e:
+            raise TelegramBadRequest("message is not modified") from e
+
+    async def send_message(self, chat_id: int, text: str, parse_mode: str | None = None, reply_markup: Any = None,
+                           link_preview_options: Any = None, disable_web_page_preview: Any = None,
+                           reply_to: int | None = None) -> Message:
+        sent = await self._call(self.client.send_message(
+            chat_id, text, parse_mode="html" if parse_mode == ParseMode.HTML else None,
+            buttons=self._buttons(reply_markup), link_preview=self._preview(link_preview_options, disable_web_page_preview),
+            reply_to=reply_to,
+        ))
+        return Message(self, sent.id, TgChat.of(chat_id), text=text, raw=sent)
+
+    async def edit_message_text(self, text: str, chat_id: int, message_id: int, parse_mode: str | None = None,
+                                reply_markup: Any = None, link_preview_options: Any = None,
+                                disable_web_page_preview: Any = None) -> None:
+        await self._call(self.client.edit_message(
+            chat_id, message_id, text, parse_mode="html" if parse_mode == ParseMode.HTML else None,
+            buttons=self._buttons(reply_markup), link_preview=self._preview(link_preview_options, disable_web_page_preview),
+        ))
+
+    async def delete_message(self, chat_id: int, message_id: int) -> None:
+        await self.client.delete_messages(chat_id, [message_id])
+
+    async def send_document(self, chat_id: int, document: Any, caption: str | None = None) -> None:
+        if isinstance(document, FSInputFile):  # streamed from disk, never loaded whole into RAM
+            await self._call(self.client.send_file(chat_id, str(document.path), caption=caption, force_document=True))
+            return
+        import io
+        f = io.BytesIO(document.data)
+        f.name = document.filename
+        await self._call(self.client.send_file(chat_id, f, caption=caption, force_document=True))
+
+    async def send_voice(self, chat_id: int, voice: FSInputFile, caption: str | None = None) -> None:
+        await self._call(self.client.send_file(chat_id, str(voice.path), voice_note=True, caption=caption))
+
+    async def download(self, message: Message, destination: Any) -> None:
+        await self.client.download_media(message._raw, file=str(destination))
+
+    async def set_my_commands(self, commands: list, scope: Any = None) -> None:
+        if scope is not None:
+            target = tl_types.BotCommandScopePeer(peer=await self.client.get_input_entity(scope.chat_id))
+        else:
+            target = tl_types.BotCommandScopeDefault()
+        await self.client(functions.bots.SetBotCommandsRequest(
+            scope=target, lang_code="",
+            commands=[tl_types.BotCommand(command=c.command, description=c.description) for c in commands],
+        ))
+
+
+# ==========================================================================
+# 6. CONTROL BOT
+# ==========================================================================
+
+
+#: Telegram group links in any of the shapes people actually paste.
+_LINK_RE = re.compile(
+    r"(?:https?://)?t\.me/(?:joinchat/|\+)?[A-Za-z0-9_\-]{4,}(?:/[A-Za-z0-9_\-]+)?",
+    re.IGNORECASE,
+)
+
+
+def find_group_links(text: str) -> list[str]:
+    """Pull group links out of a plain message.
+
+    Typing /join before every link is busywork, so any bare link dropped in
+    the admin chat is queued automatically.
+    """
+    out: list[str] = []
+    for raw in _LINK_RE.findall(text or ""):
+        link = raw if raw.startswith("http") else f"https://{raw}"
+        tail = link.rsplit("/", 1)[-1].lower()
+        # skip message links (t.me/group/1234) and bot deep links
+        if tail.isdigit() or tail.endswith("bot"):
+            continue
+        if link not in out:
+            out.append(link)
+    return out
+
+
+def _esc(s: str | None) -> str:
+    return html.escape(s or "")
+
+
+class Control:
+    def __init__(self, bot: Bot, store: Store, cfg: Config, mgr: Accounts) -> None:
+        self.bot = bot
+        self.store = store
+        self.cfg = cfg
+        self.mgr = mgr
+        self.st = mgr.st
+        mgr.notify = self.say
+        mgr.on_dm = self.on_dm
+        mgr.send_lead = self.send_lead
+        # report message -> custom reply armed by "✍️ متن دلخواه"
+        self._custom: dict[tuple[int, int, int], tuple[int, int, str, float]] = {}
+        for p in mgr.posters.values():
+            p.notify = self.say
+        self.panel = Panel(self)
+        self._register()
+
+    async def say(self, text: str, reply_markup=None, chat_id: int | None = None) -> bool:
+        try:
+            await self.bot.send_message(
+                chat_id or self.cfg.control_chat_id, text, reply_markup=reply_markup, disable_web_page_preview=True
+            )
+            return True
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+            return False
+        except Exception:
+            log.warning("say failed", exc_info=True)
+            return False
+
+    # -- morning report and backup -------------------------------------
+
+    async def best_texts(self, min_sent: int = 20) -> tuple[list[tuple], list[tuple]]:
+        """([(rate, deleted rate, text id, with link, numbers)] best first, [too little data])."""
+        live = {t["id"] for t in await self.store.texts()}
+        ranked, thin = [], []
+        for (tid, wl), r in (await self.store.text_results()).items():
+            if tid not in live:
+                continue
+            if r["sent"] < min_sent:
+                thin.append((tid, wl, r))
+                continue
+            ranked.append((100 * r["kicked"] / r["sent"], 100 * r["deleted"] / r["sent"], tid, wl, r))
+        ranked.sort(key=lambda x: (x[0], x[1], -x[4]["sent"]))
+        return ranked, thin
+
+    async def build_report(self, days_ago: int = 1) -> str:
+        d = await self.store.day_summary(days_ago)
+        s, per = d["stats"], d["accounts"]
+
+        def tot(key: str) -> int:
+            return sum(x[key] for x in per.values())
+
+        when = "دیروز" if days_ago == 1 else "امروز تا این لحظه" if days_ago == 0 else f"{fa(days_ago)} روز پیش"
+        lines = [
+            f"📬 <b>گزارش {when}</b> — {jalali_label(d['day'])}",
+            _SEP,
+            f"📤 ارسال: <b>{fa(tot('posts'))}</b>   (🔗 {fa(tot('link'))} با لینک · 🚫 {fa(tot('nolink'))} بدون لینک)",
+            f"➕ عضویت: {fa(tot('joins'))}   🚪 خروج: {fa(s.get('left_groups', 0))}",
+            f"🛑 اخراج/سکوت: {fa(tot('kicks'))}   🗑 پیام پاک‌شده: {fa(tot('deleted'))}",
+            f"🔎 سرنخ: {fa(s.get('lead_reported', 0))} گزارش · {fa(s.get('lead_replies', 0))} پاسخ"
+            + (f" · {fa(s.get('free_auto', 0))} جواب خودکار رایگان" if s.get("free_auto") else ""),
+            f"✉️ پیام خصوصی: {fa(s.get('dm_in', 0))} دریافت · {fa(s.get('dm_out', 0))} پاسخ",
+            "",
+            "<b>👤 اکانت‌ها</b>",
+        ]
+        overview = await self.store.account_overview()
+        warnings: list[str] = []
+        for row in await self.store.accounts():
+            poster = self.mgr.posters.get(row["id"])
+            x = per.get(row["id"], {})
+            groups = overview.get(row["id"], {}).get("groups", 0)
+            label = _esc(row["label"])
+            if poster is None or not poster.online:
+                lines.append(f"🔴 {label} — قطع")
+                warnings.append(f"{label} وصل نیست")
+                continue
+            sp = poster.speed
+            icon = "⏸" if not poster.enabled else ["🟢", "🟡", "🟠", "🔴"][sp.health]
+            extra = f" · 🌱 روز {fa(sp.warm_day)}" if sp.warm_day else ""
+            kicks = f" · 🛑 {fa(x['kicks'])}" if x.get("kicks") else ""
+            lines.append(f"{icon} {label} — ⚡️{fa(sp.pct)}٪{extra} · {fa(groups)} گروه · {fa(x.get('posts', 0))} ارسال{kicks}")
+            if poster.limited_until > time.monotonic():
+                warnings.append(f"{label} از طرف تلگرام محدود شده (اسپم)")
+            elif sp.health >= 2:
+                warnings.append(f"{label} اخراج زیاد دارد ({sp.health_name})")
+        ranked, _ = await self.best_texts()
+        if ranked:
+            rate, dele, tid, wl, r = ranked[0]
+            lines += ["", f"🏆 کم‌دردسرترین متن (۳۰ روز): #{fa(tid)} {'🔗' if wl else '🚫'} — "
+                          f"{fa(rate, 1)}٪ اخراج · {fa(dele, 1)}٪ پاک‌شده از {fa(r['sent'])} ارسال"]
+        texts = await self.store.texts()
+        links = await self.store.link_summary()
+        if not texts:
+            warnings.append("هیچ متن تبلیغی نیست")
+        elif links["no"] and not any(nolink_body(t) for t in texts):
+            warnings.append(f"متن بدون لینک نداری؛ {fa(links['no'])} گروه بی‌تبلیغ ماندند")
+        pending = await self.store.prune_list()
+        if pending:
+            warnings.append(f"{fa(len(pending))} گروه کم‌فعالیت در صف خروج است")
+        if self.mgr.paused:
+            warnings.append("ارسال کلی متوقف است")
+        if warnings:
+            lines += ["", "<b>⚠️ هشدارها</b>"] + [f"• {w}" for w in warnings]
+        lines += ["", f"<i>💾 رم ربات: {fa(round(rss_mb()))} مگابایت</i>"]
+        return "\n".join(lines)
+
+    async def send_report(self, chat_id: int | None = None, days_ago: int = 1) -> None:
+        await self.bot.send_message(
+            chat_id or self.cfg.control_chat_id, await self.build_report(days_ago), parse_mode=ParseMode.HTML,
+            reply_markup=_kb([_b("🛰 باز کردن پنل", "h:home")]),
+        )
+
+    async def send_backup(self, chat_id: int | None = None) -> int:
+        """A compressed copy of the database to the admin's chat. Session files
+        and .env are left out on purpose: they are full access to the accounts."""
+        import gzip, shutil, tempfile
+        day = self.cfg.local_now().strftime("%Y-%m-%d")
+        folder = tempfile.mkdtemp(prefix="herald-backup-")
+        raw = os.path.join(folder, "herald.db")
+        out = os.path.join(folder, f"herald-backup-{day}.db.gz")
+        try:
+            self.store.snapshot(raw)
+            with open(raw, "rb") as src, gzip.open(out, "wb", compresslevel=6) as dst:
+                shutil.copyfileobj(src, dst, 1 << 16)
+            size = os.path.getsize(out)
+            caption = (
+                f"💾 بکاپ دیتابیس Herald — {jalali_label(day)}\n"
+                f"{fa(round(size / 1024))} کیلوبایت · {fa(len(await self.store.active_groups()))} گروه · "
+                f"{fa(len(await self.store.texts()))} متن · {fa(len(await self.store.accounts()))} اکانت\n\n"
+                "برگرداندن: ربات را خاموش کن، فایل‌های herald.db-wal و herald.db-shm را پاک کن، فایل را از حالت gz "
+                "خارج کن (gunzip) و به اسم herald.db جای فایل فعلی بگذار. (راهنمای کامل: /help report)\n"
+                "نشست اکانت‌ها و فایل .env عمداً داخلش نیست."
+            )
+            await self.bot.send_document(chat_id or self.cfg.control_chat_id, FSInputFile(out), caption=caption)
+            await self.store.set("last_backup", utcnow())
+            return size
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    async def report_loop(self) -> None:
+        await asyncio.sleep(120)
+        while True:
+            try:
+                await self.report_tick()
+            except Exception:
+                log.exception("report / backup failed")
+            await asyncio.sleep(300)
+
+    async def report_tick(self, now: datetime | None = None) -> None:
+        """Once a day after the report hour: yesterday's report, then the backup
+        if it is due. A restart in between does not send them twice."""
+        local = now or self.cfg.local_now()
+        if local.hour < self.st.get("report_hour"):
+            return
+        today = local.strftime("%Y-%m-%d")
+        if self.st.get("report_on") and await self.store.get("last_report_day") != today:
+            await self.send_report()
+            await self.store.set("last_report_day", today)
+        every = self.st.get("backup_days")
+        if every > 0:
+            last = await self.store.get("last_backup")
+            due = True
+            if last:
+                try:
+                    last_dt = datetime.fromisoformat(last)
+                    due = datetime.now(timezone.utc) - last_dt >= timedelta(days=every) - timedelta(hours=1)
+                except ValueError:
+                    pass
+            if due:
+                await self.send_backup()
+
+    async def send_lead(self, text: str, kb: Any) -> int:
+        """Post a lead report to the management group; 0 if it failed."""
+        try:
+            msg = await self.bot.send_message(
+                self.cfg.lead_chat_id, text, parse_mode=ParseMode.HTML, reply_markup=kb,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+            return msg.message_id
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except Exception:
+            log.warning("lead report failed", exc_info=True)
+        return 0
+
+    # -- incoming direct messages ---------------------------------------
+
+    async def on_dm(self, event, account_id: int = 1) -> None:
+        """Someone wrote to one of the accounts. Show it to the admin."""
+        try:
+            sender = await event.get_sender()
+            if not isinstance(sender, User) or getattr(sender, "bot", False):
+                return
+
+            name = " ".join(
+                filter(None, [getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])
+            ).strip()
+            username = getattr(sender, "username", None)
+            await self.store.touch_dm(sender.id, username, name)
+            await self.store.bump_stat("dm_in")
+
+            head = f"@{_esc(username)}" if username else _esc(name) or "بدون نام"
+            poster = self.mgr.poster(account_id)
+            to = f"  →  👤 {_esc(poster.label)}" if poster and len(self.mgr.posters) > 1 else ""
+            msg = await self.bot.send_message(
+                self.cfg.control_chat_id,
+                f"📩 <b>{head}</b>  <code>{sender.id}</code>{to}\n\n"
+                f"{_esc(event.message.message or '[بدون متن]')}\n\n"
+                f"<i>برای جواب دادن، روی همین پیام ریپلای کن</i>",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            await self.store.map_control_msg(msg.message_id, sender.id, account_id)
+        except Exception:
+            log.exception("dm bridge failed")
+
+    async def cmd_leadcsv(self, m: Message) -> None:
+        n = await self.send_lead_csv(m.chat.id)
+        await m.answer(f"CSV ارسال شد ({n} ردیف).")
+
+    async def send_lead_csv(self, chat_id: int | None = None) -> int:
+        import csv, io
+        rows = await self.store.lead_feedback_export()
+        buf = io.StringIO(newline="")
+        fields = ["group_id","msg_id","original_text","normalized_text","score","category","reasons","ruleset_version","sampled","created_at","feedback","actor_id","feedback_at"]
+        writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows: writer.writerow({k: row[k] for k in fields if k in row.keys()})
+        payload = buf.getvalue().encode("utf-8-sig")
+        await self.bot.send_document(chat_id or self.cfg.control_chat_id, BufferedInputFile(payload, filename="herald_leads_feedback.csv"), caption=f"Phase 1 lead export · {len(rows)} rows · ruleset {LEAD_RULESET_VERSION}")
+        return len(rows)
+
+    async def on_reply(self, m: Message) -> None:
+        """A reply in the admin chat goes back to whoever wrote in."""
+        if not m.reply_to_message:
+            return
+        found = await self.store.user_for_control_msg(m.reply_to_message.message_id)
+        if found is None:
+            return
+        user_id, account_id = found
+        if not await self.store.knows_user(user_id):
+            await m.reply("این کاربر را نمی‌شناسم.")
+            return
+        # the answer goes out from the same account the person wrote to
+        poster = self.mgr.poster(account_id)
+        if poster is None or not poster.online:
+            await m.reply("❌ اکانتی که این پیام را گرفته الان وصل نیست.")
+            return
+
+        try:
+            await poster.client.send_message(user_id, m.text or "")
+            await self.store.bump_stat("dm_out")
+            await m.reply("✅ فرستاده شد")
+        except FloodWaitError as e:
+            await m.reply(f"⏳ محدودیت {e.seconds} ثانیه‌ای — بعداً امتحان کن")
+        except Exception as e:  # noqa: BLE001
+            await m.reply(f"❌ نرسید: {str(e)[:120]}")
+
+    # -- commands --------------------------------------------------------
+
+    def _register(self) -> None:
+        # Only the admins may drive the bot, and only in their private chat
+        # with it. Anyone else - in a private chat or in any group - gets no
+        # answer at all, so the bot does not even reveal that it is a panel.
+        # The exceptions: the buttons under lead reports in the management
+        # group, and a custom reply a team member armed with "✍️ متن دلخواه".
+        p = self.panel
+
+        def cmd(*names: str) -> Any:
+            wanted = set(names)
+
+            def match(m: Message) -> bool:
+                parts = (m.text or "")[1:].split(maxsplit=1) if (m.text or "").startswith("/") else []
+                if not parts:
+                    return False
+                name, _, at = parts[0].partition("@")
+                if at and self.bot.username and at.lower() != self.bot.username.lower():
+                    return False
+                return name.lower() in wanted
+            return match
+
+        self._routes: list[tuple[Any, Any]] = [
+            (self.is_custom_reply, self.on_custom_reply),
+            # screens - every one of these opens with buttons
+            (cmd("start", "panel", "menu"), p.cmd_home),
+            (cmd("help"), p.cmd_help),
+            (cmd("stats"), p.cmd_stats),
+            (cmd("groups", "limits"), p.cmd_groups),
+            (cmd("texts"), p.cmd_texts),
+            (cmd("queue"), p.cmd_queue),
+            (cmd("peak"), p.cmd_peak),
+            (cmd("voices"), p.cmd_voices),
+            (cmd("settings"), p.cmd_settings),
+            (cmd("leads"), p.cmd_leads),
+            (cmd("cancel"), p.cmd_cancel),
+            # quick text commands, kept for anyone used to them
+            (cmd("addtext"), self.cmd_addtext),
+            (cmd("deltext"), self.cmd_deltext),
+            (cmd("join"), self.cmd_join),
+            (cmd("leave"), self.cmd_leave),
+            (cmd("addvoice"), self.cmd_addvoice),
+            (cmd("delvoice"), self.cmd_delvoice),
+            (cmd("pause"), self.cmd_pause),
+            (cmd("resume"), self.cmd_resume),
+            (cmd("leadcsv"), self.cmd_leadcsv),
+            # an open "send me a text / link / voice" prompt takes the next message
+            (p.is_awaited, p.on_input),
+            # anything that is a reply and not a command is a DM answer
+            (lambda m: m.reply_to_message is not None, self.on_reply),
+            # a bare link with no command queues a join
+            (lambda m: bool(m.text or m.caption), self.on_bare_link),
+        ]
+        self._callbacks: list[tuple[str, Any]] = [
+            ("vf:", self.on_lead_feedback),
+            ("ld:", self.on_lead_action),
+            ("h:", p.on_callback),
+            ("", p.on_stale),  # buttons left over from an old panel
+        ]
+
+    def _admin_pm(self, chat: TgChat, user: TgUser | None) -> bool:
+        return chat.type == "private" and user is not None and user.id in self.cfg.admin_ids
+
+    async def feed_message(self, m: Message) -> None:
+        if not (self._admin_pm(m.chat, m.from_user) or self.is_custom_reply(m)):
+            return
+        for match, handler in self._routes:
+            if match(m):
+                await handler(m)
+                return
+
+    async def feed_callback(self, cq: CallbackQuery) -> None:
+        data = cq.data or ""
+        team = cq.message.chat.id == self.cfg.lead_chat_id and data.startswith(("vf:", "ld:"))
+        if not (self._admin_pm(cq.message.chat, cq.from_user) or team):
+            return
+        for prefix, handler in self._callbacks:
+            if data.startswith(prefix):
+                await handler(cq)
+                return
+
+    async def on_tg_message(self, event: Any) -> None:
+        """Telethon -> panel. Cheap checks first: strangers cost nothing."""
+        try:
+            if event.out:
+                return
+            if event.is_private and event.sender_id not in self.cfg.admin_ids:
+                return
+            if not event.is_private and event.chat_id != self.cfg.lead_chat_id:
+                return
+            sender = await event.get_sender()
+            await self.feed_message(Message.from_telethon(self.bot, event.message, sender))
+        except Exception:
+            log.exception("bot message handler failed")
+
+    async def on_tg_callback(self, event: Any) -> None:
+        try:
+            sender = await event.get_sender()
+
+            async def answer(text: str | None, alert: bool) -> None:
+                try:
+                    await event.answer(text or None, alert=alert)
+                except Exception:
+                    log.debug("callback answer failed", exc_info=True)
+
+            async def get_message() -> Message | None:
+                raw = await event.get_message()
+                return Message.from_telethon(self.bot, raw, None) if raw else None
+
+            cq = CallbackQuery(
+                data=(event.data or b"").decode("utf-8", "ignore"), from_user=TgUser.of(sender, event.sender_id),
+                message=Message(self.bot, event.message_id, TgChat.of(event.chat_id)),
+                answer=answer, get_message=get_message, id=str(event.query.query_id),
+            )
+            await self.feed_callback(cq)
+        except Exception:
+            log.exception("bot callback handler failed")
+
+    async def setup_commands(self) -> None:
+        """The / menu in each admin's chat, so nobody has to remember names."""
+        commands = [
+            BotCommand(command="panel", description="پنل مدیریت"),
+            BotCommand(command="stats", description="آمار امروز"),
+            BotCommand(command="groups", description="گروه‌ها"),
+            BotCommand(command="texts", description="متن‌های تبلیغ"),
+            BotCommand(command="queue", description="صف عضویت"),
+            BotCommand(command="leads", description="سرنخ‌ها و پاسخ‌های آماده"),
+            BotCommand(command="settings", description="تنظیمات"),
+            BotCommand(command="cancel", description="لغو ورودی در انتظار"),
+            BotCommand(command="help", description="راهنما"),
+        ]
+        for admin in self.cfg.admin_ids:
+            try:
+                await self.bot.set_my_commands(commands, scope=BotCommandScopeChat(chat_id=admin))
+            except Exception:
+                log.warning("could not set bot commands for %s", admin, exc_info=True)
+
+    @staticmethod
+    def _actor(user: Any) -> str:
+        return (" ".join(filter(None, [user.first_name, user.last_name])) or str(user.id))[:40]
+
+    async def _redraw_lead(self, chat_id: int, message_id: int, gid: int, mid: int,
+                           kb: Any = None, extra: str = "") -> None:
+        row = await self.store.lead(gid, mid)
+        if row is None:
+            return
+        text = render_lead(
+            row, await self.store.lead_replies(gid, mid),
+            account=await self.mgr.lead_account_label(row["account_id"]), extra=extra,
+            tz=self.cfg.tz_offset,
+        )
+        try:
+            await self.bot.edit_message_text(
+                text=text, chat_id=chat_id, message_id=message_id, parse_mode=ParseMode.HTML,
+                reply_markup=kb or lead_main_kb(gid, mid, row["feedback"]),
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except TelegramBadRequest as e:
+            if "not modified" not in str(e).lower():
+                raise
+
+    async def on_lead_feedback(self, cq: CallbackQuery) -> None:
+        try:
+            _, group_raw, msg_raw, feedback = cq.data.split(":", 3)
+            if feedback not in FEEDBACK_LABELS:
+                await cq.answer("گزینه نامعتبر است", show_alert=True)
+                return
+            gid, mid = int(group_raw), int(msg_raw)
+            previous = await self.store.save_lead_feedback(gid, mid, feedback, int(cq.from_user.id))
+            lead = await self.store.lead(gid, mid)
+            note = ""
+            if lead is not None and (lead["fmt"] or 1) >= 2:
+                await self.store.update_lead(gid, mid, feedback=feedback, feedback_by=self._actor(cq.from_user))
+                if lead["sender_id"]:
+                    if feedback == "seller":
+                        await self.store.set_seller(lead["sender_id"], True)
+                        note = " · دیگر از این فرد گزارشی نمی‌آید"
+                    elif lead["feedback"] == "seller":
+                        await self.store.set_seller(lead["sender_id"], False)
+                await self._redraw_lead(cq.message.chat.id, cq.message.message_id, gid, mid)
+            else:  # a report from the old version: plain text, edited in place
+                old = await cq.get_message()
+                current = (old.text if old else "") or ""
+                marker = "\n\n📝 بازخورد ثبت‌شده:"
+                updated = current.split(marker, 1)[0] + marker + " " + FEEDBACK_LABELS[feedback]
+                try:
+                    await self.bot.edit_message_text(updated, cq.message.chat.id, cq.message.message_id,
+                                                     reply_markup=lead_main_kb(gid, mid, feedback, reply=False))
+                except TelegramBadRequest:
+                    pass
+            await cq.answer(("تغییر کرد: " if previous else "ثبت شد: ") + FEEDBACK_LABELS[feedback] + note)
+        except Exception:
+            log.exception("lead feedback failed")
+            await cq.answer("ثبت بازخورد ناموفق بود؛ لاگ را بررسی کن.", show_alert=True)
+
+    # -- answering a lead ------------------------------------------------------
+
+    def _reply_mode(self, lead: Any, asked: str) -> str:
+        if asked in ("g", "p"):
+            return asked
+        if lead["reply_mode"] in ("g", "p"):
+            return lead["reply_mode"]
+        return "p" if self.st.get("lead_reply_pv") else "g"
+
+    async def _reply_menu(self, lead: Any, mode: str) -> tuple[Any, str]:
+        gid, mid = lead["group_id"], lead["msg_id"]
+        templates = await self.store.templates()
+        g, p = ("● ", "") if mode == "g" else ("", "● ")
+        rows = [[
+            InlineKeyboardButton(text=f"{g}↩️ ریپلای در گروه", callback_data=f"ld:r:{gid}:{mid}:g"),
+            InlineKeyboardButton(text=f"{p}✉️ پیوی", callback_data=f"ld:r:{gid}:{mid}:p"),
+        ]]
+        for t in templates[:8]:
+            rows.append([InlineKeyboardButton(text=f"💬 {_short(t['body'], 32)}", callback_data=f"ld:s:{gid}:{mid}:{t['id']}:{mode}")])
+        rows.append([InlineKeyboardButton(text="✍️ متن دلخواه", callback_data=f"ld:c:{gid}:{mid}:{mode}")])
+        rows.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data=f"ld:b:{gid}:{mid}")])
+        account = await self.store.account(lead["account_id"] or 1)
+        via = f" از «{_esc(account['label'])}»" if account else ""
+        where = "ریپلای روی پیامش در گروه" if mode == "g" else "پیام خصوصی"
+        hint = f"💬 <b>پاسخ{via}</b> — به‌صورت {where}"
+        if not templates:
+            hint += "\n<i>هنوز پاسخ آماده‌ای نیست؛ از پنل ربات › 🔎 سرنخ‌ها › 💬 پاسخ‌های آماده اضافه کن.</i>"
+        return InlineKeyboardMarkup(inline_keyboard=rows), hint
+
+    async def _deliver(self, lead: Any, body: str, mode: str, actor: Any, template_id: int | None) -> str | None:
+        gid, mid = lead["group_id"], lead["msg_id"]
+        if await self.store.recent_same_reply(gid, mid, template_id, body):
+            return "همین پاسخ چند دقیقه پیش برای این نفر فرستاده شد."
+        first = (lead["sender_name"] or "").split(" ")[0] or "دوست"
+        text = body.replace("{name}", first)
+        error = await self.mgr.send_reply(lead, text, mode)
+        await self.store.log_reply(
+            gid, mid, actor_id=actor.id, actor_name=self._actor(actor), mode=mode,
+            template_id=template_id, body=text, ok=error is None, error=error,
+        )
+        return error
+
+    async def on_lead_action(self, cq: CallbackQuery) -> None:
+        try:
+            parts = cq.data.split(":")
+            action, gid, mid = parts[1], int(parts[2]), int(parts[3])
+            lead = await self.store.lead(gid, mid)
+            if lead is None or (lead["fmt"] or 1) < 2:
+                await cq.answer("این گزارش قدیمی است و پاسخ از این‌جا برایش ممکن نیست.", show_alert=True)
+                return
+            chat_id, report_id = cq.message.chat.id, cq.message.message_id
+
+            if action == "r":  # open the reply menu / switch group <-> private
+                mode = self._reply_mode(lead, parts[4] if len(parts) > 4 else "-")
+                if parts[4:5] and parts[4] in ("g", "p"):
+                    await self.store.update_lead(gid, mid, reply_mode=mode)
+                kb, hint = await self._reply_menu(lead, mode)
+                await self._redraw_lead(chat_id, report_id, gid, mid, kb=kb, extra=hint)
+                await cq.answer()
+            elif action == "b":
+                self._custom.pop((chat_id, report_id, cq.from_user.id), None)
+                await self._redraw_lead(chat_id, report_id, gid, mid)
+                await cq.answer()
+            elif action == "c":  # arm a custom reply for this person, on this report
+                mode = self._reply_mode(lead, parts[4] if len(parts) > 4 else "-")
+                self._custom[(chat_id, report_id, cq.from_user.id)] = (gid, mid, mode, time.monotonic() + 300)
+                kb, hint = await self._reply_menu(lead, mode)
+                hint += "\n✍️ <b>حالا روی همین پیام ریپلای کن و متنت را بفرست</b> (تا ۵ دقیقه)."
+                await self._redraw_lead(chat_id, report_id, gid, mid, kb=kb, extra=hint)
+                await cq.answer("روی همین گزارش ریپلای کن و متن را بفرست")
+            elif action == "s":
+                template = await self.store.template(int(parts[4]))
+                mode = parts[5] if len(parts) > 5 and parts[5] in ("g", "p") else self._reply_mode(lead, "-")
+                if template is None:
+                    await cq.answer("این پاسخ آماده دیگر وجود ندارد.", show_alert=True)
+                    return
+                error = await self._deliver(lead, template["body"], mode, cq.from_user, template["id"])
+                if error:
+                    kb, hint = await self._reply_menu(lead, mode)
+                    await self._redraw_lead(chat_id, report_id, gid, mid, kb=kb, extra=f"{hint}\n❌ {_esc(error)}")
+                    await cq.answer(f"❌ {error}", show_alert=True)
+                else:
+                    await self._redraw_lead(chat_id, report_id, gid, mid)
+                    await cq.answer("✅ فرستاده شد" + (" (پیوی)" if mode == "p" else " (ریپلای در گروه)"))
+            else:
+                await cq.answer()
+        except Exception:
+            log.exception("lead action failed: %s", cq.data)
+            try:
+                await cq.answer("خطا رخ داد؛ جزئیات در لاگ سرور است.", show_alert=True)
+            except Exception:
+                pass
+
+    def is_custom_reply(self, m: Message) -> bool:
+        r = m.reply_to_message
+        if r is None or m.from_user is None:
+            return False
+        key = (m.chat.id, r.message_id, m.from_user.id)
+        armed = self._custom.get(key)
+        if armed is None:
+            return False
+        if time.monotonic() > armed[3]:
+            self._custom.pop(key, None)
+            return False
+        return True
+
+    async def on_custom_reply(self, m: Message) -> None:
+        key = (m.chat.id, m.reply_to_message.message_id, m.from_user.id)
+        gid, mid, mode, _ = self._custom.pop(key)
+        body = (m.text or "").strip()
+        if not body:
+            self._custom[key] = (gid, mid, mode, time.monotonic() + 300)
+            await m.reply("فقط متن قابل ارسال است؛ دوباره بفرست.")
+            return
+        lead = await self.store.lead(gid, mid)
+        if lead is None:
+            return
+        error = await self._deliver(lead, body, mode, m.from_user, None)
+        if error:
+            await m.reply(f"❌ نرسید: {error}")
+            return
+        await m.reply("✅ فرستاده شد" + (" (پیوی)" if mode == "p" else " (ریپلای در گروه)"))
+        await self._redraw_lead(m.chat.id, key[1], gid, mid)
+
+    async def cmd_addtext(self, m: Message) -> None:
+        body = ""
+        replied = await m.get_reply() if m.reply_to_message else None
+        if replied is not None and replied.text:
+            body = replied.text
+        else:
+            body = (m.text or "").partition(" ")[2].strip()
+            if "\n" in (m.text or ""):
+                body = (m.text or "").split("\n", 1)[1].strip()
+        if not body:
+            await m.answer(
+                "متن را بعد از دستور بنویس، یا روی پیامی که می‌خواهی ریپلای کن "
+                "و <code>/addtext</code> بزن.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        tid = await self.store.add_text(body)
+        await m.answer(f"✅ متن #{tid} اضافه شد.")
+
+    async def cmd_deltext(self, m: Message) -> None:
+        arg = (m.text or "").partition(" ")[2].strip()
+        if not arg.isdigit():
+            await m.answer("مثال: <code>/deltext 3</code>", parse_mode=ParseMode.HTML)
+            return
+        ok = await self.store.del_text(int(arg))
+        await m.answer("✅ حذف شد" if ok else "پیدا نشد")
+
+    async def cmd_join(self, m: Message) -> None:
+        arg = (m.text or "").partition(" ")[2].strip()
+        links = [w for w in arg.split() if "t.me/" in w or w.startswith("@")]
+        if not links:
+            await m.answer(
+                "لینک گروه را بعد از دستور بگذار. چند تا هم می‌شود:\n"
+                "<code>/join https://t.me/group1 https://t.me/+AbCd</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        added = 0
+        for link in links:
+            if await self.store.queue_join(link):
+                added += 1
+        left_today = self.st.get("joins_per_day") - await self.store.joins_today()
+        await m.answer(
+            f"✅ {added} لینک به صف اضافه شد.\n"
+            f"امروز تا {max(0, left_today)} تای دیگر عضو می‌شود، بقیه فردا.\n"
+            f"<i>عضویت با فاصله تصادفی انجام می‌شود تا طبیعی به نظر برسد.</i>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @staticmethod
+    def _all_links(m: Message) -> str:
+        """Collect every place a link can hide in a message.
+
+        A forwarded post usually carries its text in `caption`, and links are
+        often hidden behind display text or inline buttons rather than being
+        written out. Reading only `text` misses all of those.
+        """
+        parts: list[str] = [m.text or "", m.caption or ""]
+        for entities in (m.entities or [], m.caption_entities or []):
+            for e in entities:
+                if getattr(e, "url", None):
+                    parts.append(e.url)
+        markup = getattr(m, "reply_markup", None)
+        if markup and getattr(markup, "inline_keyboard", None):
+            for row in markup.inline_keyboard:
+                for button in row:
+                    if getattr(button, "url", None):
+                        parts.append(button.url)
+        return "\n".join(parts)
+
+    async def on_bare_link(self, m: Message) -> None:
+        """A link sent by an admin is user-approved: queue the join."""
+        if m.chat is None or m.chat.id not in self.cfg.admin_ids:
+            return
+        text = self._all_links(m)
+        if (m.text or "").startswith("/"):
+            return
+        links = find_group_links(text)
+        if not links:
+            return
+        added = [link for link in links if await self.store.queue_join(link)]
+        if added:
+            left = max(0, self.st.get("joins_per_day") - await self.store.joins_today())
+            await m.reply(
+                f"✅ {len(added)} لینک تأیید شد و به صف جوین رفت.\n"
+                f"سقف باقی‌ماندهٔ امروز: {left}. جوین با رعایت محدودیت تلگرام انجام می‌شود."
+            )
+        else:
+            await m.reply("این لینک‌ها قبلاً عضو شده‌اند یا در صف هستند؛ اگر قبلاً خطا خورده باشند دوباره صف‌بندی می‌شوند.")
+
+    async def cmd_leave(self, m: Message) -> None:
+        arg = (m.text or "").partition(" ")[2].strip()
+        try:
+            chat_id = int(arg)
+        except ValueError:
+            await m.answer("مثال: <code>/leave -1001234567890</code>", parse_mode=ParseMode.HTML)
+            return
+        g = await self.store.group(chat_id)
+        poster = self.mgr.poster(g["account_id"] if g else None)
+        if poster is None:
+            await m.answer("❌ اکانت این گروه الان وصل نیست.")
+            return
+        await poster.leave(chat_id, "دستور دستی")
+        await m.answer("✅ خارج شدیم")
+
+    async def cmd_addvoice(self, m: Message) -> None:
+        """روی یک ویس ریپلای کن و /addvoice بزن."""
+        r = await m.get_reply() if m.reply_to_message else None
+        if not r or not (r.voice or r.audio):
+            await m.answer("روی یک ویس ریپلای کن و دوباره /addvoice بزن.")
+            return
+        try:
+            dest = await self.save_voice(r)
+            await m.answer(f"✅ ذخیره شد: {dest.name}\nتعداد ویس‌ها: {len(list_voices())}")
+        except Exception as e:
+            await m.answer(f"❌ ذخیره نشد: {str(e)[:150]}")
+
+    async def save_voice(self, message: Message) -> Path:
+        VOICES_DIR.mkdir(exist_ok=True)
+        n = 1
+        while (VOICES_DIR / f"v{n}.ogg").exists():
+            n += 1
+        dest = VOICES_DIR / f"v{n}.ogg"
+        await self.bot.download(message, destination=dest)
+        return dest
+
+    async def cmd_delvoice(self, m: Message) -> None:
+        parts = (m.text or "").split(maxsplit=1)
+        if len(parts) < 2:
+            await m.answer("مثال: /delvoice v1.ogg")
+            return
+        name = pathlib.Path(parts[1].strip()).name
+        target = VOICES_DIR / name
+        if not target.exists() or target.suffix.lower() not in VOICE_EXT:
+            await m.answer("پیدا نشد. لیست: /voices")
+            return
+        target.unlink()
+        await m.answer(f"🗑 {name} حذف شد.")
+
+
+    async def cmd_pause(self, m: Message) -> None:
+        self.mgr.paused = True
+        await self.store.set("paused", "1")
+        await m.answer("⏸ ارسال متوقف شد.")
+
+    async def cmd_resume(self, m: Message) -> None:
+        if not await self.store.texts():
+            await m.answer("اول با /addtext حداقل یک متن تبلیغ اضافه کن.")
+            return
+        self.mgr.paused = False
+        await self.store.set("paused", "0")
+        await m.answer("▶️ ارسال شروع شد.")
+
+    async def cmd_now(self, m: Message) -> None:
+        group = await pick_group(self.store, self.cfg, self.st)
+        poster = self.mgr.poster(group["account_id"]) if group else None
+        if group is None or poster is None:
+            await m.answer("الان هیچ گروهی واجد شرایط نیست (سقف روزانه یا فاصله زمانی).")
+            return
+        with_link = group_wants_link(group, self.st)
+        text = await pick_text(self.store, with_link)
+        if text is None:
+            await m.answer("متنی برای ارسال نیست.")
+            return
+        ok, err = await poster.post_once(group, text, with_link)
+        await m.answer(
+            f"✅ در «{_esc(group['title'])}» ارسال شد" if ok else f"❌ نشد: {_esc(err)}"
+        )
+
+
+# ==========================================================================
+# 6b. PANEL - the button-driven control panel
+# ==========================================================================
+#
+# Every screen is one message that edits itself in place as you tap, so the
+# chat does not fill up with menus. Callback data is "h:<action>:<args>"
+# and always stays well under Telegram's 64-byte limit.
+
+_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+_SEP = "┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈"
+_SAFE_FILE = re.compile(r"^[\w.\-]{1,40}$")
+
+
+def fa(value: Any, digits: int = 0) -> str:
+    """A number for display: thousands separator and Persian digits."""
+    if isinstance(value, bool):
+        value = int(value)
+    if isinstance(value, float):
+        text = f"{value:,.{digits}f}".replace(".", "٫")  # Persian decimal separator
+    elif isinstance(value, int):
+        text = f"{value:,}"
+    else:
+        text = str(value)
+    return text.replace(",", "٬").translate(_FA_DIGITS)
+
+
+JALALI_MONTHS = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+                 "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"]
+
+
+def to_jalali(gy: int, gm: int, gd: int) -> tuple[int, int, int]:
+    """Gregorian -> Jalali (the usual arithmetic algorithm, valid 1600-3000)."""
+    g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    gy2 = gy + 1 if gm > 2 else gy
+    days = 355666 + 365 * gy + (gy2 + 3) // 4 - (gy2 + 99) // 100 + (gy2 + 399) // 400 + gd + g_d_m[gm - 1]
+    jy = -1595 + 33 * (days // 12053)
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm, jd = 1 + days // 31, 1 + days % 31
+    else:
+        jm, jd = 7 + (days - 186) // 30, 1 + (days - 186) % 30
+    return jy, jm, jd
+
+
+def jalali_label(day: str) -> str:
+    """'2026-11-01' -> '۱۰ آبان ۱۴۰۵'"""
+    try:
+        y, m, d = (int(x) for x in day.split("-"))
+    except ValueError:
+        return day
+    jy, jm, jd = to_jalali(y, m, d)
+    return f"{fa(jd)} {JALALI_MONTHS[jm - 1]} {str(jy).translate(_FA_DIGITS)}"
+
+
+def fa_hour(hour: int) -> str:
+    return f"{int(hour) % 24:02d}:00".translate(_FA_DIGITS)
+
+
+def ago(iso: str | None) -> str:
+    if not iso:
+        return "هنوز نه"
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return "نامشخص"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    sec = int((datetime.now(timezone.utc) - dt).total_seconds())
+    if sec < 60:
+        return "همین الان"
+    if sec < 3600:
+        return f"{fa(sec // 60)} دقیقه پیش"
+    if sec < 86400:
+        return f"{fa(sec // 3600)} ساعت پیش"
+    return f"{fa(sec // 86400)} روز پیش"
+
+
+def in_peak_hour(hour: int) -> bool:
+    if PEAK_START <= PEAK_END:
+        return PEAK_START <= hour < PEAK_END
+    return hour >= PEAK_START or hour < PEAK_END
+
+
+def _until(iso: str | None) -> str:
+    """'in 3 hours' for a future ISO time."""
+    if not iso:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    sec = int((dt - datetime.now(timezone.utc)).total_seconds())
+    if sec <= 60:
+        return "همین حالا"
+    if sec < 3600:
+        return f"{fa(sec // 60)} دقیقه دیگر"
+    if sec < 86400:
+        return f"{fa(sec // 3600)} ساعت دیگر"
+    return f"{fa(sec // 86400)} روز دیگر"
+
+
+def _short(text: str | None, n: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def list_voices() -> list[Path]:
+    if not VOICES_DIR.is_dir():
+        return []
+    return sorted(f for f in VOICES_DIR.iterdir() if f.suffix.lower() in VOICE_EXT)
+
+
+def _b(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def _kb(*rows: list) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows if r])
+
+
+def _arg(args: list[str], i: int, default: int = 0) -> int:
+    try:
+        return int(args[i])
+    except (IndexError, ValueError):
+        return default
+
+
+@dataclass
+class View:
+    """What a screen shows: text + buttons, plus an optional toast."""
+
+    text: str = ""
+    kb: Any = None
+    toast: str = ""
+    alert: bool = False
+    help: str = ""  # guide topic: adds a "❓ راهنما" button to the screen
+
+
+# The built-in guide: one screen per topic, written for someone who has never
+# seen the bot. Every panel screen links to the topic that explains it.
+HELP_TOPICS: list[tuple[str, str, str]] = [
+    ("start", "🚀 شروع از صفر", """🚀 <b>شروع از صفر</b>
+
+Herald در گروه‌های تبلیغاتی، با یک یا چند اکانت تلگرام، تبلیغ VPN تو را می‌فرستد. کسانی را که دنبال VPN هستند پیدا می‌کند و به تو خبر می‌دهد. همه کارها از همین پیوی و با دکمه انجام می‌شود.
+
+<b>فقط این چند قدم:</b>
+۱. <b>👤 اکانت‌ها</b>: اکانتی که تبلیغ می‌کند باید 🟢 باشد. اکانت قبلی‌ات «اکانت ۱» است. برای اکانت بیشتر «➕ افزودن اکانت» را بزن.
+۲. <b>📝 متن‌ها</b>: «➕ افزودن متن جدید» را بزن و تبلیغت را دو بار بفرست: یک بار با آیدی یا لینک، یک بار بدون آن (مثلاً «پیوی پیام بدید»).
+۳. <b>📥 صف عضویت</b>: لینک گروه‌های تبلیغاتی را همین‌جا بفرست. ربات آرام‌آرام عضو می‌شود.
+۴. در صفحه اصلی <b>«▶️ شروع ارسال»</b> را بزن.
+۵. (اختیاری) <b>🔎 سرنخ‌ها › 💬 پاسخ‌های آماده</b>: چند جواب آماده برای مشتری‌ها بنویس.
+۶. (اختیاری) <b>🔎 سرنخ‌ها › 🤖 جواب خودکار</b>: معرفی ربات کانفیگ رایگانت را بنویس و روشنش کن.
+
+از این به بعد ربات خودش کار می‌کند. هر روز ساعت ۹ صبح گزارش و بکاپ می‌فرستد و هر اتفاق مهمی را خبر می‌دهد.
+
+<b>سه چیز که همیشه به کار می‌آید:</b>
+• /panel یعنی پنل دوباره باز شود
+• /cancel یعنی هر کار نیمه‌تمام لغو شود
+• در تنظیمات، روی اسم هر گزینه بزن تا توضیحش بیاید"""),
+
+    ("home", "🏠 صفحه اصلی و توقف", """🏠 <b>صفحه اصلی</b>
+
+<b>وضعیت:</b>
+🟢 در حال ارسال · ⏸ متوقف · 🌙 ساعت سکوت (تبلیغ نمی‌شود)
+
+<b>ریتم هر اکانت</b>: هر چند دقیقه یک ارسال. اکانت تازه یا اکانتی که زیاد اخراج شده کندتر است.
+
+<b>عددهای امروز:</b> ارسال، عضویت، خروج، پیام خصوصی و جواب‌ها.
+اگر چیزی ایراد داشته باشد، همین‌جا با ⚠️ نوشته می‌شود. مثلاً متن نداری یا اکانتی قطع است.
+
+<b>⏸ توقف ارسال / ▶️ شروع ارسال</b>: همه اکانت‌ها تبلیغ را متوقف می‌کنند یا ادامه می‌دهند. عضویت، رادار و پیام‌های خصوصی کار خودشان را می‌کنند. دستورهای /pause و /resume هم همین کار را می‌کنند.
+<b>توقف فقط یک اکانت</b>: از صفحه همان اکانت در «👤 اکانت‌ها».
+<b>🌙 ساعات سکوت</b>: در این ساعت‌ها خودکار تبلیغ نمی‌شود (⚙️ تنظیمات › 🌙).
+<b>🕐 ساعات پیک</b>: نمودار شلوغی گروه‌ها در هر ساعت. در ساعات پیک (۲۲ تا ۲) فاصله ارسال‌ها کوتاه‌تر است.
+<b>📊 آمار</b>: امروز در کنار دیروز، درصد موفقیت ارسال و رم مصرفی ربات.
+<b>🔄 بروزرسانی</b>: عددها را تازه می‌کند."""),
+
+    ("texts", "📝 متن‌ها و ویس", """📝 <b>متن‌های تبلیغ</b>
+
+هر متن یک شماره دارد و <b>دو نسخه</b>:
+🔗 <b>با لینک</b>: برای گروه‌هایی که لینک را پاک نمی‌کنند. لینک یعنی هر آدرس، t.me یا آیدی @.
+🚫 <b>بدون لینک</b>: برای گروه‌هایی که لینک را پاک می‌کنند. هیچ لینک و آیدی نباید داشته باشد.
+ربات خودش می‌فهمد هر گروه کدام را قبول می‌کند (راهنمای 👥 گروه‌ها).
+
+<b>افزودن:</b> «➕ افزودن متن جدید» ← نسخه با لینک را بفرست ← نسخه بدون لینک را بفرست (یا «⏭ بعداً»).
+<b>ویرایش:</b> روی متن بزن ← «✏️ ویرایش». متن فعلی نشان داده می‌شود؛ با یک ضربه کپی‌اش کن، اصلاحش کن و بفرست.
+<b>حذف:</b> «🗑 حذف نسخه بدون لینک» یا «🗑 حذف کل متن». هر دو قبلش تأیید می‌خواهند.
+متنی که اصلاً لینک ندارد، همه‌جا فرستاده می‌شود و نسخه دوم لازم ندارد.
+
+<b>عددها:</b> «۱۲×» یعنی چند بار فرستاده شده. «🛑۳» یعنی بعد از این متن چند بار اخراج یا سکوت شدیم (۳۰ روز اخیر).
+<b>🏆 مقایسه متن‌ها</b>: نسخه‌ها را از کم‌دردسرترین مرتب می‌کند. متنی که زیاد اخراج می‌آورد را عوض کن.
+
+🎤 <b>ویس:</b> «🎤 ویس‌ها» › «➕ افزودن ویس» و یک ویس بفرست. «⚙️ درصد ویس» تعیین می‌کند چند درصد ارسال‌ها ویس باشد؛ پیش‌فرض خاموش است. در گروهی که ویس را بسته، متن فرستاده می‌شود."""),
+
+    ("groups", "👥 گروه‌ها و عضویت", """👥 <b>گروه‌ها و عضویت</b>
+
+<b>عضو شدن:</b> لینک گروه را همین‌جا در پیوی بفرست، یا «📥 صف عضویت» › «➕ افزودن لینک» را بزن. چند لینک در یک پیام، یا پست فورواردیِ لینک‌دار هم قبول است.
+ربات با فاصله و تا سقف روزانه هر اکانت عضو می‌شود. لینک‌ها بین اکانت‌ها تقسیم می‌شوند و هیچ دو اکانتی در یک گروه نمی‌روند.
+
+<b>فهرست گروه‌ها:</b>
+🟢 / 🔴 یعنی امروز هنوز جا دارد / به سقف روزانه رسیده
+«۱/۳» یعنی ارسال امروز / سقف روزانه
+🔗 🚫 ❔ یعنی با لینک / بدون لینک / هنوز نامشخص
+[۲] یعنی شماره اکانتی که در این گروه است
+
+<b>صفحه هر گروه:</b> سقف روزانه همان گروه (➖ ➕)، لینک (🤖 خودکار / 🔗 همیشه با لینک / 🚫 همیشه بدون لینک)، 🔎 پایش سرنخ، 📌 نگه‌دار و 🚪 خروج.
+
+<b>تشخیص لینک:</b> قبل از اولین ارسال، قوانین و پیام‌های اخیر گروه خوانده می‌شود. بعد از هر ارسالِ لینک‌دار هم چک می‌شود که پاک شد یا نه. اگر پاک شده باشد، آن گروه از آن به بعد نسخه بدون لینک می‌گیرد.
+
+<b>وقتی اجازه نوشتن نداریم:</b>
+• محدودیت موقت: صبر می‌کند تا تمام شود
+• فقط ویس بسته است: متن می‌فرستد
+• محدودیت دائمی: فردا یک بار دیگر امتحان می‌کند و بعد خارج می‌شود
+• فقط ادمین‌ها می‌نویسند: خارج می‌شود
+
+<b>🧹 گروه‌های کم‌فعالیت</b> (خیلی کوچک یا کم‌پیام؛ حدش در ⚙️ تنظیمات): اول خبر می‌دهد، ۲۴ ساعت صبر می‌کند و بعد خارج می‌شود. گروه 📌 نگه‌داشته‌شده و گروهی که سرنخ داده دست نمی‌خورد. فهرستشان در «🧹 در صف خروج» است و آن‌جا لغو می‌شود."""),
+
+    ("accounts", "👤 اکانت‌ها", """👤 <b>اکانت‌ها</b>
+
+<b>وضعیت:</b>
+🟢 فعال · ⏸ فقط همین اکانت متوقف است · 🔴 قطع (خودش دوباره وصل می‌شود) · 🔑 نشست باطل شده (حذف و دوباره اضافه کن)
+
+<b>افزودن اکانت:</b>
+۱. «➕ افزودن اکانت» را بزن و شماره را بفرست (+98912… یا 0912…)
+۲. تلگرام به همان اکانت یک کد می‌دهد. کد را <b>با فاصله</b> بفرست، مثل <code>1 2 3 4 5</code>
+۳. اگر اکانت رمز دومرحله‌ای دارد، رمز را بفرست
+پیام‌های کد و رمز فوراً پاک می‌شوند.
+
+<b>🌱 گرم‌کردن:</b> اکانت جدید از ۲۰٪ سرعت شروع می‌کند و طی ۱۴ روز به ۱۰۰٪ می‌رسد. اگر اکانت قدیمی است، «⏭ پایان گرم‌کردن» را بزن.
+<b>🛑 ترمز خودکار:</b> اگر اکانتی در ۲۴ ساعت اخیر زیاد اخراج یا سکوت شود، سرعتش به ۷۵، ۵۰ یا ۲۵ درصد کم می‌شود. در حالت بحرانی عضو گروه جدید هم نمی‌شود. وقتی وضع بهتر شد، خودش برمی‌گردد و در هر دو حالت خبرت می‌کند.
+<b>✋ سرعت دستی:</b> از ۱۰٪ تا ۱۵۰٪. در حالت دستی ترمز خودکار عمل نمی‌کند، ولی هشدار می‌دهد.
+<b>⛔️ محدودیت اسپم تلگرام:</b> ارسال آن اکانت ۶ ساعت متوقف می‌شود و از گروه‌ها خارج نمی‌شود. وضعیت را در ربات @SpamBot با همان اکانت ببین.
+<b>🗑 حذف اکانت:</b> Herald از آن اکانت خارج می‌شود. خود اکانت در گروه‌ها می‌ماند."""),
+
+    ("leads", "🔎 سرنخ‌ها", """🔎 <b>سرنخ‌ها (مشتری‌های احتمالی)</b>
+
+رادار پیام گروه‌هایی را می‌خواند که «🔎 پایش سرنخ»شان روشن است. گروه‌هایی که ربات خودش عضو می‌شود، خودکار روشن‌اند؛ برای بقیه از صفحه هر گروه روشنش کن.
+کسی که VPN، کانفیگ یا پروکسی بخواهد، به گروه مدیریت گزارش می‌شود. فروشنده‌ها و پیام‌های بی‌ربط گزارش نمی‌شوند.
+از هر نفر حداکثر یک گزارش در ۶ ساعت می‌آید.
+
+<b>زیر هر گزارش:</b>
+✅ مرتبط · ❌ نامرتبط · 🏷 فروشنده (از آن فرد دیگر گزارشی نمی‌آید)
+رأی‌ها رادار را دقیق‌تر می‌کنند. هر عضو گروه مدیریت می‌تواند بزند.
+
+<b>💬 پاسخ:</b> یکی از پاسخ‌های آماده را بزن تا از همان اکانتی که پیام را دیده فرستاده شود. بالای منو انتخاب کن «↩️ ریپلای در گروه» باشد یا «✉️ پیوی».
+<b>✍️ متن دلخواه:</b> دکمه را بزن و ظرف ۵ دقیقه <b>روی همان گزارش ریپلای کن</b>. پیام‌های عادی تیم زیر گزارش‌ها برای مشتری فرستاده نمی‌شوند.
+
+<b>صفحه 🔎 سرنخ‌ها:</b>
+• 💬 پاسخ‌های آماده (<code>{name}</code> یعنی اسم آن نفر)
+• 🔌 پروکسی و 🆓 رایگان: گزارش این درخواست‌ها روشن یا خاموش
+• 🧪 تست رادار: هر متنی بفرست و ببین گزارش می‌شود یا نه
+• 📤 خروجی CSV: برای دقیق‌تر کردن رادار"""),
+
+    ("free", "🤖 جواب خودکار رایگان", """🤖 <b>جواب خودکار به درخواست رایگان</b>
+
+به کسی که در گروه دنبال کانفیگ یا فیلترشکن رایگان است، از همان اکانت روی پیامش جواب می‌دهد. مثلاً ربات کانفیگ رایگانت را معرفی می‌کند.
+
+<b>راه‌اندازی:</b>
+۱. 🔎 سرنخ‌ها › 🤖 جواب خودکار به رایگان‌ها
+۲. «✏️ متن جواب» را بزن و متن را بفرست (<code>{name}</code> یعنی اسم آن نفر)
+۳. «جواب خودکار…» را روشن کن
+
+<b>زمان جواب</b> تصادفی است، پیش‌فرض بین ۱۰ تا ۶۰ ثانیه، و همان‌جا تنظیم می‌شود.
+
+<b>برای سالم ماندن اکانت:</b>
+• هر نفر فقط یک بار در ۶ ساعت جواب می‌گیرد
+• بین دو جواب یک اکانت حداقل ۳۰ ثانیه فاصله است
+• وقتی ارسال متوقف است، جواب نمی‌دهد
+• اگر متنت آیدی یا لینک دارد، در گروه‌هایی که لینک ممنوع است جواب نمی‌دهد
+
+گزارش این درخواست‌ها به گروه مدیریت جداگانه است و در صفحه «🔎 سرنخ‌ها» با دکمه «🆓 رایگان» روشن یا خاموش می‌شود."""),
+
+    ("dm", "✉️ پیام‌های خصوصی", """✉️ <b>پیام‌های خصوصی مشتری‌ها</b>
+
+هر پیامی که کسی به یکی از اکانت‌ها بدهد، این‌جا در پیوی تو با اسم و آیدی‌اش نشان داده می‌شود. اگر چند اکانت داری، کنارش نوشته به کدام اکانت آمده.
+
+<b>جواب دادن:</b> روی همان پیام <b>ریپلای</b> کن و متنت را بنویس. از همان اکانت برای آن نفر فرستاده می‌شود و «✅ فرستاده شد» می‌آید.
+اگر «❌ نرسید» آمد، دلیلش هم نوشته شده؛ مثلاً اکانت الان وصل نیست.
+
+کسی که از طریق «💬 پاسخ» زیر یک سرنخ در پیوی جواب گرفته باشد، جوابش هم همین‌جا می‌آید."""),
+
+    ("settings", "⚙️ تنظیمات", """⚙️ <b>تنظیمات</b>
+
+همه تغییرها فوری‌اند و ری‌استارت لازم ندارند.
+روی <b>اسم</b> هر گزینه بزن تا توضیحش بیاید. با ➖ و ➕ مقدارش عوض می‌شود. «↺ بازگشت به پیش‌فرض» آن بخش را برمی‌گرداند.
+
+⏱ <b>زمان‌بندی ارسال</b>: فاصله دو ارسال هر اکانت (یک زمان تصادفی بین کمینه و بیشینه)، سقف روزانه هر گروه، و کوتاه‌تر شدن فاصله در ساعات پیک
+🌙 <b>ساعات سکوت</b>: ساعت‌هایی که تبلیغ نمی‌شود
+➕ <b>عضویت</b>: سقف عضویت روزانه هر اکانت و فاصله بین عضویت‌ها
+🎤 <b>ویس</b>: چند درصد ارسال‌ها ویس باشد
+🧹 <b>پاکسازی</b>: خروج از گروه‌های خیلی کوچک یا کم‌پیام و حدهایش
+🔎 <b>سرنخ‌ها</b>: فاصله گزارش از هر نفر، گزارش پروکسی و رایگان، جای پیش‌فرض پاسخ
+🌱 <b>گرم‌کردن و ترمز</b>: سرعت اکانت جدید و کم شدن خودکار سرعت با اخراج
+🔗 <b>لینک</b>: در گروه‌های نامشخص اول نسخه با لینک امتحان شود یا نه، و تشخیص دوباره همه
+🤖 <b>جواب خودکار رایگان</b> و 📬 <b>گزارش و بکاپ</b>: راهنمای خودشان را ببین
+
+اگر مطمئن نیستی، به تنظیمات دست نزن. پیش‌فرض‌ها برای شروع مناسب‌اند."""),
+
+    ("report", "📬 گزارش و بکاپ", """📬 <b>گزارش صبحگاهی و بکاپ</b>
+
+هر روز ساعت ۹ صبح (قابل تغییر) گزارش روز قبل به پیوی تو می‌آید: ارسال‌ها، عضویت‌ها، اخراج‌ها، سرنخ‌ها، پیام‌های خصوصی، وضعیت هر اکانت، کم‌دردسرترین متن و هشدارها.
+
+بعدش <b>بکاپ دیتابیس</b> هم می‌آید (فایل ‎.db.gz). همه متن‌ها، گروه‌ها، تنظیمات و سابقه داخلش است. نشست اکانت‌ها و فایل ‎.env عمداً داخلش نیستند، چون دسترسی کامل به اکانت‌ها هستند. خودت از سرور جداگانه نگهشان دار.
+
+<b>برگرداندن بکاپ روی سرور</b> (اسم سرویس ممکن است فرق کند):
+<pre>systemctl stop herald
+rm -f herald.db-wal herald.db-shm
+gunzip herald-backup-….db.gz
+mv herald-backup-….db herald.db
+systemctl start herald</pre>
+
+<b>دکمه‌ها</b> در ⚙️ تنظیمات › 📬 گزارش و بکاپ: «📬 گزارش امروز تا الان» و «💾 بکاپ همین الان». ساعت گزارش و فاصله بکاپ هم همان‌جا تنظیم می‌شود."""),
+
+    ("trouble", "🆘 مشکلات رایج", """🆘 <b>مشکلات رایج</b>
+
+<b>ربات جواب نمی‌دهد</b>
+ربات فقط به اکانت خودت و فقط در پیوی جواب می‌دهد. اگر باز هم جواب نداد، روی سرور:
+<code>systemctl status herald</code>  (روشن است؟)
+<code>systemctl restart herald</code>  (روشن کردن دوباره)
+<code>journalctl -u herald -n 100</code>  (دیدن خطاها)
+<i>اگر اسم سرویست herald نیست، اسم خودش را بنویس.</i>
+
+<b>چیزی ارسال نمی‌شود</b>
+صفحه اصلی را ببین: متوقف است؟ ساعت سکوت است؟ متن تبلیغ داری؟ گروه‌های بدون لینک، نسخه بدون لینک می‌خواهند. هر گروه سقف روزانه دارد. گروه‌های محدودشده تا پایان محدودیت صبر می‌کنند.
+
+<b>اکانت 🔴 است</b>
+خودش دوباره وصل می‌شود. اگر نشد، «🔄 اتصال دوباره» را بزن. اگر 🔑 بود، اکانت را حذف و دوباره اضافه کن.
+
+<b>«⛔️ محدود شده (اسپم)»</b>
+وضعیت را در @SpamBot با همان اکانت ببین. سرعت آن اکانت را دستی کم کن.
+
+<b>سرنخی نمی‌آید</b>
+«🔎 پایش سرنخ» گروه‌ها روشن است؟ با 🧪 تست رادار امتحان کن.
+
+<b>خیلی اخراج می‌شویم</b>
+🏆 مقایسه متن‌ها را ببین و متن پراخراج را عوض کن. سقف روزانه گروه‌ها یا سرعت اکانت را کم کن.
+
+<b>برگشت به نسخه قبلی ربات</b>
+<code>bash herald_update.sh --rollback</code>
+
+<b>مصرف رم سرور را کجا ببینم؟</b>
+صفحه «📊 آمار». گزارش صبح هم آن را دارد.
+
+<b>کاری را نیمه‌کاره ول کردم</b>
+/cancel"""),
+
+    ("commands", "⌨️ دستورهای متنی", """⌨️ <b>دستورهای متنی</b>
+همه این کارها با دکمه هم انجام می‌شود. این دستورها فقط میان‌بر هستند.
+
+/panel یعنی پنل · /help یعنی راهنما · /cancel یعنی لغو کار نیمه‌تمام
+/stats /groups /texts /queue /leads /settings /voices /peak هر کدام مستقیم همان صفحه را باز می‌کند
+
+<code>/addtext متن</code> متن با لینک اضافه می‌کند (یا روی یک پیام ریپلای کن و /addtext بزن)
+<code>/deltext 3</code> متن شماره ۳ را حذف می‌کند
+<code>/join لینک</code> لینک را به صف عضویت اضافه می‌کند (فقط فرستادن لینک هم کافی است)
+<code>/leave -1001234567890</code> از گروهی با این آیدی عددی خارج می‌شود
+/addvoice را روی یک ویس ریپلای کن تا اضافه شود
+<code>/delvoice v1.ogg</code> ویس را حذف می‌کند
+/pause و /resume ارسال را متوقف یا ادامه می‌دهند
+/leadcsv خروجی سرنخ‌ها را می‌فرستد"""),
+]
+HELP_INDEX = {key: (label, text) for key, label, text in HELP_TOPICS}
+
+
+HOME_BTN = ("🏠 خانه", "h:home")
+
+LEAD_LABELS = {
+    "relevant": "مرتبط",
+    "irrelevant": "نامرتبط",
+    "seller": "فروشنده",
+    "wrong_category": "دسته اشتباه",
+    "unsure": "نامطمئن",
+}
+
+
+class Panel:
+    GROUPS_PER_PAGE = 8
+    TEXTS_PER_PAGE = 6
+    INPUT_TTL = 600  # how long a "send me X" prompt stays open, in seconds
+
+    CATEGORIES: dict[str, tuple[str, str, list[str]]] = {
+        "post": ("⏱", "زمان‌بندی ارسال", ["gap_min", "gap_max", "posts_per_group", "peak_boost"]),
+        "quiet": ("🌙", "ساعات سکوت", ["quiet_start", "quiet_end"]),
+        "join": ("➕", "عضویت در گروه", ["joins_per_day", "join_gap_min", "join_gap_max"]),
+        "voice": ("🎤", "ارسال ویس", ["voice_pct"]),
+        "prune": ("🧹", "پاکسازی گروه‌ها", ["auto_leave", "min_msgs_per_day", "min_members"]),
+        "lead": ("🔎", "سرنخ‌ها", ["lead_cooldown_h", "lead_proxy", "lead_free", "lead_reply_pv"]),
+        "warm": ("🌱", "گرم‌کردن و ترمز", ["warmup_days", "warmup_start", "auto_brake", "kick_limit"]),
+        "link": ("🔗", "لینک در گروه‌ها", ["link_probe"]),
+        "free": ("🤖", "جواب خودکار رایگان", ["free_reply", "free_delay_min", "free_delay_max"]),
+        "report": ("📬", "گزارش و بکاپ", ["report_on", "report_hour", "backup_days"]),
+    }
+
+    HINTS: dict[str, str] = {
+        "gap_min": "کمترین فاصله بین دو ارسال پشت سر هم در هر اکانت (هر اکانت جدا ارسال می‌کند).",
+        "gap_max": "بیشترین فاصله بین دو ارسال. هر بار یک عدد تصادفی بین کمینه و بیشینه انتخاب می‌شود.",
+        "posts_per_group": "سقف پیش‌فرض ارسال در هر گروه در روز. هر گروه می‌تواند سقف جداگانه داشته باشد.",
+        "peak_boost": "در ساعات پیک (۲۲ تا ۲) فاصله ارسال‌ها به همین نسبت کوتاه‌تر می‌شود.",
+        "quiet_start": "از این ساعت به بعد هیچ تبلیغی ارسال نمی‌شود.",
+        "quiet_end": "ارسال از این ساعت دوباره شروع می‌شود. اگر شروع و پایان یکی باشند، سکوت خاموش است.",
+        "joins_per_day": "حداکثر عضویت روزانه برای هر اکانت. صف بین اکانت‌ها تقسیم می‌شود.",
+        "join_gap_min": "کمترین فاصله بین دو عضویت.",
+        "join_gap_max": "بیشترین فاصله بین دو عضویت.",
+        "voice_pct": "چند درصد ارسال‌ها به‌جای متن، یکی از ویس‌ها باشد.",
+        "auto_leave": "خروج از گروه‌های کوچک یا کم‌پیام؛ با ۲۴ ساعت مهلت و خبر قبلی، حداکثر ۱۰ گروه در روز برای هر اکانت.",
+        "min_msgs_per_day": "گروهی که کمتر از این پیام در روز داشته باشد، مرده حساب می‌شود.",
+        "min_members": "گروهی که کمتر از این عضو داشته باشد، ترک می‌شود.",
+        "glim": "سقف ارسال روزانه فقط برای همین گروه. با ➖ و ➕ عوضش کن.",
+        "lead_cooldown_h": "از هر نفر حداکثر یک سرنخ در این بازه گزارش می‌شود. صفر یعنی بدون محدودیت.",
+        "warmup_days": "اکانت تازه‌اضافه‌شده در این مدت از سرعت روز اول به‌تدریج به ۱۰۰٪ می‌رسد (ارسال و عضویت). صفر = بدون گرم‌کردن.",
+        "warmup_start": "سرعت اکانت جدید در روز اول، نسبت به تنظیمات عادی.",
+        "auto_brake": "اگر اکانتی زیاد اخراج یا محدود شود، سرعتش خودکار کم می‌شود و با بهتر شدن وضع برمی‌گردد.",
+        "kick_limit": "اخراج و محدودیت در هر ۱۰۰ ارسال (۲۴ ساعت اخیر). نصف این عدد = زیر نظر، بیشتر = ترمز ۷۵٪، ۵۰٪ یا ۲۵٪.",
+        "link_probe": "گروهی که هنوز معلوم نیست لینک را قبول می‌کند یا نه: روشن = اول نسخه با لینک فرستاده و بعد چک می‌شود پاک شد یا نه؛ خاموش = تا معلوم شدن، بدون لینک.",
+        "free_reply": "به کسی که در گروه کانفیگ یا فیلترشکن رایگان می‌خواهد، از همان اکانت روی پیامش با متن خودت جواب داده شود.",
+        "free_delay_min": "جواب بعد از یک زمان تصادفی بین کمینه و بیشینه فرستاده می‌شود تا طبیعی باشد.",
+        "free_delay_max": "بیشترین زمان صبر قبل از جواب.",
+        "report_on": "هر روز یک گزارش کوتاه از روز قبل به پیوی تو فرستاده شود.",
+        "report_hour": "ساعتی که گزارش (و بکاپ) فرستاده می‌شود.",
+        "backup_days": "هر چند روز یک بار بکاپ فشرده دیتابیس به پیوی تو فرستاده شود. صفر = خاموش.",
+        "speed": "سرعت دستی این اکانت نسبت به تنظیمات عادی؛ گرم‌کردن و ترمز خودکار روی آن اعمال نمی‌شود.",
+        "lead_free": "کسانی که دنبال فیلترشکن یا کانفیگ رایگان هستند هم گزارش شوند یا نه.",
+        "lead_proxy": "کسانی که فقط پروکسی (مثلاً پروکسی تلگرام) می‌خواهند گزارش شوند یا نه. هر وقت خواستی دوباره روشنش کن.",
+        "lead_reply_pv": "پاسخ‌ها به‌طور پیش‌فرض به‌صورت ریپلای روی پیام همان نفر در گروه می‌روند. پیوی هم در منوی پاسخ هست.",
+    }
+
+    # min/max pairs that must never cross: key -> (partner, +1 if key is the min)
+    PAIRS = {
+        "gap_min": ("gap_max", 1),
+        "gap_max": ("gap_min", -1),
+        "join_gap_min": ("join_gap_max", 1),
+        "join_gap_max": ("join_gap_min", -1),
+        "free_delay_min": ("free_delay_max", 1),
+        "free_delay_max": ("free_delay_min", -1),
+    }
+
+    def __init__(self, control: "Control") -> None:
+        self.c = control
+        self.bot = control.bot
+        self.cfg = control.cfg
+        self.store = control.store
+        self.st = control.st
+        self.mgr = control.mgr
+        # (chat_id, user_id) -> (mode, expires_at, prompt_message_id)
+        self._waiting: dict[tuple[int, int], tuple[str, float, int]] = {}
+        self._routes = {
+            "home": self.r_home,
+            "toggle": self.r_toggle,
+            "noop": self.r_noop,
+            "hint": self.r_hint,
+            "stats": self.r_stats,
+            "help": self.r_help,
+            "peak": self.r_peak,
+            "leads": self.r_leads,
+            "leadcsv": self.r_leadcsv,
+            "texts": self.r_texts,
+            "text": self.r_text,
+            "tdel": self.r_tdel,
+            "tdel!": self.r_tdel_yes,
+            "tdeln": self.r_tdel_nolink,
+            "tdeln!": self.r_tdel_nolink_yes,
+            "glink": self.r_glink,
+            "gkeep": self.r_gkeep,
+            "rnow": self.r_report_now,
+            "bnow": self.r_backup_now,
+            "trank": self.r_text_rank,
+            "prune": self.r_prune,
+            "prunex": self.r_prune_cancel,
+            "lreset": self.r_link_reset,
+            "groups": self.r_groups,
+            "gone": self.r_gone,
+            "grp": self.r_group,
+            "glim": self.r_glim,
+            "gvpn": self.r_gvpn,
+            "gleave": self.r_gleave,
+            "gleave!": self.r_gleave_yes,
+            "queue": self.r_queue,
+            "qretry": self.r_qretry,
+            "voices": self.r_voices,
+            "voice": self.r_voice,
+            "vplay": self.r_vplay,
+            "vdel": self.r_vdel,
+            "vdel!": self.r_vdel_yes,
+            "set": self.r_settings,
+            "setc": self.r_setcat,
+            "setn": self.r_setn,
+            "setrst": self.r_setrst,
+            "in": self.r_input,
+            "cancel": self.r_cancel,
+            "ltog": self.r_lead_toggle,
+            "tpls": self.r_templates,
+            "tpl": self.r_template,
+            "tpldel": self.r_template_delete,
+            "accs": self.r_accounts,
+            "acc": self.r_account,
+            "aen": self.r_acc_enable,
+            "aspd": self.r_acc_speed_mode,
+            "aspn": self.r_acc_speed_step,
+            "awarm": self.r_acc_warm,
+            "arecon": self.r_acc_reconnect,
+            "adel": self.r_acc_delete,
+            "adel!": self.r_acc_delete_yes,
+        }
+
+    # -- plumbing -------------------------------------------------------
+
+    async def _send(self, m: Message, view: View, help: str = "") -> None:
+        view.help = view.help or help
+        self._decorate(view)
+        await m.answer(view.text, parse_mode=ParseMode.HTML, reply_markup=view.kb)
+
+    async def _show(self, cq: CallbackQuery, view: View) -> None:
+        """Edit the panel in place; fall back to a fresh message if that fails."""
+        try:
+            await self.bot.edit_message_text(view.text, cq.message.chat.id, cq.message.message_id,
+                                             parse_mode=ParseMode.HTML, reply_markup=view.kb)
+            return
+        except TelegramBadRequest as e:
+            if "not modified" in str(e).lower():
+                return
+            log.debug("panel edit failed, sending a new message: %s", e)
+        except Exception:
+            log.debug("panel edit failed, sending a new message", exc_info=True)
+        await self.bot.send_message(
+            cq.from_user.id, view.text, parse_mode=ParseMode.HTML, reply_markup=view.kb
+        )
+
+    @staticmethod
+    async def _answer(cq: CallbackQuery, text: str = "", alert: bool = False) -> None:
+        try:
+            await cq.answer(text or None, show_alert=alert)
+        except Exception:
+            log.debug("callback answer failed", exc_info=True)
+
+    async def on_callback(self, cq: CallbackQuery) -> None:
+        parts = (cq.data or "").split(":")
+        route = self._routes.get(parts[1] if len(parts) > 1 else "home")
+        if route is None:
+            await self.on_stale(cq)
+            return
+        try:
+            view = await route(cq, parts[2:])
+        except Exception:
+            log.exception("panel action failed: %s", cq.data)
+            await self._answer(cq, "❌ خطا رخ داد. جزئیات در لاگ سرور است.", True)
+            return
+        if view.text:
+            view.help = view.help or self._help_for(parts[1] if len(parts) > 1 else "home", parts[2:])
+            self._decorate(view)
+            await self._show(cq, view)
+        await self._answer(cq, view.toast, view.alert)
+
+    async def on_stale(self, cq: CallbackQuery) -> None:
+        await self._answer(cq, "این منو قدیمی است. /panel را بزن تا پنل جدید باز شود.", True)
+
+    @staticmethod
+    def _pager(route: str, page: int, pages: int, suffix: str = "") -> list:
+        if pages <= 1:
+            return []
+        row = []
+        if page > 0:
+            row.append(_b("« قبلی", f"h:{route}:{page - 1}{suffix}"))
+        row.append(_b(f"{fa(page + 1)} از {fa(pages)}", "h:noop"))
+        if page < pages - 1:
+            row.append(_b("بعدی »", f"h:{route}:{page + 1}{suffix}"))
+        return row
+
+    def _stamp(self) -> str:
+        return f"<i>بروزرسانی {self.cfg.local_now().strftime('%H:%M:%S').translate(_FA_DIGITS)}</i>"
+
+    # -- commands that open a screen -------------------------------------
+
+    async def cmd_home(self, m: Message) -> None:
+        await self._send(m, await self.v_home())
+
+    async def cmd_help(self, m: Message) -> None:
+        topic = (m.text or "").partition(" ")[2].strip()
+        await self._send(m, self.v_help(topic or None))
+
+    async def cmd_stats(self, m: Message) -> None:
+        await self._send(m, await self.v_stats(), "home")
+
+    async def cmd_groups(self, m: Message) -> None:
+        await self._send(m, await self.v_groups(0), "groups")
+
+    async def cmd_texts(self, m: Message) -> None:
+        await self._send(m, await self.v_texts(0), "texts")
+
+    async def cmd_queue(self, m: Message) -> None:
+        await self._send(m, await self.v_queue(), "groups")
+
+    async def cmd_peak(self, m: Message) -> None:
+        await self._send(m, await self.v_peak(), "home")
+
+    async def cmd_voices(self, m: Message) -> None:
+        await self._send(m, self.v_voices(), "texts")
+
+    async def cmd_settings(self, m: Message) -> None:
+        await self._send(m, await self.v_settings(), "settings")
+
+    async def cmd_leads(self, m: Message) -> None:
+        await self._send(m, await self.v_leads(), "leads")
+
+    async def cmd_cancel(self, m: Message) -> None:
+        if m.from_user:
+            await self.mgr.login_cancel(m.from_user.id)
+        if m.from_user and self._waiting.pop((m.chat.id, m.from_user.id), None):
+            await m.answer("✖️ لغو شد.", reply_markup=_kb([_b(*HOME_BTN)]))
+        else:
+            await m.answer("چیزی در انتظار نبود.", reply_markup=_kb([_b(*HOME_BTN)]))
+
+    # -- home -----------------------------------------------------------
+
+    async def v_home(self, header: str = "") -> View:
+        st, store = self.st, self.store
+        s = await store.stats()
+        groups = await store.active_groups()
+        texts = await store.texts()
+        pending = await store.pending_joins()
+        voices = len(list_voices())
+
+        if self.mgr.paused:
+            state = "⏸ <b>متوقف</b>"
+        elif st.in_quiet_hours():
+            state = f"🌙 <b>ساعت سکوت</b> — تا {fa_hour(st.get('quiet_end'))}"
+        else:
+            state = "🟢 <b>در حال ارسال</b>"
+
+        lines = [header] if header else []
+        lines += ["🛰 <b>Herald</b>  ·  پنل مدیریت", _SEP, f"وضعیت: {state}"]
+        if not self.mgr.paused:
+            factor, mode = await pace_factor(store, self.cfg, st)
+            lo = max(1, int(st.get("gap_min") * factor))
+            hi = max(lo + 1, int(st.get("gap_max") * factor))
+            lines.append(f"ریتم هر اکانت: هر {fa(lo)} تا {fa(hi)} دقیقه  ·  {mode}")
+        accounts = await store.accounts()
+        live = [p for p in self.mgr.online() if p.enabled]
+        down = [a for a in accounts if a["id"] not in self.mgr.posters]
+        lines += [
+            "",
+            f"👤 اکانت فعال: <b>{fa(len(live))}</b> از {fa(len(accounts))}",
+            f"👥 گروه فعال: <b>{fa(len(groups))}</b>",
+            f"📝 متن تبلیغ: <b>{fa(len(texts))}</b>"
+            + (f"   🎤 ویس: <b>{fa(voices)}</b>" if voices else ""),
+            f"📥 صف عضویت: <b>{fa(pending)}</b>",
+            "",
+            "<b>امروز</b>",
+            f"📤 ارسال {fa(s.get('posts', 0))}   ➕ عضویت {fa(s.get('joins', 0))}"
+            f"   🚪 خروج {fa(s.get('left_groups', 0))}",
+            f"✉️ پیام خصوصی {fa(s.get('dm_in', 0))}   ↩️ پاسخ {fa(s.get('dm_out', 0))}",
+        ]
+        if s.get("flood_waits"):
+            lines.append(f"⚠️ محدودیت تلگرام: {fa(s['flood_waits'])} بار")
+        if down:
+            lines += ["", "🔴 قطع: " + "، ".join(_esc(a["label"]) for a in down) + " — از «👤 اکانت‌ها» ببین"]
+        braked = [p for p in self.mgr.online() if p.speed.health >= 2]
+        if braked:
+            lines.append("🛑 اخراج زیاد: " + "، ".join(f"{_esc(p.label)} ({fa(p.speed.pct)}٪)" for p in braked))
+        warming = [p for p in self.mgr.online() if p.speed.warm_day is not None]
+        if warming:
+            lines.append("🌱 گرم‌کردن: " + "، ".join(f"{_esc(p.label)} روز {fa(p.speed.warm_day)}" for p in warming))
+        if not texts:
+            lines += ["", "⚠️ هنوز متن تبلیغی نیست — از «📝 متن‌ها» اضافه کن."]
+        elif not any(nolink_body(t) for t in texts):
+            no_link_groups = (await store.link_summary())["no"]
+            if no_link_groups:
+                lines += ["", f"⚠️ متن بدون لینک نداری؛ {fa(no_link_groups)} گروه بدون لینک تبلیغ نمی‌گیرند — از «📝 متن‌ها» اضافه کن."]
+        if not groups:
+            lines += ["", "⚠️ هنوز عضو هیچ گروهی نیستیم — از «📥 صف عضویت» لینک بده."]
+        lines += [_SEP, self._stamp()]
+
+        toggle = ("▶️ شروع ارسال", "h:toggle") if self.mgr.paused else ("⏸ توقف ارسال", "h:toggle")
+        kb = _kb(
+            [_b(*toggle), _b("🔄 بروزرسانی", "h:home")],
+            [_b("📝 متن‌ها", "h:texts:0"), _b("👥 گروه‌ها", "h:groups:0")],
+            [_b("📥 صف عضویت", "h:queue"), _b("🎤 ویس‌ها", "h:voices")],
+            [_b("🔎 سرنخ‌ها", "h:leads"), _b("🕐 ساعات پیک", "h:peak")],
+            [_b("📊 آمار", "h:stats"), _b("⚙️ تنظیمات", "h:set")],
+            [_b("👤 اکانت‌ها", "h:accs"), _b("❓ راهنما", "h:help")],
+            [_b("🚀 راهنمای شروع از صفر", "h:help:start")] if not texts or not accounts else [],
+        )
+        return View("\n".join(lines), kb)
+
+    async def r_home(self, cq, args) -> View:
+        return await self.v_home()
+
+    async def r_noop(self, cq, args) -> View:
+        return View()
+
+    async def r_hint(self, cq, args) -> View:
+        key = args[0] if args else ""
+        return View(toast=self.HINTS.get(key, ""), alert=bool(self.HINTS.get(key)))
+
+    async def r_toggle(self, cq, args) -> View:
+        if self.mgr.paused and not await self.store.texts():
+            return View(toast="اول حداقل یک متن تبلیغ اضافه کن.", alert=True)
+        self.mgr.paused = not self.mgr.paused
+        await self.store.set("paused", "1" if self.mgr.paused else "0")
+        view = await self.v_home()
+        view.toast = "⏸ ارسال متوقف شد" if self.mgr.paused else "▶️ ارسال شروع شد"
+        return view
+
+    # -- stats / help / peak --------------------------------------------
+
+    async def v_stats(self) -> View:
+        store = self.store
+        today = await store.stats()
+        yday_key = (self.cfg.local_now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        yday = await store.stats(yday_key)
+        good, bad = await store.post_results_today()
+        q = await store.queue_summary()
+        rows = await store.all_groups()
+        live = sum(1 for r in rows if r["left_at"] is None)
+
+        items = [
+            ("📤", "ارسال", "posts"),
+            ("➕", "عضویت جدید", "joins"),
+            ("🚪", "خروج از گروه", "left_groups"),
+            ("✉️", "پیام خصوصی", "dm_in"),
+            ("↩️", "پاسخ ارسالی", "dm_out"),
+            ("⏳", "محدودیت تلگرام", "flood_waits"),
+        ]
+        lines = ["📊 <b>آمار</b>", _SEP, "<b>امروز</b>   <i>(دیروز)</i>"]
+        for emoji, label, key in items:
+            lines.append(
+                f"{emoji} {label}: <b>{fa(today.get(key, 0))}</b>   <i>({fa(yday.get(key, 0))})</i>"
+            )
+        if good + bad:
+            rate = round(100 * good / (good + bad))
+            lines += ["", f"✅ موفقیت ارسال امروز: <b>{fa(rate)}٪</b>  ({fa(bad)} خطا)"]
+        lines += [
+            "",
+            "<b>کل</b>",
+            f"👥 گروه فعال {fa(live)}   🚪 خارج‌شده {fa(len(rows) - live)}",
+            f"✅ عضویت موفق {fa(q.get('joined', 0))}   ❌ ناموفق {fa(q.get('failed', 0))}",
+            "",
+            f"💾 رم مصرفی ربات: {fa(round(rss_mb()))} مگابایت",
+            _SEP,
+            self._stamp(),
+        ]
+        kb = _kb([_b("🔄 بروزرسانی", "h:stats"), _b(*HOME_BTN)])
+        return View("\n".join(lines), kb)
+
+    async def r_stats(self, cq, args) -> View:
+        return await self.v_stats()
+
+    def v_help(self, topic: str | None = None) -> View:
+        keys = [k for k, _, _ in HELP_TOPICS]
+        if topic not in HELP_INDEX:
+            text = (
+                "❓ <b>راهنمای Herald</b>\n"
+                f"{_SEP}\n"
+                "هر بخش را بزن تا توضیح کاملش بیاید. اگر تازه شروع کرده‌ای، از «🚀 شروع از صفر» شروع کن؛ "
+                "با «بعدی »» می‌توانی کل راهنما را به ترتیب بخوانی.\n\n"
+                "<i>در هر صفحه پنل هم دکمه «❓ راهنما» مستقیم به توضیح همان صفحه می‌رود.</i>"
+            )
+            buttons = [_b(label, f"h:help:{key}") for key, label, _ in HELP_TOPICS]
+            return View(text, _kb(*[buttons[i:i + 2] for i in range(0, len(buttons), 2)], [_b(*HOME_BTN)]))
+        i = keys.index(topic)
+        nav = []
+        if i > 0:
+            nav.append(_b("« قبلی", f"h:help:{keys[i - 1]}"))
+        nav.append(_b(f"{fa(i + 1)} از {fa(len(keys))}", "h:help"))
+        if i < len(keys) - 1:
+            nav.append(_b("بعدی »", f"h:help:{keys[i + 1]}"))
+        return View(HELP_INDEX[topic][1], _kb(nav, [_b("📚 فهرست راهنما", "h:help"), _b(*HOME_BTN)]))
+
+    async def r_help(self, cq, args) -> View:
+        return self.v_help(args[0] if args else None)
+
+    # which guide topic explains which screen
+    HELP_OF_ROUTE = {
+        **dict.fromkeys(("texts", "text", "tdel", "tdel!", "tdeln", "tdeln!", "trank", "voices", "voice",
+                         "vplay", "vdel", "vdel!"), "texts"),
+        **dict.fromkeys(("groups", "grp", "glim", "gvpn", "gleave", "gleave!", "glink", "gkeep", "gone",
+                         "prune", "prunex", "queue", "qretry"), "groups"),
+        **dict.fromkeys(("accs", "acc", "aen", "aspd", "aspn", "awarm", "arecon", "adel", "adel!"), "accounts"),
+        **dict.fromkeys(("leads", "tpls", "tpl", "tpldel", "ltog", "leadcsv"), "leads"),
+        **dict.fromkeys(("stats", "peak"), "home"),
+        "set": "settings",
+    }
+    HELP_OF_CATEGORY = {"prune": "groups", "link": "groups", "warm": "accounts", "lead": "leads",
+                        "free": "free", "report": "report"}
+
+    def _help_for(self, route: str, args: list[str]) -> str:
+        if route in ("setc", "setrst"):
+            return self.HELP_OF_CATEGORY.get(args[0] if args else "", "settings")
+        if route == "setn":
+            return self.HELP_OF_CATEGORY.get(self._cat_of(args[0] if args else ""), "settings")
+        return self.HELP_OF_ROUTE.get(route, "")
+
+    @staticmethod
+    def _decorate(view: View) -> None:
+        """Put a "❓ راهنما" button on the screen, next to 🏠 when there is room."""
+        if not view.help or view.kb is None:
+            return
+        button = _b("❓ راهنما", f"h:help:{view.help}")
+        rows = view.kb.inline_keyboard
+        for row in reversed(rows):
+            if any(b.callback_data == "h:home" for b in row) and len(row) < 3:
+                row.insert(len(row) - 1, button)
+                return
+        rows.append([button])
+
+    async def v_peak(self) -> View:
+        rows = await self.store.peak_hours_normalized()
+        qualified, total = await self.store.peak_coverage()
+        kb = _kb([_b("🔄 بروزرسانی", "h:peak"), _b(*HOME_BTN)])
+        if not rows:
+            return View(
+                "🕐 <b>ساعات پیک</b>\n\nهنوز داده کافی نیست.\n"
+                f"<i>هر گروه از نیمه‌شب بعد از عضویت وارد محاسبه می‌شود "
+                f"({fa(qualified)} از {fa(total)} گروه آماده‌اند).</i>",
+                kb,
+            )
+        by_hour = {r["hour"]: r["n"] for r in rows}
+        top = max(by_hour.values()) or 1
+        table = []
+        for h in range(24):
+            n = by_hour.get(h, 0)
+            bar = "█" * round(n / top * 12)
+            mark = " ◂" if in_peak_hour(h) else ""
+            table.append(f"{h:02d} {bar:<12} {n:>6,.0f}{mark}")
+        best = sorted(by_hour.items(), key=lambda kv: kv[1], reverse=True)[:4]
+        best_str = "، ".join(fa_hour(h) for h, _ in sorted(best))
+        text = (
+            "🕐 <b>ترافیک گروه‌ها بر حسب ساعت</b>  <i>(۷ روز اخیر)</i>\n\n"
+            "<pre>" + "\n".join(table) + "</pre>\n"
+            f"🔥 شلوغ‌ترین ساعت‌ها: <b>{best_str}</b>\n"
+            f"◂ ساعات پیک تنظیم‌شده: {fa_hour(PEAK_START)} تا {fa_hour(PEAK_END)}\n\n"
+            f"<i>میانگین پیام به ازای هر گروه، فقط گروه‌هایی که حداقل یک روز کامل "
+            f"زیر نظر بوده‌اند ({fa(qualified)} از {fa(total)}).</i>"
+        )
+        return View(text, kb)
+
+    async def r_peak(self, cq, args) -> View:
+        return await self.v_peak()
+
+    # -- leads ----------------------------------------------------------
+
+    async def v_leads(self, header: str = "") -> View:
+        o = await self.store.lead_overview()
+        today = await self.store.stats()
+        total_groups = len(await self.store.active_groups())
+        st, fb = o["status"], o["feedback"]
+        templates = await self.store.templates()
+        lines = [header] if header else []
+        lines += [
+            "🔎 <b>سرنخ‌ها</b>",
+            _SEP,
+            f"گروه‌های زیر پایش: <b>{fa(o['watched'])}</b> از {fa(total_groups)}",
+            "",
+            "<b>امروز</b>",
+            f"📨 گزارش‌شده: <b>{fa(today.get('lead_reported', 0))}</b>   💬 پاسخ داده‌شده: {fa(today.get('lead_replies', 0))}",
+            f"🚫 رد شد — فروشنده: {fa(today.get('lead_seller', 0))}"
+            f"   ·   تکراری ({self.fmt('lead_cooldown_h')}): {fa(today.get('lead_cooldown', 0))}"
+            f"   ·   بی‌ربط: {fa(today.get('lead_irrelevant', 0))}",
+            "",
+            "<b>گزارش‌ها (کل)</b>",
+            f"✅ ارسال‌شده {fa(st.get('reported', 0))}   ⏳ در صف {fa(st.get('pending', 0))}"
+            f"   ❌ ناموفق {fa(st.get('failed', 0))}",
+        ]
+        judged = sum(fb.get(k, 0) for k in ("relevant", "irrelevant", "seller"))
+        off = [name for key, name in (("lead_proxy", "پروکسی"), ("lead_free", "رایگان")) if not self.st.get(key)]
+        if off:
+            lines += ["", "⏸ گزارش درخواست‌های " + " و ".join(off) + " خاموش است."]
+        if judged:
+            lines += ["", "<b>بازخورد تیم</b>",
+                      f"✅ مرتبط {fa(fb.get('relevant', 0))}   ❌ نامرتبط {fa(fb.get('irrelevant', 0))}"
+                      f"   🏷 فروشنده {fa(fb.get('seller', 0))}",
+                      f"🎯 دقت رادار: <b>{fa(round(100 * fb.get('relevant', 0) / judged))}٪</b>  <i>(از {fa(judged)} داوری، شامل نسخه قبلی)</i>"]
+        where = "گروه مدیریت" if self.cfg.lead_chat_id != self.cfg.control_chat_id else "همین پیوی"
+        lines += ["", f"📍 گزارش‌ها به {where} می‌روند؛ از هر نفر یکی در {self.fmt('lead_cooldown_h')}.",
+                  f"<i>رادار: {LEAD_RULESET_VERSION}</i>", _SEP, self._stamp()]
+        def switch(key: str, icon: str, name: str) -> Any:
+            on = bool(self.st.get(key))
+            return _b(f"{icon} {name}: {'روشن ✅' if on else 'خاموش'}", f"h:ltog:{key}")
+        kb = _kb(
+            [_b(f"💬 پاسخ‌های آماده ({fa(len(templates))})", "h:tpls")],
+            [switch("lead_proxy", "🔌", "پروکسی"), switch("lead_free", "🆓", "رایگان")],
+            [_b(f"🤖 جواب خودکار به رایگان‌ها: {'روشن ✅' if self.st.get('free_reply') else 'خاموش'}", "h:setc:free")],
+            [_b("🧪 تست رادار", "h:in:radar"), _b("⚙️ تنظیمات سرنخ", "h:setc:lead")],
+            [_b("📤 خروجی CSV", "h:leadcsv"), _b("🔄 بروزرسانی", "h:leads")],
+            [_b(*HOME_BTN)],
+        )
+        return View("\n".join(lines), kb)
+
+    async def r_lead_toggle(self, cq, args) -> View:
+        key = args[0] if args else ""
+        if key not in ("lead_proxy", "lead_free"):
+            return View(toast="نامعتبر", alert=True)
+        on = not self.st.get(key)
+        await self.st.set(key, int(on))
+        view = await self.v_leads()
+        name = "پروکسی" if key == "lead_proxy" else "رایگان"
+        view.toast = f"گزارش درخواست‌های {name} " + ("روشن شد ✅" if on else "خاموش شد؛ دیگر نشان داده نمی‌شوند")
+        return view
+
+    # -- ready-made replies ----------------------------------------------
+
+    async def v_templates(self, header: str = "") -> View:
+        rows = await self.store.templates()
+        lines = [header] if header else []
+        lines += ["💬 <b>پاسخ‌های آماده</b>", _SEP]
+        if rows:
+            lines += [
+                f"{fa(len(rows))} پاسخ. زیر هر گزارش سرنخ با «💬 پاسخ» نشان داده می‌شوند و با یک ضربه "
+                "از همان اکانتی که پیام را دیده فرستاده می‌شوند.",
+                "",
+                "<i>عدد آخر = دفعات استفاده. حداکثر ۸ پاسخ اول زیر گزارش‌ها نشان داده می‌شود.</i>",
+            ]
+        else:
+            lines.append("هنوز پاسخی نیست. با «➕ افزودن پاسخ» اولین را بساز.")
+        buttons = [[_b(f"#{fa(r['id'])}  {_short(r['body'], 28)}  ·  {fa(r['uses'] or 0)}×", f"h:tpl:{r['id']}")]
+                   for r in rows[:20]]
+        kb = _kb(*buttons, [_b("➕ افزودن پاسخ", "h:in:tpl")], [_b("🔙 سرنخ‌ها", "h:leads"), _b(*HOME_BTN)])
+        return View("\n".join(lines), kb)
+
+    async def r_templates(self, cq, args) -> View:
+        return await self.v_templates()
+
+    async def r_template(self, cq, args) -> View:
+        t = await self.store.template(_arg(args, 0))
+        if t is None:
+            view = await self.v_templates()
+            view.toast, view.alert = "این پاسخ دیگر وجود ندارد.", True
+            return view
+        text = (f"💬 <b>پاسخ آماده #{fa(t['id'])}</b>\nاستفاده‌شده: {fa(t['uses'] or 0)} بار\n\n"
+                f"<blockquote>{_esc(t['body'])}</blockquote>")
+        kb = _kb([_b("🗑 حذف این پاسخ", f"h:tpldel:{t['id']}")], [_b("🔙 پاسخ‌ها", "h:tpls"), _b(*HOME_BTN)])
+        return View(text, kb)
+
+    async def r_template_delete(self, cq, args) -> View:
+        ok = await self.store.del_template(_arg(args, 0))
+        view = await self.v_templates()
+        view.toast = "🗑 حذف شد" if ok else "پیدا نشد"
+        return view
+
+    async def r_leads(self, cq, args) -> View:
+        return await self.v_leads()
+
+    async def r_leadcsv(self, cq, args) -> View:
+        n = await self.c.send_lead_csv(cq.from_user.id)
+        return View(toast=f"📤 فایل CSV با {fa(n)} ردیف ارسال شد")
+
+    # -- texts ----------------------------------------------------------
+
+    async def v_texts(self, page: int, header: str = "", tab: str = "l") -> View:
+        rows = await self.store.texts()
+        tab = "n" if tab == "n" else "l"
+        per = self.TEXTS_PER_PAGE
+        pages = max(1, -(-len(rows) // per))
+        page = max(0, min(page, pages - 1))
+        links = await self.store.link_summary()
+        usable_nolink = [r for r in rows if nolink_body(r)]
+        lines = [header] if header else []
+        lines += ["📝 <b>متن‌های تبلیغ</b>", _SEP]
+        if rows:
+            lines += [
+                f"{fa(len(rows))} متن   ·   🔗 با لینک: {fa(len(rows))}   ·   🚫 بدون لینک: {fa(len(usable_nolink))}",
+                f"گروه‌ها: 🔗 {fa(links['yes'])} با لینک  ·  🚫 {fa(links['no'])} بدون لینک  ·  ❔ {fa(links['unknown'])} نامشخص",
+            ]
+            missing = [r for r in rows if not nolink_body(r)]
+            if not usable_nolink and links["no"]:
+                lines += ["", f"⚠️ هیچ متن بدون لینکی نداری؛ در {fa(links['no'])} گروه بدون لینک چیزی ارسال نمی‌شود."]
+            elif missing:
+                lines += ["", "ℹ️ نسخه بدون لینک ندارند: " + "، ".join(f"#{fa(r['id'])}" for r in missing[:10])]
+            lines += ["", "<i>هر متن دو نسخه دارد: با لینک برای گروه‌هایی که لینک آزاد است، بدون لینک برای بقیه. "
+                          "ربات خودش تشخیص می‌دهد کجا کدام را بفرستد. روی هر متن بزن تا ببینی، ویرایش یا حذفش کنی. "
+                          "🛑 = اخراج/سکوت بعد از ارسال همین متن (۳۰ روز اخیر).</i>"]
+        else:
+            lines.append("هنوز متنی نیست. با «➕ افزودن متن جدید» اولین را بساز.")
+        results = await self.store.text_results()
+        tabs = [
+            _b(("● " if tab == "l" else "") + "🔗 با لینک", f"h:texts:{page}:l"),
+            _b(("● " if tab == "n" else "") + "🚫 بدون لینک", f"h:texts:{page}:n"),
+        ]
+        buttons = []
+        for r in rows[page * per:(page + 1) * per]:
+            k = results.get((r["id"], tab == "l"), {}).get("kicked", 0)
+            kicked = f" · 🛑{fa(k)}" if k else ""
+            if tab == "l":
+                label = f"#{fa(r['id'])}  {_short(r['body'], 22)}  ·  {fa(r['times_sent'] or 0)}×{kicked}"
+            elif r["body_nolink"]:
+                label = f"#{fa(r['id'])}  {_short(r['body_nolink'], 22)}  ·  {fa(r['sent_nolink'] or 0)}×{kicked}"
+            elif nolink_body(r):
+                label = f"#{fa(r['id'])}  (همان متن؛ لینک ندارد)  ·  {fa(r['sent_nolink'] or 0)}×"
+            else:
+                label = f"#{fa(r['id'])}  ⚠️ ندارد — بزن تا اضافه کنی"
+            buttons.append([_b(label, f"h:text:{r['id']}:{page}:{tab}")])
+        kb = _kb(
+            tabs if rows else [],
+            *buttons,
+            self._pager("texts", page, pages, suffix=f":{tab}"),
+            [_b("➕ افزودن متن جدید", "h:in:text")],
+            [_b("🏆 مقایسه متن‌ها", "h:trank")] if rows else [],
+            [_b(*HOME_BTN)],
+        )
+        return View("\n".join(lines), kb)
+
+    def _numbers(self, r: dict[str, int] | None) -> str:
+        if not r or not r["sent"]:
+            return "   <i>۳۰ روز اخیر: هنوز ارسالی نداشته</i>"
+        rate = 100 * r["kicked"] / r["sent"]
+        return (f"   <i>۳۰ روز اخیر: {fa(r['sent'])} ارسال · 🗑 {fa(r['deleted'])} پاک‌شده · "
+                f"🛑 {fa(r['kicked'])} اخراج/سکوت ({fa(rate, 1)}٪)</i>")
+
+    async def v_text_rank(self) -> View:
+        ranked, thin = await self.c.best_texts()
+        lines = [
+            "🏆 <b>مقایسه متن‌ها</b>  <i>(۳۰ روز اخیر)</i>",
+            _SEP,
+            "هرچه درصد اخراج/سکوت و پاک‌شدن کمتر، متن کم‌دردسرتر. هر نسخه (با لینک / بدون لینک) جدا حساب می‌شود؛ "
+            "فقط نسخه‌هایی با حداقل ۲۰ ارسال رتبه می‌گیرند.",
+            "",
+        ]
+        medals = ["🥇", "🥈", "🥉"]
+        buttons = []
+        for i, (rate, dele, tid, wl, r) in enumerate(ranked[:12]):
+            badge = medals[i] if i < 3 else f"{fa(i + 1)}."
+            kind = "🔗" if wl else "🚫"
+            lines.append(f"{badge} #{fa(tid)} {kind} — 🛑 {fa(rate, 1)}٪ · 🗑 {fa(dele, 1)}٪ · {fa(r['sent'])} ارسال")
+            buttons.append([_b(f"{badge} متن #{fa(tid)} {kind}", f"h:text:{tid}:0:{'l' if wl else 'n'}")])
+        if not ranked:
+            lines.append("هنوز هیچ نسخه‌ای ۲۰ ارسال نداشته؛ چند روز بعد دوباره ببین.")
+        if thin:
+            lines += ["", "<i>داده کم: " + "، ".join(f"#{fa(t)} {'🔗' if w else '🚫'} ({fa(r['sent'])})" for t, w, r in thin[:10]) + "</i>"]
+        kb = _kb(*buttons[:8], [_b("🔙 متن‌ها", "h:texts:0"), _b(*HOME_BTN)])
+        return View("\n".join(lines), kb)
+
+    async def r_text_rank(self, cq, args) -> View:
+        return await self.v_text_rank()
+
+    async def r_texts(self, cq, args) -> View:
+        return await self.v_texts(_arg(args, 0), tab=args[1] if len(args) > 1 else "l")
+
+    @staticmethod
+    def _clip(text: str, n: int = 1700) -> str:
+        return text if len(text) <= n else text[:n] + "…"
+
+    async def v_text(self, text_id: int, page: int, tab: str = "l", header: str = "") -> View | None:
+        r = await self.store.text_by_id(text_id)
+        if r is None:
+            return None
+        results = await self.store.text_results()
+        lines = [header] if header else []
+        lines += [
+            f"📝 <b>متن #{fa(r['id'])}</b>   <i>ساخته‌شده {ago(r['created_at'])}</i>",
+            "",
+            f"🔗 <b>با لینک</b> — {fa(r['times_sent'] or 0)} بار ارسال",
+            self._numbers(results.get((text_id, True))),
+            f"<blockquote>{_esc(self._clip(r['body'] or ''))}</blockquote>",
+        ]
+        if not has_link(r["body"]):
+            lines.append("<i>ℹ️ این نسخه لینک یا آیدی ندارد.</i>")
+        lines += ["", f"🚫 <b>بدون لینک</b> — {fa(r['sent_nolink'] or 0)} بار ارسال"]
+        if nolink_body(r):
+            lines.append(self._numbers(results.get((text_id, False))))
+        if r["body_nolink"]:
+            lines.append(f"<blockquote>{_esc(self._clip(r['body_nolink']))}</blockquote>")
+        elif nolink_body(r):
+            lines.append("<i>همان متن بالا (لینک ندارد، پس همه‌جا قابل ارسال است).</i>")
+        else:
+            lines.append("⚠️ <i>ندارد؛ در گروه‌های بدون لینک از متن‌های دیگر استفاده می‌شود.</i>")
+        rows = [[
+            _b("✏️ ویرایش با لینک", f"h:in:tedl:{text_id}"),
+            _b("✏️ ویرایش بدون لینک" if r["body_nolink"] else "➕ افزودن بدون لینک", f"h:in:tedn:{text_id}"),
+        ]]
+        if r["body_nolink"]:
+            rows.append([_b("🗑 حذف نسخه بدون لینک", f"h:tdeln:{text_id}:{page}")])
+        rows.append([_b(f"🗑 حذف کل متن #{fa(text_id)}", f"h:tdel:{text_id}:{page}")])
+        rows.append([_b("🔙 متن‌ها", f"h:texts:{page}:{tab}"), _b(*HOME_BTN)])
+        return View("\n".join(lines), _kb(*rows))
+
+    async def r_text(self, cq, args) -> View:
+        view = await self.v_text(_arg(args, 0), _arg(args, 1), args[2] if len(args) > 2 else "l")
+        if view is None:
+            view = await self.v_texts(_arg(args, 1))
+            view.toast, view.alert = "این متن دیگر وجود ندارد.", True
+        return view
+
+    async def r_tdel_nolink(self, cq, args) -> View:
+        tid, page = _arg(args, 0), _arg(args, 1)
+        r = await self.store.text_by_id(tid)
+        if r is None or not r["body_nolink"]:
+            return await self.r_text(cq, args)
+        text = (f"🗑 <b>حذف نسخه بدون لینکِ متن #{fa(tid)}</b>\n\n"
+                f"<blockquote>{_esc(_short(r['body_nolink'], 300))}</blockquote>\n\n"
+                "نسخه با لینک می‌ماند. مطمئنی؟")
+        return View(text, _kb([_b("✅ بله، حذف کن", f"h:tdeln!:{tid}:{page}"), _b("✖️ انصراف", f"h:text:{tid}:{page}:n")]))
+
+    async def r_tdel_nolink_yes(self, cq, args) -> View:
+        tid, page = _arg(args, 0), _arg(args, 1)
+        await self.store.set_text(tid, clear_nolink=True)
+        view = await self.v_text(tid, page, "n") or await self.v_texts(page)
+        view.toast = "🗑 نسخه بدون لینک حذف شد"
+        return view
+
+    async def r_tdel(self, cq, args) -> View:
+        tid, page = _arg(args, 0), _arg(args, 1)
+        r = await self.store.text_by_id(tid)
+        if r is None:
+            return await self.r_text(cq, args)
+        text = (
+            f"🗑 <b>حذف کل متن #{fa(tid)}</b> (هر دو نسخه)\n\n"
+            f"<blockquote>{_esc(_short(r['body'], 300))}</blockquote>\n\n"
+            "مطمئنی؟"
+        )
+        kb = _kb([
+            _b("✅ بله، حذف کن", f"h:tdel!:{tid}:{page}"),
+            _b("✖️ انصراف", f"h:text:{tid}:{page}"),
+        ])
+        return View(text, kb)
+
+    async def r_tdel_yes(self, cq, args) -> View:
+        tid, page = _arg(args, 0), _arg(args, 1)
+        ok = await self.store.del_text(tid)
+        remaining = await self.store.texts()
+        view = await self.v_texts(page)
+        if not ok:
+            view.toast = "پیدا نشد"
+        elif not remaining and not self.mgr.paused:
+            view.toast, view.alert = "حذف شد. این آخرین متن بود؛ تا متن جدید اضافه نکنی چیزی ارسال نمی‌شود.", True
+        else:
+            view.toast = f"🗑 متن #{fa(tid)} حذف شد"
+        return view
+
+    # -- groups ---------------------------------------------------------
+
+    async def v_groups(self, page: int, header: str = "") -> View:
+        rows = await self.store.all_groups()
+        live = [r for r in rows if r["left_at"] is None]
+        gone = len(rows) - len(live)
+        pruning = sum(1 for r in live if r["prune_at"])
+        today = await self.store.posts_today_all()
+        default = self.st.get("posts_per_group")
+        per = self.GROUPS_PER_PAGE
+        pages = max(1, -(-len(live) // per))
+        page = max(0, min(page, pages - 1))
+
+        lines = [header] if header else []
+        lines += [
+            "👥 <b>گروه‌ها</b>",
+            _SEP,
+            f"{fa(len(live))} فعال   ·   {fa(gone)} خارج‌شده",
+        ]
+        if live:
+            lines += ["", "<i>روی هر گروه بزن تا جزئیات و تنظیماتش باز شود.\n"
+                          "عدد کنار نام = ارسال امروز / سقف روزانه · 🔗 با لینک · 🚫 بدون لینک · ❔ نامشخص</i>"]
+        else:
+            lines += ["", "هنوز گروهی نیست. با «➕ افزودن گروه» لینک بفرست."]
+        multi = len(await self.store.accounts()) > 1
+        if live and multi:
+            lines.append("<i>عدد داخل [ ] = شماره اکانتِ صاحب گروه</i>")
+        buttons = []
+        for g in live[page * per:(page + 1) * per]:
+            limit = g["daily_limit"] or default
+            done = today.get(g["chat_id"], 0)
+            dot = "🔴" if done >= limit else "🟢"
+            tag = f"[{fa(g['account_id'] or 1)}] " if multi else ""
+            lm = g["link_mode"] or "auto"
+            link = "🔗" if lm == "on" or (lm == "auto" and g["links_ok"] == 1) else (
+                "🚫" if lm == "off" or (lm == "auto" and g["links_ok"] == 0) else "❔")
+            buttons.append([_b(
+                f"{dot} {tag}{_short(g['title'] or str(g['chat_id']), 22)}  ·  {fa(done)}/{fa(limit)} {link}",
+                f"h:grp:{g['chat_id']}:{page}",
+            )])
+        kb = _kb(
+            *buttons,
+            self._pager("groups", page, pages),
+            [_b("➕ افزودن گروه", "h:in:join"), _b(f"🚪 خارج‌شده‌ها ({fa(gone)})", "h:gone")],
+            [_b(f"🧹 در صف خروج ({fa(pruning)})", "h:prune")] if pruning else [],
+            [_b(*HOME_BTN)],
+        )
+        return View("\n".join(lines), kb)
+
+    async def r_groups(self, cq, args) -> View:
+        return await self.v_groups(_arg(args, 0))
+
+    async def r_gone(self, cq, args) -> View:
+        rows = await self.store.left_summary()
+        lines = [f"🚪 <b>گروه‌های ترک‌شده</b> ({fa(len(rows))})", _SEP]
+        if not rows:
+            lines.append("هنوز از هیچ گروهی خارج نشده‌ایم.")
+        for r in rows[:25]:
+            lines.append(
+                f"• {_esc(_short(r['title'], 40))}\n"
+                f"   <i>{_esc(r['left_reason'])} · {ago(r['left_at'])}</i>"
+            )
+        if len(rows) > 25:
+            lines.append(f"\n<i>و {fa(len(rows) - 25)} گروه دیگر…</i>")
+        kb = _kb([_b("🔙 گروه‌ها", "h:groups:0"), _b(*HOME_BTN)])
+        return View("\n".join(lines), kb)
+
+    async def v_group(self, chat_id: int, page: int) -> View | None:
+        g = await self.store.group(chat_id)
+        if g is None:
+            return None
+        live = g["left_at"] is None
+        default = self.st.get("posts_per_group")
+        custom = g["daily_limit"] is not None
+        limit = g["daily_limit"] or default
+        per_day = (await self.store.group_activity()).get(chat_id)
+        today = await self.store.posts_today(chat_id)
+        watched = await self.store.is_vpn_approved(chat_id)
+
+        owner = await self.store.account(g["account_id"] or 1)
+        lines = [
+            f"👥 <b>{_esc(g['title'] or '?')}</b>",
+            f"<code>{chat_id}</code>" + (f"   @{_esc(g['username'])}" if g["username"] else ""),
+            _SEP,
+            f"🤖 اکانت: <b>{_esc(owner['label'] if owner else '?')}</b>",
+            f"👤 اعضا: <b>{fa(g['members'] or 0)}</b>",
+            "💬 پیام روزانه: " + (f"<b>~{fa(per_day)}</b>" if per_day is not None else "<i>هنوز داده‌ای نیست</i>"),
+            f"📤 ارسال امروز: <b>{fa(today)}</b> از {fa(limit)}" + ("" if custom else " <i>(پیش‌فرض)</i>"),
+            f"📈 کل ارسال‌ها: {fa(g['posts_total'] or 0)}",
+            f"🕐 آخرین ارسال: {ago(g['last_post_at'])}",
+            f"🔎 پایش سرنخ: {'روشن' if watched else 'خاموش'}",
+        ]
+        mode = g["link_mode"] or "auto"
+        if mode == "on":
+            lines.append("🔗 لینک: همیشه نسخه با لینک <i>(دستی)</i>")
+        elif mode == "off":
+            lines.append("🚫 لینک: همیشه نسخه بدون لینک <i>(دستی)</i>")
+        elif g["links_ok"] == 1:
+            lines.append(f"🔗 لینک: مجاز <i>({_esc(g['links_note'] or 'تشخیص خودکار')})</i>")
+        elif g["links_ok"] == 0:
+            lines.append(f"🚫 لینک: ممنوع <i>({_esc(g['links_note'] or 'تشخیص خودکار')})</i>")
+        else:
+            lines.append("❔ لینک: هنوز مشخص نیست — " + (
+                "اولین ارسال با لینک امتحان می‌شود" if self.st.get("link_probe") else "فعلاً بدون لینک"))
+        if g["deleted_posts"]:
+            lines.append(f"🗑 پیام‌های پاک‌شده‌ی ما در این گروه: {fa(g['deleted_posts'])}")
+        if g["muted_until"] and g["muted_until"] > utcnow():
+            lines.append(f"🔇 فعلاً اجازه نوشتن نداریم؛ دوباره امتحان می‌شود ({_until(g['muted_until'])})")
+        if g["no_voice"]:
+            lines.append("🎤 ویس در این گروه بسته است؛ فقط متن فرستاده می‌شود")
+        if g["keep"]:
+            lines.append("📌 نگه‌داشته شده: هیچ‌وقت خودکار از آن خارج نمی‌شویم")
+        elif g["prune_at"]:
+            lines.append(f"🧹 <b>در صف خروج</b> — {_esc(g['prune_reason'] or '')} ({_until(g['prune_at'])})")
+        if g["fail_streak"]:
+            lines.append(f"⚠️ خطای پیاپی: {fa(g['fail_streak'])}")
+        if not live:
+            lines += ["", f"🚪 <b>خارج‌شده</b> — {_esc(g['left_reason'])} ({ago(g['left_at'])})"]
+
+        rows: list[list] = []
+        if live:
+            rows.append([
+                _b("➖", f"h:glim:{chat_id}:{page}:-1"),
+                _b(f"سقف: {fa(limit)}", "h:hint:glim"),
+                _b("➕", f"h:glim:{chat_id}:{page}:1"),
+            ])
+            if custom:
+                rows.append([_b(f"↺ برگرد به پیش‌فرض ({fa(default)})", f"h:glim:{chat_id}:{page}:0")])
+            rows.append([
+                _b(("● " if mode == "auto" else "") + "🤖 خودکار", f"h:glink:{chat_id}:{page}:auto"),
+                _b(("● " if mode == "on" else "") + "🔗 با لینک", f"h:glink:{chat_id}:{page}:on"),
+                _b(("● " if mode == "off" else "") + "🚫 بدون لینک", f"h:glink:{chat_id}:{page}:off"),
+            ])
+            rows.append([_b(f"🔎 پایش سرنخ: {'روشن ✅' if watched else 'خاموش'}",
+                            f"h:gvpn:{chat_id}:{page}")])
+            rows.append([_b("📌 نگه‌داشته شده ✅" if g["keep"] else ("✋ خارج نشو، نگه‌دار" if g["prune_at"] else "📌 نگه‌دار"),
+                            f"h:gkeep:{chat_id}:{page}")])
+            rows.append([_b("🚪 خروج از گروه", f"h:gleave:{chat_id}:{page}")])
+        rows.append([_b("🔙 گروه‌ها", f"h:groups:{page}"), _b(*HOME_BTN)])
+        return View("\n".join(lines), _kb(*rows))
+
+    async def r_group(self, cq, args) -> View:
+        view = await self.v_group(_arg(args, 0), _arg(args, 1))
+        if view is None:
+            view = await self.v_groups(_arg(args, 1))
+            view.toast, view.alert = "این گروه دیگر در فهرست نیست.", True
+        return view
+
+    async def r_glim(self, cq, args) -> View:
+        chat_id, page, delta = _arg(args, 0), _arg(args, 1), _arg(args, 2)
+        g = await self.store.group(chat_id)
+        if g is None:
+            return await self.r_group(cq, args)
+        _, _, lo, hi, _ = Settings.FIELDS["posts_per_group"]
+        if delta == 0:
+            await self.store.set_group_limit(chat_id, None)
+            toast = "سقف به پیش‌فرض برگشت"
+        else:
+            current = g["daily_limit"] or self.st.get("posts_per_group")
+            new = max(lo, min(hi, current + delta))
+            if new == current:
+                return View(toast=f"سقف باید بین {fa(lo)} و {fa(hi)} باشد")
+            await self.store.set_group_limit(chat_id, new)
+            toast = f"سقف روزانه: {fa(new)}"
+        view = await self.v_group(chat_id, page)
+        view.toast = toast
+        return view
+
+    async def r_glink(self, cq, args) -> View:
+        chat_id, page = _arg(args, 0), _arg(args, 1)
+        mode = args[2] if len(args) > 2 and args[2] in ("auto", "on", "off") else "auto"
+        await self.store.set_link_mode(chat_id, mode)
+        view = await self.v_group(chat_id, page) or await self.v_groups(page)
+        view.toast = {"auto": "🤖 ربات خودش تشخیص می‌دهد", "on": "🔗 همیشه با لینک",
+                      "off": "🚫 همیشه بدون لینک"}[mode]
+        return view
+
+    async def r_report_now(self, cq, args) -> View:
+        await self.c.send_report(cq.from_user.id, days_ago=0)
+        return View(toast="📬 گزارش امروز تا این لحظه فرستاده شد")
+
+    async def r_backup_now(self, cq, args) -> View:
+        size = await self.c.send_backup(cq.from_user.id)  # a second answer to the tap would be lost
+        return View(toast=f"💾 بکاپ فرستاده شد ({fa(round(size / 1024))} کیلوبایت)")
+
+    async def r_gkeep(self, cq, args) -> View:
+        chat_id, page = _arg(args, 0), _arg(args, 1)
+        g = await self.store.group(chat_id)
+        if g is None:
+            return await self.r_group(cq, args)
+        keep = 0 if g["keep"] else 1
+        await self.store.set_group_fields(chat_id, keep=keep, prune_at=None, prune_reason=None)
+        view = await self.v_group(chat_id, page) or await self.v_groups(page)
+        view.toast = "📌 نگه‌داشته شد؛ هیچ‌وقت خودکار خارج نمی‌شویم" if keep else "نگه‌داشتن برداشته شد"
+        return view
+
+    async def v_prune(self) -> View:
+        rows = await self.store.prune_list()
+        on = bool(self.st.get("auto_leave"))
+        lines = ["🧹 <b>گروه‌های در صف خروج</b>", _SEP]
+        if not on:
+            lines.append("پاکسازی خودکار خاموش است (⚙️ تنظیمات › 🧹 پاکسازی گروه‌ها).")
+        if rows:
+            lines += [f"{fa(len(rows))} گروه کم‌فعالیت. وقت هرکدام برسد، یک بار دیگر چک می‌شود و بعد خارج می‌شویم.",
+                      "<i>روی هر گروه بزن تا «📌 نگه‌دار» کنی.</i>"]
+        else:
+            lines.append("گروهی در صف خروج نیست.")
+        buttons = [[_b(f"🧹 {_short(r['title'] or str(r['chat_id']), 22)} · {_short(r['prune_reason'] or '', 18)}",
+                       f"h:grp:{r['chat_id']}:0")] for r in rows[:15]]
+        kb = _kb(*buttons, [_b("✋ لغو همه (خارج نشو)", "h:prunex")] if rows else [],
+                 [_b("🔙 گروه‌ها", "h:groups:0"), _b(*HOME_BTN)])
+        return View("\n".join(lines), kb)
+
+    async def r_prune(self, cq, args) -> View:
+        return await self.v_prune()
+
+    async def r_prune_cancel(self, cq, args) -> View:
+        n = await self.store.clear_prunes()
+        view = await self.v_prune()
+        view.toast = f"✋ خروج از {fa(n)} گروه لغو شد (دور بعد دوباره بررسی می‌شوند)"
+        return view
+
+    async def r_link_reset(self, cq, args) -> View:
+        n = await self.store.reset_link_detection()
+        view = await self.v_setcat("link")
+        view.toast = f"🔄 تشخیص لینک برای {fa(n)} گروه از اول انجام می‌شود"
+        return view
+
+    async def r_gvpn(self, cq, args) -> View:
+        chat_id, page = _arg(args, 0), _arg(args, 1)
+        on = not await self.store.is_vpn_approved(chat_id)
+        await self.store.set_vpn_approved(chat_id, on)
+        view = await self.v_group(chat_id, page) or await self.v_groups(page)
+        view.toast = "🔎 پایش سرنخ روشن شد" if on else "پایش سرنخ خاموش شد"
+        return view
+
+    async def r_gleave(self, cq, args) -> View:
+        chat_id, page = _arg(args, 0), _arg(args, 1)
+        g = await self.store.group(chat_id)
+        if g is None:
+            return await self.r_group(cq, args)
+        text = (
+            "🚪 <b>خروج از گروه</b>\n\n"
+            f"از «{_esc(g['title'])}» خارج شویم؟\n"
+            "<i>برگشتن فقط با لینک دعوت ممکن است.</i>"
+        )
+        kb = _kb([
+            _b("✅ بله، خارج شو", f"h:gleave!:{chat_id}:{page}"),
+            _b("✖️ انصراف", f"h:grp:{chat_id}:{page}"),
+        ])
+        return View(text, kb)
+
+    async def r_gleave_yes(self, cq, args) -> View:
+        chat_id, page = _arg(args, 0), _arg(args, 1)
+        g = await self.store.group(chat_id)
+        poster = self.mgr.poster(g["account_id"] if g else None)
+        if poster is None or not poster.online:
+            return View(toast="اکانت این گروه الان وصل نیست؛ اول وصلش کن.", alert=True)
+        await poster.leave(chat_id, "دستی از پنل")
+        view = await self.v_groups(page)
+        view.toast = "🚪 از گروه خارج شدیم"
+        return view
+
+    # -- join queue -----------------------------------------------------
+
+    async def v_queue(self, header: str = "") -> View:
+        store = self.store
+        q = await store.queue_summary()
+        head = await store.queue_head(6)
+        fails = await store.recent_failures(4)
+        done_today = await store.joins_today()
+        joining = [p for p in self.mgr.online() if p.enabled]
+        joiners = max(1, len(joining))
+        allowance = sum(joins_allowed(p.speed, self.st.get("joins_per_day")) for p in joining) or self.st.get("joins_per_day")
+        pending = q.get("pending", 0)
+
+        lines = [header] if header else []
+        lines += [
+            "📥 <b>صف عضویت</b>",
+            _SEP,
+            f"⏳ در انتظار: <b>{fa(pending)}</b>",
+            f"✅ عضو شده: {fa(q.get('joined', 0))}",
+            f"📨 منتظر تأیید ادمین: {fa(q.get('requested', 0))}",
+            f"❌ ناموفق: {fa(q.get('failed', 0))}",
+        ]
+        if q.get("duplicate") or q.get("skipped"):
+            lines.append(f"↪️ رد شده (گروهِ اکانت دیگر یا محدودشده): {fa(q.get('duplicate', 0) + q.get('skipped', 0))}")
+        lines += [
+            "",
+            f"امروز {fa(done_today)} از {fa(allowance)} عضویت مجاز انجام شده"
+            + (f" (جمع {fa(joiners)} اکانت، به نسبت سرعت هرکدام)." if joiners > 1 else "."),
+        ]
+        if pending and allowance:
+            lines.append(f"<i>با این سرعت حدود {fa(-(-pending // allowance))} روز طول می‌کشد.</i>")
+        elif pending:
+            lines.append("⚠️ سقف عضویت روزانه صفر است؛ صف جلو نمی‌رود.")
+        if head:
+            lines += ["", "<b>نفرات بعدی صف</b>"]
+            lines += [f"• <code>{_esc(r['link'])}</code>" for r in head]
+        if fails:
+            lines += ["", "<b>آخرین ناموفق‌ها</b>"]
+            lines += [
+                f"• <code>{_esc(r['link'])}</code>\n   <i>{_esc((r['error'] or '')[:60])}</i>"
+                for r in fails
+            ]
+        lines += [_SEP, self._stamp()]
+
+        rows = [[_b("➕ افزودن لینک", "h:in:join")]]
+        if q.get("failed"):
+            rows.append([_b(f"🔁 تلاش دوباره ناموفق‌ها ({fa(q['failed'])})", "h:qretry")])
+        rows.append([_b("🔄 بروزرسانی", "h:queue"), _b(*HOME_BTN)])
+        return View("\n".join(lines), _kb(*rows))
+
+    async def r_queue(self, cq, args) -> View:
+        return await self.v_queue()
+
+    async def r_qretry(self, cq, args) -> View:
+        n = await self.store.retry_failed_joins()
+        view = await self.v_queue()
+        view.toast = f"🔁 {fa(n)} لینک دوباره به صف رفت"
+        return view
+
+    # -- voices ---------------------------------------------------------
+
+    def v_voices(self, header: str = "") -> View:
+        files = list_voices()
+        pct = self.st.get("voice_pct")
+        lines = [header] if header else []
+        lines += ["🎤 <b>ویس‌ها</b>", _SEP]
+        if files:
+            lines.append(f"{fa(len(files))} فایل   ·   سهم ویس از ارسال‌ها: <b>{fa(pct)}٪</b>")
+            if not pct:
+                lines.append("⚠️ ارسال ویس خاموش است؛ از «⚙️ درصد ویس» روشنش کن.")
+        else:
+            lines.append("هنوز ویسی نیست. با «➕ افزودن ویس» یکی بفرست.")
+        buttons = []
+        for f in files[:20]:
+            if _SAFE_FILE.match(f.name):
+                size = f.stat().st_size // 1024
+                buttons.append([_b(f"🎤 {f.name}  ·  {fa(size)} KB", f"h:voice:{f.name}")])
+        kb = _kb(
+            *buttons,
+            [_b("➕ افزودن ویس", "h:in:voice"), _b("⚙️ درصد ویس", "h:setc:voice")],
+            [_b(*HOME_BTN)],
+        )
+        return View("\n".join(lines), kb)
+
+    def _voice_path(self, args: list[str]) -> Path | None:
+        name = ":".join(args)
+        if not _SAFE_FILE.match(name):
+            return None
+        path = VOICES_DIR / name
+        return path if path.is_file() and path.suffix.lower() in VOICE_EXT else None
+
+    async def r_voices(self, cq, args) -> View:
+        return self.v_voices()
+
+    async def r_voice(self, cq, args) -> View:
+        path = self._voice_path(args)
+        if path is None:
+            view = self.v_voices()
+            view.toast, view.alert = "این فایل دیگر وجود ندارد.", True
+            return view
+        st = path.stat()
+        changed = datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat()
+        text = (
+            f"🎤 <b>{_esc(path.name)}</b>\n"
+            f"حجم: {fa(st.st_size // 1024)} KB   ·   افزوده‌شده: {ago(changed)}"
+        )
+        kb = _kb(
+            [_b("▶️ پخش", f"h:vplay:{path.name}"), _b("🗑 حذف", f"h:vdel:{path.name}")],
+            [_b("🔙 ویس‌ها", "h:voices"), _b(*HOME_BTN)],
+        )
+        return View(text, kb)
+
+    async def r_vplay(self, cq, args) -> View:
+        path = self._voice_path(args)
+        if path is None:
+            return View(toast="فایل پیدا نشد", alert=True)
+        await self.bot.send_voice(cq.from_user.id, FSInputFile(path), caption=path.name)
+        return View(toast="▶️ ارسال شد")
+
+    async def r_vdel(self, cq, args) -> View:
+        path = self._voice_path(args)
+        if path is None:
+            return await self.r_voice(cq, args)
+        kb = _kb([
+            _b("✅ بله، حذف کن", f"h:vdel!:{path.name}"),
+            _b("✖️ انصراف", f"h:voice:{path.name}"),
+        ])
+        return View(f"🗑 <b>حذف ویس</b>\n\n«{_esc(path.name)}» حذف شود؟", kb)
+
+    async def r_vdel_yes(self, cq, args) -> View:
+        path = self._voice_path(args)
+        if path is not None:
+            path.unlink()
+        view = self.v_voices()
+        view.toast = f"🗑 {path.name} حذف شد" if path else "پیدا نشد"
+        return view
+
+    # -- settings -------------------------------------------------------
+
+    def fmt(self, key: str) -> str:
+        value, unit = self.st.get(key), Settings.FIELDS[key][1]
+        if key in ("quiet_start", "quiet_end", "report_hour"):
+            return fa_hour(value)
+        if key == "backup_days":
+            return "خاموش" if not value else ("هر روز" if value == 1 else f"هر {fa(value)} روز")
+        if key == "lead_reply_pv":
+            return "پیوی" if value else "ریپلای در گروه"
+        if key == "link_probe":
+            return "اول با لینک امتحان شود" if value else "بدون لینک تا مشخص شود"
+        if key in Settings.BOOLEAN:
+            return "روشن" if value else "خاموش"
+        if key == "lead_cooldown_h" and not value:
+            return "بدون محدودیت"
+        if key == "warmup_days" and not value:
+            return "خاموش"
+        if unit == "درصد":
+            return f"{fa(value)}٪"
+        return f"{fa(value)} {unit}"
+
+    def _quiet_line(self) -> str:
+        start, end = self.st.get("quiet_start"), self.st.get("quiet_end")
+        return "خاموش" if start == end else f"{fa_hour(start)} تا {fa_hour(end)}"
+
+    async def v_settings(self) -> View:
+        st = self.st
+        lines = [
+            "⚙️ <b>تنظیمات</b>",
+            _SEP,
+            f"⏱ ارسال: هر {fa(st.get('gap_min'))} تا {fa(st.get('gap_max'))} دقیقه  ·  "
+            f"سقف {fa(st.get('posts_per_group'))} در روز  ·  پیک {fa(st.get('peak_boost'))}٪",
+            f"🌙 سکوت: {self._quiet_line()}",
+            f"➕ عضویت: {fa(st.get('joins_per_day'))} در روز  ·  "
+            f"فاصله {fa(st.get('join_gap_min'))} تا {fa(st.get('join_gap_max'))} دقیقه",
+            f"🎤 ویس: {fa(st.get('voice_pct'))}٪ ارسال‌ها",
+            f"🧹 پاکسازی کم‌فعالیت‌ها: {self.fmt('auto_leave')}",
+            f"🔗 لینک: خودکار برای هر گروه  ·  نامشخص‌ها: {self.fmt('link_probe')}",
+            f"🌱 گرم‌کردن اکانت جدید: {self.fmt('warmup_days')} از {self.fmt('warmup_start')}  ·  ترمز خودکار: {self.fmt('auto_brake')}",
+            f"🤖 جواب خودکار رایگان: {self.fmt('free_reply')}  ·  📬 گزارش: {self.fmt('report_on')} ساعت {self.fmt('report_hour')}  ·  💾 بکاپ: {self.fmt('backup_days')}",
+            f"🔎 سرنخ: یکی از هر نفر در {self.fmt('lead_cooldown_h')}  ·  پروکسی: {self.fmt('lead_proxy')}  ·  پاسخ: {self.fmt('lead_reply_pv')}",
+            "",
+            "<i>یک بخش را انتخاب کن. تغییرات فوری و بدون ری‌استارت اعمال می‌شوند.</i>",
+        ]
+        cats = [_b(f"{emoji} {title}", f"h:setc:{key}") for key, (emoji, title, _) in self.CATEGORIES.items()]
+        kb = _kb(*[cats[i:i + 2] for i in range(0, len(cats), 2)], [_b(*HOME_BTN)])
+        return View("\n".join(lines), kb)
+
+    async def r_settings(self, cq, args) -> View:
+        return await self.v_settings()
+
+    async def v_setcat(self, cat: str) -> View:
+        emoji, title, keys = self.CATEGORIES.get(cat, self.CATEGORIES["post"])
+        st = self.st
+        lines = [f"{emoji} <b>تنظیمات › {title}</b>", _SEP]
+        for key in keys:
+            lines.append(f"• {Settings.FIELDS[key][0]}: <b>{self.fmt(key)}</b>")
+        if cat == "post":
+            factor, mode = await pace_factor(self.store, self.cfg, st)
+            lo = max(1, int(st.get("gap_min") * factor))
+            hi = max(lo + 1, int(st.get("gap_max") * factor))
+            lines += ["", f"← همین الان: هر {fa(lo)} تا {fa(hi)} دقیقه ({mode})"]
+        elif cat == "quiet":
+            lines += ["", f"← سکوت: {self._quiet_line()}"
+                      + ("   🌙 الان فعال است" if st.in_quiet_hours() else "")]
+        elif cat == "voice":
+            n = len(list_voices())
+            lines += ["", f"← {fa(n)} ویس آماده" if n else "⚠️ هنوز ویسی نیست؛ این درصد فعلاً اثری ندارد."]
+        elif cat == "free":
+            text = (await self.store.get("free_reply_text") or "").strip()
+            lines += ["", "<b>متن جواب:</b>"]
+            lines.append(f"<blockquote>{_esc(text)}</blockquote>" if text else "⚠️ <i>هنوز متنی ننوشتی؛ تا ننویسی روشن نمی‌شود.</i>")
+            lines += [
+                "",
+                "• از همان اکانتی که پیام را دیده، به‌صورت ریپلای روی پیام همان نفر در گروه",
+                "• هر نفر حداکثر یک بار در هر بازه سرنخ (مثل گزارش‌ها)",
+                "• بین دو جواب خودکار هر اکانت حداقل ۳۰ ثانیه فاصله",
+                "• اگر متن لینک یا آیدی دارد، در گروه‌هایی که لینک ممنوع است فرستاده نمی‌شود تا اکانت سکوت نشود",
+                f"• گزارش این درخواست‌ها به گروه مدیریت جداگانه است: {self.fmt('lead_free')}",
+            ]
+        elif cat == "report":
+            last_r = await self.store.get("last_report_day")
+            last_b = await self.store.get("last_backup")
+            lines += [
+                "",
+                "📬 گزارش روز قبل و 💾 بکاپ دیتابیس هر دو به پیوی تو فرستاده می‌شوند.",
+                f"آخرین گزارش: {jalali_label(last_r) if last_r else 'هنوز نه'}",
+                f"آخرین بکاپ: {ago(last_b) if last_b else 'هنوز نه'}",
+                "<i>نشست اکانت‌ها و .env داخل بکاپ نیست؛ آن‌ها دسترسی کامل به اکانت‌ها هستند.</i>",
+            ]
+        elif cat == "link":
+            ls = await self.store.link_summary()
+            lines += [
+                "", f"گروه‌ها: 🔗 {fa(ls['yes'])} با لینک  ·  🚫 {fa(ls['no'])} بدون لینک  ·  ❔ {fa(ls['unknown'])} نامشخص",
+                "",
+                "<b>تشخیص خودکار:</b>",
+                "۱. قبل از اولین ارسال، قوانین و ۴۰ پیام آخر گروه خوانده می‌شود (فقط خواندن).",
+                "۲. بعد از هر ارسالِ لینک‌دار، یک و نیم دقیقه بعد چک می‌شود پیام هنوز هست یا پاک شده؛ "
+                "اگر پاک شده باشد، آن گروه از آن به بعد نسخه بدون لینک می‌گیرد.",
+                "برای هر گروه هم می‌شود در صفحه خودش دستی «همیشه با لینک» یا «همیشه بدون لینک» گذاشت.",
+            ]
+        elif cat == "warm":
+            warming = [p.label for p in self.mgr.online() if p.speed.warm_day is not None]
+            braked = [p.label for p in self.mgr.online() if p.speed.mode == "auto" and p.speed.health_factor < 1]
+            lines += ["", "← هر اکانت در صفحه خودش در «👤 اکانت‌ها» سرعت و وضعیتش را نشان می‌دهد و می‌شود دستی هم تنظیمش کرد."]
+            if warming:
+                lines.append("🌱 در حال گرم‌کردن: " + "، ".join(_esc(x) for x in warming))
+            if braked:
+                lines.append("🛑 ترمز فعال: " + "، ".join(_esc(x) for x in braked))
+        elif cat == "lead":
+            sellers = await self.store.sellers_count()
+            lines += ["", f"← {fa(sellers)} نفر به‌عنوان فروشنده علامت خورده‌اند و دیگر گزارش نمی‌شوند."]
+        elif cat == "prune":
+            pending = await self.store.prune_list()
+            lines += [
+                "",
+                "<b>قانون‌ها:</b>",
+                f"• فقط گروهی که حداقل {fa(max(3, self.cfg.judge_after_days))} روز عضوش بوده‌ایم",
+                "• کم‌پیام بودن قبل از خروج از خود تلگرام هم چک می‌شود",
+                "• گروه «📌 نگه‌دار» شده و گروهی که در ۳۰ روز اخیر سرنخ داده دست نمی‌خورد",
+                "• اول خبر می‌دهد و ۲۴ ساعت صبر می‌کند؛ حداکثر ۱۰ خروج در روز برای هر اکانت",
+                "",
+                f"← الان {fa(len(pending))} گروه در صف خروج است." if pending else "← الان گروهی در صف خروج نیست.",
+            ]
+        lines += ["", "<i>روی نام هر تنظیم بزن تا توضیحش را ببینی.</i>"]
+
+        rows: list[list] = []
+        for key in keys:
+            label = Settings.FIELDS[key][0]
+            if key in Settings.BOOLEAN:
+                on = bool(st.get(key))
+                shown = self.fmt(key) + (" ✅" if on and key != "lead_reply_pv" else "")
+                rows.append([_b(f"{label}: {shown}", f"h:setn:{key}:{-1 if on else 1}")])
+                continue
+            # Telegram splits a row evenly, so the name gets a full-width row
+            # of its own and the -/+ buttons sit underneath it.
+            step = 1 if key in ("quiet_start", "quiet_end", "report_hour") else Settings.FIELDS[key][4]
+            rows.append([_b(f"{label}:  {self.fmt(key)}", f"h:hint:{key}")])
+            rows.append([_b(f"➖ {fa(step)}", f"h:setn:{key}:-1"), _b(f"➕ {fa(step)}", f"h:setn:{key}:1")])
+        rows.append([_b("↺ بازگشت به پیش‌فرض", f"h:setrst:{cat}")])
+        if cat == "link":
+            rows.insert(-1, [_b("🔄 تشخیص دوباره همه گروه‌ها", "h:lreset")])
+        if cat == "prune":
+            rows.insert(-1, [_b("🧹 گروه‌های در صف خروج", "h:prune")])
+        if cat == "free":
+            rows.insert(-1, [_b("✏️ متن جواب", "h:in:freetxt")])
+        if cat == "report":
+            rows.insert(-1, [_b("📬 گزارش امروز تا الان", "h:rnow"), _b("💾 بکاپ همین الان", "h:bnow")])
+        if cat in ("lead", "free"):
+            rows.append([_b("🔙 سرنخ‌ها", "h:leads"), _b(*HOME_BTN)])
+        else:
+            rows.append([_b("🔙 تنظیمات", "h:set"), _b(*HOME_BTN)])
+        return View("\n".join(lines), _kb(*rows))
+
+    async def r_setcat(self, cq, args) -> View:
+        return await self.v_setcat(args[0] if args else "post")
+
+    def _cat_of(self, key: str) -> str:
+        for cat, (_, _, keys) in self.CATEGORIES.items():
+            if key in keys:
+                return cat
+        return "post"
+
+    async def r_setn(self, cq, args) -> View:
+        key = args[0] if args else ""
+        direction = 1 if _arg(args, 1, 1) > 0 else -1
+        if key not in Settings.FIELDS:
+            return View(toast="تنظیم نامعتبر", alert=True)
+        label, _, lo, hi, step = Settings.FIELDS[key]
+        current = self.st.get(key)
+        if key in ("quiet_start", "quiet_end", "report_hour"):
+            new = (current + direction) % 24  # hours wrap around midnight
+        else:
+            new = max(lo, min(hi, current + direction * step))
+
+        toast, alert = "", False
+        pair = self.PAIRS.get(key)
+        if pair:
+            other, is_min = pair
+            other_value = self.st.get(other)
+            if is_min > 0 and new > other_value:
+                toast, alert = f"کمینه نمی‌تواند از بیشینه ({fa(other_value)}) بیشتر شود.", True
+            elif is_min < 0 and new < other_value:
+                toast, alert = f"بیشینه نمی‌تواند از کمینه ({fa(other_value)}) کمتر شود.", True
+        if not toast and key == "free_reply" and new and not (await self.store.get("free_reply_text") or "").strip():
+            toast, alert = "اول با «✏️ متن جواب» متنش را بنویس.", True
+        if not toast:
+            if new == current:
+                toast = "به حد مجاز رسید"
+            else:
+                await self.st.set(key, new)
+                toast = f"{label}: {self.fmt(key)}"
+        view = await self.v_setcat(self._cat_of(key))
+        view.toast, view.alert = toast, alert
+        return view
+
+    async def r_setrst(self, cq, args) -> View:
+        cat = args[0] if args and args[0] in self.CATEGORIES else "post"
+        await self.st.reset(self.CATEGORIES[cat][2])
+        view = await self.v_setcat(cat)
+        view.toast = "↺ به مقادیر پیش‌فرض برگشت"
+        return view
+
+    # -- typed input: "send me a text / link / voice" --------------------
+
+    PROMPTS = {
+        "join": ("📥 <b>افزودن گروه</b>",
+                 "لینک گروه را بفرست. چند لینک هم در یک پیام می‌شود، "
+                 "یا یک پست فوروارد کن که لینک دارد."),
+        "voice": ("🎤 <b>افزودن ویس</b>",
+                  "یک ویس یا فایل صوتی بفرست."),
+        "text": ("📝 <b>افزودن متن جدید</b> — مرحله ۱ از ۲",
+                 "نسخه <b>با لینک</b> را بفرست (با آیدی یا لینک کانال/ربات).\n\nبعدش نسخه بدون لینک را می‌پرسم."),
+        "tnl": ("🚫 <b>نسخه بدون لینک</b> — مرحله ۲ از ۲",
+                "همین تبلیغ را <b>بدون هیچ لینک و آیدی @</b> بفرست؛ مثلاً به‌جای آیدی بنویس «پیوی پیام بدید».\n"
+                "این نسخه در گروه‌هایی فرستاده می‌شود که لینک را پاک می‌کنند."),
+        "tedl": ("✏️ <b>ویرایش نسخه با لینک</b>", "متن جدید را بفرست؛ جای نسخه فعلی را می‌گیرد."),
+        "tedn": ("✏️ <b>نسخه بدون لینک</b>", "متن جدید را <b>بدون لینک و آیدی @</b> بفرست؛ جای نسخه فعلی را می‌گیرد."),
+        "freetxt": ("🤖 <b>متن جواب خودکار به درخواست رایگان</b>",
+                    "متن را بفرست؛ مثلاً معرفی ربات کانفیگ رایگانت. هرجا <code>{name}</code> بنویسی اسم همان نفر جایش می‌نشیند.\n\n"
+                    "مثال: <code>سلام {name} جان 🌹 کانفیگ رایگان و تست‌شده رو از @YourFreeBot بگیر</code>"),
+        "tpl": ("💬 <b>افزودن پاسخ آماده</b>",
+                "متن پاسخ را بفرست. هرجا <code>{name}</code> بنویسی، اسم کوچکِ همان نفر جایش می‌نشیند.\n\n"
+                "مثال: <code>سلام {name} جان، وی پی ان پرسرعت داریم؛ پیوی پیام بده 🌹</code>"),
+        "radar": ("🧪 <b>تست رادار</b>",
+                  "هر پیامی بفرست تا ببینی رادار چطور تشخیصش می‌دهد و گزارش می‌شود یا نه. "
+                  "می‌توانی پشت سر هم چند پیام بفرستی."),
+        "acc_phone": ("👤 <b>افزودن اکانت</b>",
+                      "شماره تلفن اکانت را با کد کشور بفرست، مثلاً <code>+989121234567</code>.\n\n"
+                      "بعد تلگرام یک کد ورود به همان اکانت می‌فرستد و این‌جا از تو می‌پرسم؛ "
+                      "اگر تأیید دومرحله‌ای داشته باشد رمزش را هم می‌پرسم. "
+                      "پیام‌های حاوی کد و رمز بلافاصله پاک می‌شوند."),
+    }
+    BACK_OF = {"text": "h:texts:0", "join": "h:queue", "voice": "h:voices"}
+    STEP_LABEL = {"tnl": "⏭ بعداً اضافه می‌کنم", "radar": "✔️ پایان"}
+
+    def is_awaited(self, m: Message) -> bool:
+        """aiogram filter: is this message the answer to an open prompt?"""
+        if m.from_user is None:
+            return False
+        key = (m.chat.id, m.from_user.id)
+        waiting = self._waiting.get(key)
+        if waiting is None:
+            return False
+        _, expires, prompt_id = waiting
+        if time.monotonic() > expires:
+            self._waiting.pop(key, None)
+            return False
+        if (m.text or "").startswith("/"):
+            return False
+        # a reply to anything other than the prompt (e.g. a DM) is not input
+        if m.reply_to_message and m.reply_to_message.message_id != prompt_id:
+            return False
+        return True
+
+    async def r_input(self, cq, args) -> View:
+        mode = ":".join(args)
+        base, _, arg = mode.partition(":")
+        if base not in self.PROMPTS:
+            return View(toast="نامعتبر", alert=True)
+        current = ""
+        if base in ("tedl", "tedn"):
+            r = await self.store.text_by_id(_arg([arg], 0))
+            if r is None:
+                return View(toast="این متن دیگر وجود ندارد.", alert=True)
+            now = r["body"] if base == "tedl" else r["body_nolink"]
+            if now:
+                current = f"\n\nمتن فعلی (برای کپی رویش بزن):\n<pre>{_esc(self._clip(now, 2500))}</pre>"
+        self._waiting[(cq.message.chat.id, cq.from_user.id)] = (
+            mode, time.monotonic() + self.INPUT_TTL, cq.message.message_id
+        )
+        title, body = self.PROMPTS[base]
+        text = (
+            f"{title}\n{_SEP}\n{body}{current}\n\n"
+            f"<i>تا {fa(self.INPUT_TTL // 60)} دقیقه منتظر می‌مانم. "
+            "برای لغو، دکمه زیر یا /cancel را بزن.</i>"
+        )
+        return View(text, _kb([_b(self.STEP_LABEL.get(base, "✖️ لغو"), f"h:cancel:{mode}")]), toast="منتظرم…")
+
+    async def r_cancel(self, cq, args) -> View:
+        self._waiting.pop((cq.message.chat.id, cq.from_user.id), None)
+        mode, _, arg = ":".join(args).partition(":")
+        if mode in ("tnl", "tedl", "tedn"):
+            view = await self.v_text(_arg([arg], 0), 0, "n" if mode != "tedl" else "l") or await self.v_texts(0)
+            if mode == "tnl":
+                view.toast = "⏭ بعداً از صفحه همین متن «➕ افزودن بدون لینک» را بزن"
+                return view
+        elif mode == "text":
+            view = await self.v_texts(0)
+        elif mode == "join":
+            view = await self.v_queue()
+        elif mode == "voice":
+            view = self.v_voices()
+        elif mode.startswith("acc_"):
+            await self.mgr.login_cancel(cq.from_user.id)
+            view = await self.v_accounts()
+        elif mode == "tpl":
+            view = await self.v_templates()
+        elif mode == "freetxt":
+            view = await self.v_setcat("free")
+        elif mode == "radar":
+            view = await self.v_leads()
+        else:
+            view = await self.v_home()
+        view.toast = "✖️ لغو شد"
+        return view
+
+    async def on_input(self, m: Message) -> None:
+        key = (m.chat.id, m.from_user.id)
+        full_mode, _, prompt_id = self._waiting.get(key, ("", 0.0, 0))
+        mode, _, arg = full_mode.partition(":")
+        takers = {
+            "text": lambda m, a: self._take_text(m),
+            "tnl": lambda m, a: self._take_text_version(m, a, "tnl"),
+            "tedl": lambda m, a: self._take_text_version(m, a, "tedl"),
+            "tedn": lambda m, a: self._take_text_version(m, a, "tedn"),
+            "join": lambda m, a: self._take_links(m),
+            "voice": lambda m, a: self._take_voice(m),
+            "tpl": lambda m, a: self._take_template(m),
+            "freetxt": lambda m, a: self._take_free_text(m),
+            "radar": lambda m, a: self._take_radar(m),
+            "acc_phone": lambda m, a: self._take_phone(m),
+            "acc_code": lambda m, a: self._take_code(m),
+            "acc_pass": lambda m, a: self._take_password(m),
+        }
+        if mode not in takers:
+            return
+        done: bool | str
+        try:
+            view, done = await takers[mode](m, arg)
+        except Exception as e:  # noqa: BLE001
+            log.exception("panel input failed")
+            if mode.startswith("acc_"):
+                await self.mgr.login_cancel(m.from_user.id)
+            view, done = View(f"❌ نشد: {_esc(str(e)[:150])}", _kb([_b(*HOME_BTN)])), True
+
+        async def drop_prompt() -> None:  # it has served its purpose; keep the chat tidy
+            try:
+                await self.bot.delete_message(m.chat.id, prompt_id)
+            except Exception:
+                pass
+
+        if isinstance(done, str):  # the next step of a multi-step input
+            label = self.STEP_LABEL.get(done.partition(":")[0], "✖️ لغو")
+            sent = await m.answer(view.text, parse_mode=ParseMode.HTML,
+                                  reply_markup=_kb([_b(label, f"h:cancel:{done}")]))
+            await drop_prompt()
+            self._waiting[key] = (done, time.monotonic() + self.INPUT_TTL, sent.message_id)
+            return
+        if done:
+            self._waiting.pop(key, None)
+            await drop_prompt()
+        else:
+            label = self.STEP_LABEL.get(mode, "✖️ لغو")
+            view.kb = _kb([_b(label, f"h:cancel:{full_mode}")])
+            self._waiting[key] = (full_mode, time.monotonic() + self.INPUT_TTL, prompt_id)
+        await m.answer(view.text, parse_mode=ParseMode.HTML, reply_markup=view.kb)
+
+    async def _take_text(self, m: Message) -> tuple[View, bool | str]:
+        body = (m.text or m.caption or "").strip()
+        if not body:
+            return View("⚠️ این پیام متن نداشت. نسخه با لینک را بفرست."), False
+        tid = await self.store.add_text(body)
+        if not has_link(body):
+            view = await self.v_text(tid, 0, header=(
+                f"✅ <b>متن #{fa(tid)} ذخیره شد.</b>\nℹ️ لینک یا آیدی ندارد، پس همین متن در گروه‌های بدون لینک هم "
+                "فرستاده می‌شود و نسخه دوم لازم نیست.\n"))
+            return view, True
+        title, body_text = self.PROMPTS["tnl"]
+        return View(f"✅ <b>نسخه با لینکِ متن #{fa(tid)} ذخیره شد.</b>\n\n{title}\n{_SEP}\n{body_text}"), f"tnl:{tid}"
+
+    async def _take_text_version(self, m: Message, arg: str, mode: str) -> tuple[View, bool]:
+        tid = _arg([arg], 0)
+        body = (m.text or m.caption or "").strip()
+        if not body:
+            return View("⚠️ این پیام متن نداشت؛ دوباره بفرست."), False
+        if await self.store.text_by_id(tid) is None:
+            return View("⚠️ این متن دیگر وجود ندارد.", _kb([_b("🔙 متن‌ها", "h:texts:0"), _b(*HOME_BTN)])), True
+        if mode in ("tnl", "tedn"):
+            found = LINK_IN_TEXT_RE.search(body)
+            if found:
+                return View(f"⚠️ این متن هنوز لینک یا آیدی دارد: <code>{_esc(found.group(0)[:60])}</code>\n"
+                            "نسخه بدون لینک نباید هیچ لینک یا آیدی @ داشته باشد. اصلاحش کن و دوباره بفرست."), False
+            await self.store.set_text(tid, nolink=body)
+            header = (f"✅ <b>متن #{fa(tid)} کامل شد</b> (هر دو نسخه).\n" if mode == "tnl"
+                      else "✏️ <b>نسخه بدون لینک ذخیره شد.</b>\n")
+            return await self.v_text(tid, 0, "n", header=header), True
+        await self.store.set_text(tid, link=body)
+        note = "" if has_link(body) else "ℹ️ این نسخه لینک یا آیدی ندارد.\n"
+        return await self.v_text(tid, 0, "l", header="✏️ <b>نسخه با لینک ذخیره شد.</b>\n" + note), True
+
+    async def _take_links(self, m: Message) -> tuple[View, bool]:
+        links = find_group_links(Control._all_links(m))
+        links += [w for w in (m.text or "").split() if w.startswith("@") and len(w) > 4]
+        if not links:
+            return View("⚠️ لینک گروهی پیدا نکردم. لینکی مثل t.me/name یا t.me/+hash بفرست."), False
+        added = 0
+        for link in links:
+            if await self.store.queue_join(link):
+                added += 1
+        header = f"✅ <b>{fa(added)} لینک به صف رفت.</b>"
+        if len(links) > added:
+            header += f"  <i>({fa(len(links) - added)} تکراری)</i>"
+        return await self.v_queue(header=header + "\n"), True
+
+    async def _take_template(self, m: Message) -> tuple[View, bool]:
+        body = (m.text or m.caption or "").strip()
+        if not body:
+            return View("⚠️ این پیام متن نداشت. متن پاسخ را بفرست."), False
+        if len(body) > 3000:
+            return View("⚠️ خیلی طولانی است؛ حداکثر ۳۰۰۰ حرف."), False
+        tid = await self.store.add_template(body)
+        return await self.v_templates(header=f"✅ <b>پاسخ #{fa(tid)} ذخیره شد.</b>\n"), True
+
+    async def _take_free_text(self, m: Message) -> tuple[View, bool]:
+        body = (m.text or m.caption or "").strip()
+        if not body:
+            return View("⚠️ این پیام متن نداشت."), False
+        if len(body) > 1000:
+            return View("⚠️ خیلی طولانی است؛ حداکثر ۱۰۰۰ حرف."), False
+        await self.store.set("free_reply_text", body)
+        view = await self.v_setcat("free")
+        view.text = "✅ <b>متن جواب ذخیره شد.</b>\n" + view.text
+        return view, True
+
+    async def _take_radar(self, m: Message) -> tuple[View, bool]:
+        body = (m.text or m.caption or "").strip()
+        if not body:
+            return View("⚠️ یک متن بفرست."), False
+        meta = {}
+        if m.forwarded:
+            meta["forwarded_channel" if m.forwarded_from_channel else "forwarded"] = True
+        v = classify_lead(body, meta)
+        icon, label = LEAD_CATEGORY.get(v.category, {"seller": ("🏷", "فروشنده / تبلیغ"),
+                                                      "irrelevant": ("➖", "نامرتبط")}.get(v.category, ("•", v.category)))
+        if v.category == "free" and not self.st.get("lead_free"):
+            verdict = "❌ نه (گزارش درخواست رایگان در تنظیمات خاموش است)"
+        elif v.category == "proxy" and not self.st.get("lead_proxy"):
+            verdict = "❌ نه (گزارش درخواست پروکسی خاموش است)"
+        else:
+            verdict = "✅ بله" if v.report else "❌ نه"
+        text = (
+            "🧪 <b>نتیجه رادار</b>\n"
+            f"<blockquote>{_esc(_short(body, 400))}</blockquote>\n"
+            f"تشخیص: {icon} <b>{label}</b>  ·  امتیاز {fa(v.score)}\n"
+            f"گزارش می‌شود؟ {verdict}\n"
+            + (f"جواب خودکار: {'✅ بله' if self.st.get('free_reply') and await self.store.get('free_reply_text') else '❌ خاموش'}\n"
+               if v.category == "free" and v.report else "")
+            + 
+            f"دلایل: {_esc('، '.join(dict.fromkeys(v.reasons)) or '—')}\n\n"
+            "<i>پیام بعدی را بفرست، یا «✔️ پایان».</i>"
+        )
+        return View(text), False
+
+    async def _take_voice(self, m: Message) -> tuple[View, bool]:
+        if not (m.voice or m.audio):
+            return View("⚠️ این پیام ویس نبود. یک ویس یا فایل صوتی بفرست."), False
+        dest = await self.c.save_voice(m)
+        return self.v_voices(header=f"✅ <b>ذخیره شد: {_esc(dest.name)}</b>\n"), True
+
+    # -- accounts -------------------------------------------------------
+
+    def _acc_state(self, row: sqlite3.Row) -> tuple[str, str]:
+        """(icon, text) for an account's current state."""
+        poster = self.mgr.posters.get(row["id"])
+        if poster is not None and poster.online:
+            return ("🟢", "فعال") if poster.enabled else ("⏸", "متوقف (فقط همین اکانت)")
+        return {
+            "needs_login": ("🔑", "نشست معتبر نیست؛ باید حذف و دوباره اضافه شود"),
+            "error": ("🔴", "قطع"),
+        }.get(row["status"], ("⚪️", "در حال اتصال"))
+
+    async def v_accounts(self, header: str = "") -> View:
+        rows = await self.store.accounts()
+        ov = await self.store.account_overview()
+        active = sum(1 for p in self.mgr.online() if p.enabled)
+        lines = [header] if header else []
+        lines += [
+            "👤 <b>اکانت‌ها</b>",
+            _SEP,
+            f"{fa(len(rows))} اکانت   ·   {fa(active)} فعال",
+            "",
+            "<i>هر گروه فقط مال یک اکانت است و هیچ دو اکانتی در یک گروه نیستند. "
+            "لینک‌های جدید به اکانتی می‌رسد که گروه کمتری دارد.\n"
+            "عددها: گروه‌ها · ارسال امروز · ⚡️ سرعت (🌱 = در حال گرم‌کردن)</i>",
+        ]
+        if not rows:
+            lines += ["", "هنوز اکانتی نیست. با «➕ افزودن اکانت» شروع کن."]
+        buttons = []
+        for r in rows:
+            icon, _ = self._acc_state(r)
+            o = ov.get(r["id"], {})
+            poster = self.mgr.posters.get(r["id"])
+            speed = ""
+            if poster is not None and poster.online:
+                sp = poster.speed
+                speed = f"  ·  {'🌱' if sp.warm_day else '⚡️'}{fa(sp.pct)}٪" + ("⚠️" if sp.health >= 2 else "")
+            buttons.append([_b(
+                f"{icon} {_short(r['label'], 16)}  ·  {fa(o.get('groups', 0))}  ·  {fa(o.get('posts', 0))}{speed}",
+                f"h:acc:{r['id']}",
+            )])
+        kb = _kb(*buttons, [_b("➕ افزودن اکانت", "h:in:acc_phone")],
+                 [_b("🔄 بروزرسانی", "h:accs"), _b(*HOME_BTN)])
+        return View("\n".join(lines), kb)
+
+    async def r_accounts(self, cq, args) -> View:
+        return await self.v_accounts()
+
+    async def v_account(self, account_id: int, header: str = "") -> View | None:
+        row = await self.store.account(account_id)
+        if row is None or row["removed_at"]:
+            return None
+        o = (await self.store.account_overview()).get(account_id, {})
+        poster = self.mgr.posters.get(account_id)
+        icon, state = self._acc_state(row)
+        who = []
+        if row["name"]:
+            who.append(_esc(row["name"]))
+        if row["username"]:
+            who.append(f"@{_esc(row['username'])}")
+        lines = [header] if header else []
+        lines += [
+            f"👤 <b>{_esc(row['label'])}</b>",
+            "   ".join(who + [f"<code>{mask_phone(row['phone'])}</code>"]),
+            _SEP,
+            f"وضعیت: {icon} <b>{state}</b>",
+            f"👥 گروه‌ها: <b>{fa(o.get('groups', 0))}</b> از {fa(self.cfg.max_groups)}",
+            f"📤 ارسال امروز: <b>{fa(o.get('posts', 0))}</b>",
+        ]
+        sp = poster.speed if poster is not None else None
+        if sp is not None:
+            lo, hi = await poster.gap_range()
+            lines += [
+                f"➕ عضویت امروز: {fa(o.get('joins', 0))} از {fa(joins_allowed(sp, self.st.get('joins_per_day')))}",
+                f"🕐 افزوده‌شده: {ago(row['added_at'])}",
+                "",
+                f"⚡️ <b>سرعت: {fa(sp.pct)}٪</b>  " + ("<i>(دستی)</i>" if sp.mode == "manual" else "<i>(خودکار)</i>"),
+            ]
+            if sp.warm_day is not None:
+                lines.append(f"   🌱 گرم‌کردن: روز {fa(sp.warm_day)} از {fa(sp.warm_days)} → {fa(round(sp.warm_factor * 100))}٪")
+            elif row["warm_start"] is None:
+                lines.append("   🌱 گرم‌کردن: ندارد (اکانت قدیمی)")
+            else:
+                lines.append("   🌱 گرم‌کردن: تمام شده")
+            health_icon = ["🟢", "🟡", "🟠", "🔴"][sp.health]
+            lines.append(
+                f"   🩺 سلامت: {health_icon} {sp.health_name} — {fa(sp.removals, 1 if sp.removals % 1 else 0)} اخراج/محدودیت "
+                f"از {fa(sp.posts)} ارسال در ۲۴ ساعت"
+            )
+            if sp.mode == "auto" and sp.health_factor < 1:
+                lines.append(f"   🛑 ترمز خودکار: سرعت × {fa(round(sp.health_factor * 100))}٪")
+            lines.append(f"   ⏱ الان: هر {fa(lo // 60)} تا {fa(hi // 60)} دقیقه یک ارسال")
+        else:
+            lines.append(f"🕐 افزوده‌شده: {ago(row['added_at'])}")
+        if poster is not None and poster.full:
+            lines.append("📦 به سقف گروه‌های تلگرام رسیده؛ عضویت جدید با اکانت‌های دیگر است.")
+        if poster is not None and poster.join_blocked_until > time.monotonic():
+            mins = int((poster.join_blocked_until - time.monotonic()) // 60) + 1
+            lines.append(f"⏳ عضویت تا {fa(mins)} دقیقه دیگر صبر می‌کند (محدودیت تلگرام).")
+        if row["status_note"] and (poster is None or not poster.online):
+            lines.append(f"⚠️ <i>{_esc(row['status_note'][:200])}</i>")
+
+        rows: list[list] = []
+        if sp is not None:
+            if sp.mode == "manual":
+                rows.append([_b("➖ ۱۰٪", f"h:aspn:{account_id}:-1"), _b(f"⚡️ {fa(sp.pct)}٪", "h:hint:speed"),
+                             _b("➕ ۱۰٪", f"h:aspn:{account_id}:1")])
+                rows.append([_b("🤖 برگرد به سرعت خودکار", f"h:aspd:{account_id}:auto")])
+            else:
+                rows.append([_b("✋ تنظیم دستی سرعت", f"h:aspd:{account_id}:manual")])
+            if sp.warm_day is not None:
+                rows.append([_b("⏭ پایان گرم‌کردن (اکانت قدیمی است)", f"h:awarm:{account_id}:skip")])
+            else:
+                rows.append([_b("🌱 شروع دوباره گرم‌کردن", f"h:awarm:{account_id}:restart")])
+        if poster is not None and poster.online:
+            rows.append([_b("⏸ توقف این اکانت", f"h:aen:{account_id}:0") if poster.enabled
+                         else _b("▶️ ادامه این اکانت", f"h:aen:{account_id}:1")])
+        elif row["status"] != "needs_login":
+            rows.append([_b("🔄 اتصال دوباره", f"h:arecon:{account_id}")])
+        rows.append([_b("🗑 حذف اکانت", f"h:adel:{account_id}")])
+        rows.append([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
+        return View("\n".join(lines), _kb(*rows))
+
+    async def r_account(self, cq, args) -> View:
+        view = await self.v_account(_arg(args, 0))
+        if view is None:
+            view = await self.v_accounts()
+            view.toast, view.alert = "این اکانت دیگر وجود ندارد.", True
+        return view
+
+    async def r_acc_speed_mode(self, cq, args) -> View:
+        account_id = _arg(args, 0)
+        mode = args[1] if len(args) > 1 and args[1] in ("auto", "manual") else "auto"
+        poster = self.mgr.posters.get(account_id)
+        fields: dict[str, Any] = {"speed_mode": mode}
+        if mode == "manual" and poster is not None:
+            # start from the speed it has right now, rounded to 10%
+            fields["speed_pct"] = max(10, min(150, round(poster.speed.pct / 10) * 10))
+        sp = await self.mgr.set_speed(account_id, **fields)
+        view = await self.v_account(account_id) or await self.v_accounts()
+        if sp is not None:
+            view.toast = (f"✋ سرعت دستی: {fa(sp.pct)}٪" if mode == "manual"
+                          else f"🤖 سرعت خودکار: {fa(sp.pct)}٪ (گرم‌کردن × سلامت)")
+        return view
+
+    async def r_acc_speed_step(self, cq, args) -> View:
+        account_id, direction = _arg(args, 0), (1 if _arg(args, 1, 1) > 0 else -1)
+        row = await self.store.account(account_id)
+        if row is None:
+            return await self.r_account(cq, args)
+        pct = max(10, min(150, (row["speed_pct"] or 100) + 10 * direction))
+        if pct == (row["speed_pct"] or 100):
+            return View(toast="سرعت باید بین ۱۰٪ و ۱۵۰٪ باشد")
+        await self.mgr.set_speed(account_id, speed_mode="manual", speed_pct=pct)
+        view = await self.v_account(account_id) or await self.v_accounts()
+        view.toast = f"⚡️ سرعت: {fa(pct)}٪"
+        return view
+
+    async def r_acc_warm(self, cq, args) -> View:
+        account_id = _arg(args, 0)
+        restart = len(args) > 1 and args[1] == "restart"
+        await self.mgr.set_speed(account_id, warm_start=utcnow() if restart else None)
+        view = await self.v_account(account_id) or await self.v_accounts()
+        view.toast = (f"🌱 گرم‌کردن از امروز شروع شد ({fa(self.st.get('warmup_days'))} روز)" if restart
+                      else "⏭ گرم‌کردن رد شد؛ این اکانت قدیمی حساب می‌شود")
+        return view
+
+    async def r_acc_enable(self, cq, args) -> View:
+        account_id, on = _arg(args, 0), bool(_arg(args, 1))
+        await self.mgr.set_enabled(account_id, on)
+        view = await self.v_account(account_id) or await self.v_accounts()
+        view.toast = "▶️ این اکانت دوباره ارسال می‌کند" if on else "⏸ این اکانت دیگر ارسال و عضو نمی‌شود"
+        return view
+
+    async def r_acc_reconnect(self, cq, args) -> View:
+        account_id = _arg(args, 0)
+        ok = await self.mgr.reconnect(account_id)
+        view = await self.v_account(account_id) or await self.v_accounts()
+        if not ok:
+            view.toast, view.alert = "وصل نشد. علت در همین صفحه نوشته شده.", True
+        return view
+
+    async def r_acc_delete(self, cq, args) -> View:
+        account_id = _arg(args, 0)
+        row = await self.store.account(account_id)
+        if row is None or row["removed_at"]:
+            return await self.r_account(cq, args)
+        groups = (await self.store.account_overview()).get(account_id, {}).get("groups", 0)
+        text = (
+            f"🗑 <b>حذف «{_esc(row['label'])}»</b>\n\n"
+            "• نشستِ Herald در تلگرامِ این اکانت بسته می‌شود (Log out)\n"
+            f"• {fa(groups)} گروهش از فهرست برداشته می‌شود؛ خود اکانت عضو گروه‌ها می‌ماند\n"
+            "• دیگر چیزی ارسال نمی‌کند\n\n"
+            "برای برگرداندنش باید دوباره با شماره و کد اضافه‌اش کنی. مطمئنی؟"
+        )
+        kb = _kb([_b("✅ بله، حذف کن", f"h:adel!:{account_id}"),
+                  _b("✖️ انصراف", f"h:acc:{account_id}")])
+        return View(text, kb)
+
+    async def r_acc_delete_yes(self, cq, args) -> View:
+        account_id = _arg(args, 0)
+        row = await self.store.account(account_id)
+        released = await self.mgr.remove(account_id)
+        view = await self.v_accounts()
+        name = row["label"] if row else "اکانت"
+        if not await self.store.accounts():
+            view.toast, view.alert = f"«{name}» حذف شد. هیچ اکانتی نمانده؛ تا اکانت جدید اضافه نکنی چیزی ارسال نمی‌شود.", True
+        else:
+            view.toast = f"🗑 «{name}» حذف شد ({fa(released)} گروه آزاد شد)"
+        return view
+
+    # -- adding an account: phone -> code -> (2FA password) ----------------
+
+    async def _take_phone(self, m: Message) -> tuple[View, bool | str]:
+        raw = m.contact.phone_number if m.contact else (m.text or "")
+        digits = re.sub(r"\D", "", raw)
+        if raw.strip().startswith("00"):
+            digits = digits[2:]
+        elif len(digits) == 11 and digits.startswith("09"):
+            digits = "98" + digits[1:]  # Iranian local format 09xx...
+        if not 10 <= len(digits) <= 15:
+            return View("⚠️ این شماره معتبر نیست. با کد کشور بفرست، مثل <code>+989121234567</code>"), False
+        back = _kb([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
+        try:
+            await self.mgr.login_start(m.from_user.id, digits)
+        except LoginError as e:
+            return View(f"⚠️ {_esc(str(e))}", back), True
+        except PhoneNumberInvalidError:
+            return View("⚠️ تلگرام این شماره را نامعتبر می‌داند. دوباره بفرست."), False
+        except PhoneNumberBannedError:
+            return View("⛔️ این شماره در تلگرام مسدود است.", back), True
+        except (PhoneNumberFloodError, FloodWaitError) as e:
+            wait = getattr(e, "seconds", 0)
+            more = f" (حدود {fa(wait // 60 + 1)} دقیقه دیگر)" if wait else ""
+            return View(f"⏳ تلگرام فعلاً اجازه ورود به این شماره را نمی‌دهد{more}.", back), True
+        text = (
+            "🔑 <b>کد ورود</b>\n"
+            f"{_SEP}\n"
+            f"تلگرام یک کد برای <code>{mask_phone(digits)}</code> فرستاد "
+            "(در اپ تلگرامِ همان اکانت، یا پیامک).\n\n"
+            "<b>کد را با فاصله بین رقم‌ها بفرست</b>، مثلاً <code>1 2 3 4 5</code>.\n"
+            "<i>اگر کد چسبیده فرستاده شود، تلگرام ممکن است برای امنیت باطلش کند.</i>"
+        )
+        return View(text), "acc_code"
+
+    async def _take_code(self, m: Message) -> tuple[View, bool | str]:
+        code = re.sub(r"\D", "", m.text or "")
+        try:
+            await m.delete()
+        except Exception:
+            pass
+        if not 4 <= len(code) <= 8:
+            return View("⚠️ کد باید ۵ رقم باشد. دوباره بفرست، مثلاً <code>1 2 3 4 5</code>."), False
+        back = _kb([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
+        try:
+            account_id = await self.mgr.login_code(m.from_user.id, code)
+        except PhoneCodeInvalidError:
+            return View("⚠️ کد اشتباه است. دوباره بفرست."), False
+        except PhoneCodeExpiredError:
+            return View("⌛️ کد منقضی شد. از «➕ افزودن اکانت» دوباره شروع کن.", back), True
+        except LoginError as e:
+            return View(f"⚠️ {_esc(str(e))}", back), True
+        if account_id is None:
+            text = (
+                "🔐 <b>رمز تأیید دومرحله‌ای</b>\n"
+                f"{_SEP}\n"
+                "این اکانت رمز دومرحله‌ای دارد. رمز را بفرست؛ پیامت بلافاصله پاک می‌شود."
+            )
+            return View(text), "acc_pass"
+        return await self._account_added(account_id), True
+
+    async def _take_password(self, m: Message) -> tuple[View, bool | str]:
+        password = m.text or ""
+        try:
+            await m.delete()
+        except Exception:
+            pass
+        if not password:
+            return View("⚠️ رمز را به‌صورت متن بفرست."), False
+        back = _kb([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
+        try:
+            account_id = await self.mgr.login_password(m.from_user.id, password)
+        except PasswordHashInvalidError:
+            return View("⚠️ رمز اشتباه است. دوباره بفرست."), False
+        except LoginError as e:
+            return View(f"⚠️ {_esc(str(e))}", back), True
+        return await self._account_added(account_id), True
+
+    async def _account_added(self, account_id: int) -> View:
+        view = await self.v_account(account_id, header="✅ <b>اکانت اضافه و وصل شد.</b>\n")
+        if view is None:  # started but vanished meanwhile - should not happen
+            view = await self.v_accounts(header="✅ <b>اکانت اضافه شد.</b>\n")
+        return view
+
+
+
+# ==========================================================================
+# 6c. MEMORY - keep the process small without restarting it
+# ==========================================================================
+
+
+def rss_mb() -> float:
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS"):
+                    return int(line.split()[1]) / 1024
+    except OSError:
+        pass
+    return 0.0
+
+
+def _libc() -> Any:
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+        return ctypes.CDLL("libc.so.6")
+    except OSError:
+        return None
+
+
+def tune_malloc() -> None:
+    """glibc gives every thread its own memory arena (up to 8 per core) and
+    rarely returns them. Two arenas are plenty for this program."""
+    libc = _libc()
+    if libc is not None:
+        try:
+            libc.mallopt(-8, 2)  # M_ARENA_MAX
+        except Exception:
+            pass
+
+
+def free_memory() -> None:
+    """Collect garbage and hand freed memory back to the system - what the
+    daily restart used to do, without the restart."""
+    gc.collect()
+    libc = _libc()
+    if libc is not None:
+        try:
+            libc.malloc_trim(0)
+        except Exception:
+            pass
+
+
+async def maintenance_loop(store: Store) -> None:
+    """Every 5 minutes: write buffered counters. Hourly: return free memory.
+    Daily (first time ~15 minutes after start): delete old rows."""
+    tick = 0
+    while True:
+        await asyncio.sleep(300)
+        tick += 1
+        try:
+            await store.flush_activity()
+            if tick % 12 == 0:
+                free_memory()
+            if tick % 288 == 3:
+                removed = await store.cleanup()
+                free_memory()
+                log.info("daily clean-up: %s old rows removed, RSS %.0f MB", removed, rss_mb())
+        except Exception:
+            log.exception("maintenance failed")
+
+
+# ==========================================================================
+# 7. CLI
+# ==========================================================================
+
+
+async def cmd_setup(cfg: Config) -> None:
+    client = TelegramClient(cfg.session, cfg.api_id, cfg.api_hash, entity_cache_limit=400)
+    await client.start()
+    me = await client.get_me()
+    print(f"وارد شدیم به عنوان {me.username or me.id}")
+    store = Store(cfg.db_path, cfg.tz_offset)
+    await store.ensure_first_account(cfg.session)
+    poster = Poster(client, store, cfg, account_id=1)
+    n = await poster.sync_dialogs()
+    print(f"{n} گروه ثبت شد.")
+    await client.disconnect()
+    store.close()
+
+
+async def cmd_list_groups(cfg: Config) -> None:
+    store = Store(cfg.db_path, cfg.tz_offset)
+    act = await store.group_activity()
+    for r in await store.all_groups():
+        mark = "🚪" if r["left_at"] else "✅"
+        a = act.get(r["chat_id"], 0)
+        print(f"{mark} {r['chat_id']:>16} {r['members']:>7,} عضو  {a:>6.0f} پیام/روز  {r['title']}")
+    store.close()
+
+
+async def cmd_list_texts(cfg: Config) -> None:
+    store = Store(cfg.db_path, cfg.tz_offset)
+    rows = await store.texts()
+    if not rows:
+        print("هیچ متنی ثبت نشده. از پیوی ربات با /addtext اضافه کن.")
+    for r in rows:
+        print(f"#{r['id']} ({r['times_sent']} بار)\n{r['body']}\n{'-'*50}")
+    store.close()
+
+
+async def cmd_run(cfg: Config) -> None:
+    store = Store(cfg.db_path, cfg.tz_offset)
+    saved = await store.get("paused")
+    paused = cfg.paused if saved is None else saved == "1"
+
+    st = Settings(store, cfg)
+    await st.load()
+    mgr = Accounts(store, cfg, st)
+    mgr.paused = paused
+
+    # The control bot is one more (tiny) Telethon client.
+    bot_client = TelegramClient(cfg.bot_session, cfg.api_id, cfg.api_hash, entity_cache_limit=200)
+    bot_client.parse_mode = None  # texts are sent as written unless HTML is asked for
+    await bot_client.start(bot_token=cfg.bot_token)
+    bot = Bot(bot_client)
+    bot.username = getattr(await bot_client.get_me(), "username", None)
+    control = Control(bot, store, cfg, mgr)
+    bot_client.add_event_handler(control.on_tg_message, events.NewMessage(incoming=True))
+    bot_client.add_event_handler(control.on_tg_callback, events.CallbackQuery())
+
+    # Every account connects on its own. One with a broken session is
+    # reported in the panel instead of stopping the whole bot.
+    await mgr.start_all()
+    await control.setup_commands()
+
+    texts = await store.texts()
+    accounts = await store.accounts()
+    state = "⏸ متوقف" if paused else "▶️ فعال"
+    await control.say(
+        f"Herald روشن شد.\n"
+        f"{len(mgr.online())} از {len(accounts)} اکانت وصل · "
+        f"{len(await store.active_groups())} گروه · {len(texts)} متن تبلیغ\n"
+        f"{state}"
+        + ("\n\n⚠️ هنوز متن تبلیغی ثبت نشده — از پنل اضافه کن." if not texts else ""),
+        reply_markup=_kb([_b("🛰 باز کردن پنل مدیریت", "h:home")]),
+    )
+
+    # Everything loaded so far lives until exit: take it out of the garbage
+    # collector's rounds, then give back what start-up used temporarily.
+    free_memory()
+    gc.freeze()
+    log.info("running, RSS %.0f MB", rss_mb())
+    try:
+        await asyncio.gather(
+            mgr.retry_pending_leads_loop(),
+            mgr.join_loop(),  # user-submitted management links are approved join requests
+            mgr.speed_loop(),
+            maintenance_loop(store),
+            control.report_loop(),
+            bot_client.run_until_disconnected(),
+        )
+    finally:
+        store.close()  # writes the buffered counters
+
+
+def main() -> int:
+    load_env()
+    ap = argparse.ArgumentParser(prog="herald.py")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("setup", help="اولین ورود و ثبت گروه‌ها")
+    sub.add_parser("run", help="شروع ارسال")
+    sub.add_parser("groups", help="فهرست گروه‌ها")
+    sub.add_parser("texts", help="فهرست متن‌های تبلیغ")
+    args = ap.parse_args()
+
+    cfg = Config()
+    logging.basicConfig(
+        level=getattr(logging, cfg.log_level, logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s | %(message)s",
+    )
+    logging.getLogger("telethon").setLevel(logging.WARNING)  # its INFO lines are noise in the journal
+    tune_malloc()
+    offline = {"groups", "texts"}
+    cfg.check(need_telegram=args.cmd not in offline)
+    if args.cmd not in offline and not TELEGRAM_READY:
+        print("کتابخانه‌های تلگرام نصب نیستند: pip install -r requirements.txt")
+        return 1
+
+    try:
+        if args.cmd == "setup":
+            asyncio.run(cmd_setup(cfg))
+        elif args.cmd == "run":
+            try:  # uvloop, if installed, is a faster event loop with less CPU per update
+                import uvloop
+                run = getattr(uvloop, "run", None) or asyncio.run
+            except ImportError:
+                run = asyncio.run
+            run(cmd_run(cfg))
+        elif args.cmd == "groups":
+            asyncio.run(cmd_list_groups(cfg))
+        elif args.cmd == "texts":
+            asyncio.run(cmd_list_texts(cfg))
+    except KeyboardInterrupt:
+        print("\nمتوقف شد.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,74 @@
+
+## activity
+group_id | INTEGER | notnull=0 | pk=1
+day | TEXT | notnull=0 | pk=2
+hour | INTEGER | notnull=0 | pk=3
+n | INTEGER | notnull=0 | pk=0
+
+## ad_texts
+id | INTEGER | notnull=0 | pk=1
+body | TEXT | notnull=1 | pk=0
+enabled | INTEGER | notnull=0 | pk=0
+times_sent | INTEGER | notnull=0 | pk=0
+created_at | TEXT | notnull=0 | pk=0
+
+## census
+group_id | INTEGER | notnull=0 | pk=1
+day | TEXT | notnull=0 | pk=2
+last_id | INTEGER | notnull=0 | pk=0
+
+## daily_stats
+day | TEXT | notnull=0 | pk=1
+key | TEXT | notnull=0 | pk=2
+value | INTEGER | notnull=0 | pk=0
+
+## dm_map
+control_msg_id | INTEGER | notnull=0 | pk=1
+user_id | INTEGER | notnull=0 | pk=0
+
+## dm_threads
+user_id | INTEGER | notnull=0 | pk=1
+username | TEXT | notnull=0 | pk=0
+name | TEXT | notnull=0 | pk=0
+first_seen | TEXT | notnull=0 | pk=0
+last_seen | TEXT | notnull=0 | pk=0
+msg_count | INTEGER | notnull=0 | pk=0
+
+## groups
+chat_id | INTEGER | notnull=0 | pk=1
+title | TEXT | notnull=0 | pk=0
+username | TEXT | notnull=0 | pk=0
+members | INTEGER | notnull=0 | pk=0
+enabled | INTEGER | notnull=0 | pk=0
+daily_limit | INTEGER | notnull=0 | pk=0
+joined_at | TEXT | notnull=0 | pk=0
+left_at | TEXT | notnull=0 | pk=0
+left_reason | TEXT | notnull=0 | pk=0
+last_post_at | TEXT | notnull=0 | pk=0
+posts_total | INTEGER | notnull=0 | pk=0
+fail_streak | INTEGER | notnull=0 | pk=0
+note | TEXT | notnull=0 | pk=0
+
+## join_queue
+id | INTEGER | notnull=0 | pk=1
+link | TEXT | notnull=0 | pk=0
+status | TEXT | notnull=0 | pk=0
+requested_at | TEXT | notnull=0 | pk=0
+done_at | TEXT | notnull=0 | pk=0
+error | TEXT | notnull=0 | pk=0
+
+## post_log
+id | INTEGER | notnull=0 | pk=1
+group_id | INTEGER | notnull=0 | pk=0
+text_id | INTEGER | notnull=0 | pk=0
+sent_at | TEXT | notnull=0 | pk=0
+ok | INTEGER | notnull=0 | pk=0
+error | TEXT | notnull=0 | pk=0
+
+## settings
+key | TEXT | notnull=0 | pk=1
+value | TEXT | notnull=0 | pk=0
+
+## sqlite_sequence
+name |  | notnull=0 | pk=0
+seq |  | notnull=0 | pk=0
