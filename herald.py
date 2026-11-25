@@ -147,6 +147,15 @@ def normalize_lead_text(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
+def lead_match_pattern(phrases: str) -> re.Pattern | None:
+    """Compile literal phrases against the same normalized text used by the radar."""
+    terms = {normalize_lead_text(part) for part in re.split(r"[|\n]+", phrases)}
+    terms = [term for term in sorted(terms) if len(term) >= 2 and any(c.isalnum() for c in term)]
+    if not terms:
+        return None
+    return re.compile(r"(?<!\w)(?:" + "|".join(re.escape(term) for term in terms) + r")(?!\w)")
+
+
 def _rx(*parts: str) -> re.Pattern:
     return re.compile("|".join(f"(?:{p})" for p in parts), re.I)
 
@@ -291,7 +300,7 @@ class LeadVerdict:
 
     @property
     def report(self) -> bool:
-        return self.category in ("purchase", "connectivity", "free", "proxy", "ad_reply") and self.score >= LEAD_REPORT_MIN
+        return self.category in ("purchase", "connectivity", "free", "proxy", "ad_reply", "business") and self.score >= LEAD_REPORT_MIN
 
 
 def classify_lead(text: str, meta: dict[str, Any] | None = None) -> LeadVerdict:
@@ -740,6 +749,9 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("vpn_leads", "feedback_by", "TEXT"),
     ("vpn_leads", "reply_mode", "TEXT"),
     ("vpn_leads", "ad_text_id", "INTEGER"),
+    ("vpn_leads", "business_id", "INTEGER"),
+    ("lead_ai_businesses", "lead_terms", "TEXT"),
+    ("lead_ai_businesses", "tone", "TEXT"),
     ("vpn_lead_candidates", "sender_id", "INTEGER"),
     # per-account speed: warm-up start (NULL = trusted, no warm-up), manual override
     ("accounts", "warm_start", "TEXT"),
@@ -831,6 +843,7 @@ class Store:
             self._conn.commit()
             # groups the radar watches: checked for every incoming message, so kept in a set
             self.vpn_ok: set[int] = {r[0] for r in self._conn.execute("SELECT chat_id FROM vpn_approved")}
+        self._refresh_lead_patterns()
 
     def local_day(self) -> str:
         return (datetime.now(timezone.utc) + timedelta(hours=self.tz_offset)).strftime("%Y-%m-%d")
@@ -890,8 +903,29 @@ class Store:
             )
         return bool(cur.rowcount)
 
+    def _refresh_lead_patterns(self) -> None:
+        rows = self._query("SELECT id, lead_terms FROM lead_ai_businesses WHERE enabled=1 AND lead_terms IS NOT NULL")
+        self._lead_patterns = {
+            row["id"]: pattern for row in rows if (pattern := lead_match_pattern(row["lead_terms"]))
+        }
+
+    def matching_lead_businesses(self, normalized: str) -> list[int]:
+        return [business_id for business_id, pattern in self._lead_patterns.items() if pattern.search(normalized)]
+
+    async def set_lead_ai_business_field(self, business_id: int, field: str, value: str) -> bool:
+        if field not in ("lead_terms", "tone"):
+            raise ValueError("invalid business field")
+        cur = await self.ex(
+            f"UPDATE lead_ai_businesses SET {field}=? WHERE id=? AND enabled=1", (value or None, business_id),
+        )
+        if cur.rowcount and field == "lead_terms":
+            self._refresh_lead_patterns()
+        return bool(cur.rowcount)
+
     async def disable_lead_ai_business(self, business_id: int) -> bool:
         cur = await self.ex("UPDATE lead_ai_businesses SET enabled=0 WHERE id=? AND enabled=1", (business_id,))
+        if cur.rowcount:
+            self._refresh_lead_patterns()
         return bool(cur.rowcount)
 
     async def bump_stat(self, key: str, n: int = 1) -> None:
@@ -934,15 +968,19 @@ class Store:
     async def queue_lead_v2(self, **f: Any) -> None:
         await self.ex(
             "INSERT OR IGNORE INTO vpn_leads(group_id,msg_id,report_text,status,fmt,account_id,"
-            "sender_id,sender_name,sender_username,group_title,msg_link,body,category,score,created_at,ad_text_id) "
-            "VALUES(?,?,'','pending',2,?,?,?,?,?,?,?,?,?,?,?)",
+            "sender_id,sender_name,sender_username,group_title,msg_link,body,category,score,created_at,ad_text_id,business_id) "
+            "VALUES(?,?,'','pending',2,?,?,?,?,?,?,?,?,?,?,?,?)",
             (f["group_id"], f["msg_id"], f["account_id"], f["sender_id"], f["sender_name"],
              f["sender_username"], f["group_title"], f["msg_link"], f["body"], f["category"],
-             f["score"], utcnow(), f.get("ad_text_id")),
+             f["score"], utcnow(), f.get("ad_text_id"), f.get("business_id")),
         )
 
     async def lead(self, group_id: int, msg_id: int) -> sqlite3.Row | None:
-        rows = await self.q("SELECT * FROM vpn_leads WHERE group_id=? AND msg_id=?", (group_id, msg_id))
+        rows = await self.q(
+            "SELECT l.*, b.name AS business_name FROM vpn_leads l "
+            "LEFT JOIN lead_ai_businesses b ON b.id=l.business_id AND b.enabled=1 "
+            "WHERE l.group_id=? AND l.msg_id=?", (group_id, msg_id),
+        )
         return rows[0] if rows else None
 
     async def lead_by_report(self, report_msg_id: int) -> sqlite3.Row | None:
@@ -1054,8 +1092,9 @@ class Store:
 
     async def pending_leads(self, limit: int = 5) -> list[sqlite3.Row]:
         return await self.q(
-            "SELECT * FROM vpn_leads "
-            "WHERE status='pending' AND attempts < ? ORDER BY rowid LIMIT ?",
+            "SELECT l.*, b.name AS business_name FROM vpn_leads l "
+            "LEFT JOIN lead_ai_businesses b ON b.id=l.business_id AND b.enabled=1 "
+            "WHERE l.status='pending' AND l.attempts < ? ORDER BY l.rowid LIMIT ?",
             (8, limit),
         )
 
@@ -2248,6 +2287,7 @@ LEAD_CATEGORY = {
     "free": ("🆓", "درخواست رایگان"),
     "proxy": ("🔌", "درخواست پروکسی"),
     "ad_reply": ("💬", "سؤال دربارهٔ تبلیغ"),
+    "business": ("🎯", "لید کسب‌وکار"),
 }
 FEEDBACK_LABELS = {
     "relevant": "مرتبط",
@@ -2325,6 +2365,8 @@ def render_lead(row: Any, replies: Any = (), account: str | None = None, extra: 
     ]
     if meta_line:
         lines.append(meta_line)
+    if "business_name" in row.keys() and row["business_name"]:
+        lines.append(f"🏢 {_esc(row['business_name'])}")
     lines.append(f'🔗 <a href="{html.escape(row["msg_link"] or "", quote=True)}">مشاهده پیام در گروه</a>')
 
     status = []
@@ -2634,7 +2676,23 @@ class Poster:
             sender_id = getattr(msg, "sender_id", None)
             if sender_id in self.own_ids:
                 return
-            verdict = classify_lead(body, message_meta(msg))
+            meta = message_meta(msg)
+            verdict = classify_lead(body, meta)
+            matches = self.store.matching_lead_businesses(verdict.normalized)
+            business_id = None
+            if (
+                matches and verdict.category != "seller"
+                and not any(meta.get(flag) for flag in ("from_channel", "via_bot", "forwarded_channel", "buttons"))
+                and (
+                    verdict.report or QUESTION_RE.search(verdict.normalized)
+                    or BUY_STRONG_RE.search(verdict.normalized) or BUY_FIRST_RE.search(verdict.normalized)
+                )
+            ):
+                verdict = LeadVerdict(
+                    max(verdict.score, LEAD_REPORT_MIN), "business",
+                    [*verdict.reasons, "تطبیق عبارت لید"], verdict.normalized,
+                )
+                business_id = matches[0] if len(matches) == 1 else None
             reply = getattr(msg, "reply_to", None)
             reply_id = getattr(reply, "reply_to_msg_id", None)
             reply_peer = getattr(reply, "reply_to_peer_id", None)
@@ -2705,7 +2763,8 @@ class Poster:
                     group_id=chat_id, msg_id=msg_id, account_id=self.account_id, sender_id=sender_id,
                     sender_name=(name or "کاربر")[:80], sender_username=getattr(sender, "username", None),
                     group_title=str(title or chat_id)[:120], msg_link=link,
-                    body=body[:1500], category=verdict.category, score=verdict.score, ad_text_id=ad_text_id,
+                    body=body[:1500], category=verdict.category, score=verdict.score,
+                    ad_text_id=ad_text_id, business_id=business_id,
                 )
                 await self.store.bump_stat("lead_reported")
             if auto_text:
@@ -4377,7 +4436,7 @@ class LeadAI:
         url, model, key = await self._connection()
         facts = "" if sample else await self.business_context()
         campaign = "" if sample else campaign.strip()[:self.CONTEXT_LIMIT]
-        business = "" if sample else business.strip()[:self.CONTEXT_LIMIT + 80]
+        business = "" if sample else business.strip()[:self.CONTEXT_LIMIT + 240]
         async with self._lock:
             return await asyncio.to_thread(self._generate, url, model, key, message[:1500], facts, campaign, business)
 
@@ -4385,7 +4444,8 @@ class LeadAI:
                            businesses: list[sqlite3.Row]) -> int | None:
         ids = {str(row["id"]): row["id"] for row in businesses}
         choices = [
-            {"id": row["id"], "name": row["name"], "matching_rules": row["matching_rules"]}
+            {"id": row["id"], "name": row["name"], "matching_rules": row["matching_rules"],
+             "lead_terms": row["lead_terms"] or ""}
             for row in businesses
         ]
         system = (
@@ -5007,7 +5067,9 @@ class Control:
         if business_id is not None and business is None:
             await cq.answer("این کسب‌وکار دیگر فعال نیست. دوباره انتخاب کن.", show_alert=True)
             return
-        candidates = await self.store.lead_ai_businesses() if ad_id is None and business_id is None else []
+        if business_id is None and ad_id is None and lead["business_id"]:
+            business = await self.store.lead_ai_business(lead["business_id"])
+        candidates = await self.store.lead_ai_businesses() if ad_id is None and business is None else []
         text_id = (lead["ad_text_id"] if ad_id is None else ad_id) if not candidates and business is None else None
         ad = await self.store.text_by_id(text_id) if text_id else None
         campaign = (ad["ai_context"] or "") if ad else ""
@@ -5030,7 +5092,11 @@ class Control:
                     await self._ai_business_menu(cq, lead, 0, "مدل از روی متن به یک گزینه مشخص نرسید.")
                     return
                 business = next(row for row in candidates if row["id"] == matched)
-            facts = f"{business['name']}\n{business['facts']}" if business is not None else ""
+            facts = ""
+            if business is not None:
+                facts = f"{business['name']}\n{business['facts']}"
+                if business["tone"]:
+                    facts += f"\nلحن پاسخ این کسب‌وکار: {business['tone']}"
             model, body = await self.lead_ai.suggest(lead["body"], campaign=campaign, business=facts)
         except LeadAIError as e:
             await cq.message.reply(f"❌ {e}")
@@ -5764,7 +5830,7 @@ class Panel:
         "join": ("➕", "عضویت در گروه", ["joins_per_day", "join_gap_min", "join_gap_max"]),
         "voice": ("🎤", "ارسال ویس", ["voice_pct"]),
         "prune": ("🧹", "پاکسازی گروه‌ها", ["auto_leave", "min_msgs_per_day", "min_members"]),
-        "lead": ("🔎", "سرنخ‌ها", ["lead_cooldown_h", "lead_proxy", "lead_free", "lead_reply_pv"]),
+        "lead": ("🔎", "لیدها", ["lead_cooldown_h", "lead_proxy", "lead_free", "lead_reply_pv"]),
         "ai": ("🤖", "هوش مصنوعی لید", ["lead_ai"]),
         "warm": ("🌱", "گرم‌کردن و ترمز", ["warmup_days", "warmup_start", "auto_brake", "kick_limit"]),
         "link": ("🔗", "لینک و بایو", ["ad_links", "ad_bio", "link_probe"]),
@@ -7092,6 +7158,8 @@ class Panel:
             rows.insert(-1, [_b("✏️ متن جواب", "h:in:freetxt")])
         if cat == "report":
             rows.insert(-1, [_b("📬 گزارش امروز تا الان", "h:rnow"), _b("💾 بکاپ همین الان", "h:bnow")])
+        if cat == "lead":
+            rows.insert(-1, [_b("🎯 تعریف انواع لید", "h:aibiz:0")])
         if cat == "ai":
             rows.insert(-1, [_b("🔗 آدرس API", "h:in:leadapi"), _b("🧠 نام مدل", "h:in:leadmodel")])
             rows.insert(-1, [_b("🏢 کسب‌وکارها", "h:aibiz:0"), _b("📋 قواعد مشترک", "h:in:leadfacts")])
@@ -7111,18 +7179,24 @@ class Panel:
         pages = max(1, -(-len(businesses) // per))
         page = max(0, min(page, pages - 1))
         lines = [
-            "🏢 <b>کسب‌وکارها</b>", _SEP,
-            "برای هر کسب‌وکار مشخص کن کدام لیدها به آن مربوط‌اند و مدل برای جواب چه اطلاعاتی دارد.",
+            "🎯 <b>انواع لید</b>", _SEP,
+            "برای هر نوع لید، عبارت‌های تشخیص، اطلاعات کسب‌وکار و لحن پاسخ را ثبت کن.",
         ]
         if not businesses:
-            lines += ["", "➕ اولین کسب‌وکار را اضافه کن و بعد از روی یک گزارش پیشنهاد پاسخ بگیر."]
+            lines += ["", "➕ اولین نوع لید را اضافه کن و عبارت‌های تشخیص و لحنش را تنظیم کن."]
         if notice:
             lines += ["", _esc(notice)]
-        rows = [[_b(row["name"], f"h:in:aibusiness:{row['id']}")] for row in businesses[page * per:(page + 1) * per]]
+        rows = []
+        for row in businesses[page * per:(page + 1) * per]:
+            rows.append([_b(f"🏢 {row['name']}", f"h:in:aibusiness:{row['id']}")])
+            rows.append([
+                _b("🔎 عبارت‌ها" + (" ✅" if row["lead_terms"] else ""), f"h:in:aibizterms:{row['id']}"),
+                _b("💬 لحن" + (" ✅" if row["tone"] else ""), f"h:in:aibiztone:{row['id']}"),
+            ])
         return View("\n".join(lines), _kb(
             *rows, self._pager("aibiz", page, pages),
-            [_b("➕ افزودن کسب‌وکار", "h:in:aibusiness:0")],
-            [_b("🔙 هوش مصنوعی لید", "h:setc:ai"), _b(*HOME_BTN)],
+            [_b("➕ افزودن نوع لید", "h:in:aibusiness:0")],
+            [_b("🔙 تنظیمات لیدها", "h:setc:lead"), _b(*HOME_BTN)],
         ))
 
     async def r_lead_ai_businesses(self, cq, args) -> View:
@@ -7231,6 +7305,14 @@ class Panel:
                        "از خط سوم اطلاعاتی که مدل باید بداند و هدف پاسخ.\n\n"
                        "<pre>سرویس VPN\nسؤال درباره VPN، کانفیگ، اتصال یا تست سرویس\nمحصول، قیمت واقعی، شرایط و هدف پاسخ را اینجا بنویس.</pre>"
                        "برای غیرفعال کردن یک کسب‌وکار موجود، <code>-</code> بفرست."),
+        "aibizterms": ("🔎 <b>عبارت‌های تشخیص لید</b>",
+                       "در هر خط یک عبارت بنویس یا آن‌ها را با <code>|</code> جدا کن. "
+                       "مثلاً <code>تلگرام پریمیوم | telegram premium</code>. "
+                       "هرالد این عبارت‌ها را روی پیام‌های درخواست و سؤال بررسی می‌کند. "
+                       "برای پاک کردن، <code>-</code> بفرست."),
+        "aibiztone": ("💬 <b>لحن پاسخ به این نوع لید</b>",
+                      "لحن را کوتاه بنویس. مثلاً <code>دوستانه، در دو جمله، بدون ایموجی</code>. "
+                      "برای بازگشت به لحن عمومی، <code>-</code> بفرست."),
         "tpl": ("💬 <b>افزودن پاسخ آماده</b>",
                 "متن پاسخ را بفرست. هرجا <code>{name}</code> بنویسی، اسم کوچکِ همان نفر جایش می‌نشیند.\n\n"
                 "مثال: <code>سلام {name} جان، وی پی ان پرسرعت داریم؛ پیوی پیام بده 🌹</code>"),
@@ -7279,11 +7361,15 @@ class Panel:
             now = r[field]
         elif base == "leadfacts":
             now = await self.c.lead_ai.business_context()
-        elif base == "aibusiness" and (business_id := _arg([arg], 0)):
+        elif base in ("aibusiness", "aibizterms", "aibiztone") and (business_id := _arg([arg], 0)):
             business = await self.store.lead_ai_business(business_id)
             if business is None:
-                return View(toast="این کسب‌وکار دیگر فعال نیست.", alert=True)
-            now = "\n".join((business["name"], business["matching_rules"], business["facts"]))
+                return View(toast="این نوع لید دیگر فعال نیست.", alert=True)
+            if base == "aibusiness":
+                now = "\n".join((business["name"], business["matching_rules"], business["facts"]))
+            else:
+                field = "lead_terms" if base == "aibizterms" else "tone"
+                now = business[field] or ""
         current = f"\n\nمتن فعلی (برای کپی رویش بزن):\n<pre>{_esc(self._clip(now, 2500))}</pre>" if now else ""
         self._waiting[(cq.message.chat.id, cq.from_user.id)] = (
             mode, time.monotonic() + self.INPUT_TTL, cq.message.message_id
@@ -7319,7 +7405,7 @@ class Panel:
             view = await self.v_setcat("free")
         elif mode in ("leadapi", "leadmodel", "leadfacts"):
             view = await self.v_setcat("ai")
-        elif mode == "aibusiness":
+        elif mode in ("aibusiness", "aibizterms", "aibiztone"):
             view = await self.v_lead_ai_businesses()
         elif mode == "radar":
             view = await self.v_leads()
@@ -7347,6 +7433,8 @@ class Panel:
             "leadmodel": self._take_lead_ai_model,
             "leadfacts": self._take_lead_ai_context,
             "aibusiness": self._take_lead_ai_business,
+            "aibizterms": lambda m, a: self._take_lead_rule_field(m, a, "lead_terms"),
+            "aibiztone": lambda m, a: self._take_lead_rule_field(m, a, "tone"),
             "radar": lambda m, a: self._take_radar(m),
             "acc_phone": lambda m, a: self._take_phone(m),
             "acc_code": lambda m, a: self._take_code(m),
@@ -7489,6 +7577,22 @@ class Panel:
         if changed:
             self.c.clear_ai_drafts()
         notice = "کسب‌وکار ذخیره شد." if changed else "این کسب‌وکار دیگر فعال نیست."
+        return await self.v_lead_ai_businesses(notice=notice), True
+
+    async def _take_lead_rule_field(self, m: Message, arg: str, field: str) -> tuple[View, bool]:
+        value = (m.text or "").strip()
+        limit = 1000 if field == "lead_terms" else 160
+        if not value or len(value) > limit:
+            return View(f"⚠️ متن را تا {fa(limit)} کاراکتر بفرست یا <code>-</code> بزن."), False
+        if value == "-":
+            value = ""
+        elif field == "lead_terms" and lead_match_pattern(value) is None:
+            return View("⚠️ حداقل یک عبارت با دو حرف یا بیشتر وارد کن."), False
+        business_id = _arg([arg], 0)
+        if not await self.store.set_lead_ai_business_field(business_id, field, value):
+            return await self.v_lead_ai_businesses(notice="این نوع لید دیگر فعال نیست."), True
+        self.c.clear_ai_drafts()
+        notice = "تنظیم ذخیره شد." if value else "تنظیم پاک شد."
         return await self.v_lead_ai_businesses(notice=notice), True
 
     async def _take_links(self, m: Message) -> tuple[View, bool]:

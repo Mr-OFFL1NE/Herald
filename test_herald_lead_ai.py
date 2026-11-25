@@ -302,5 +302,47 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         self.mgr.send_reply.assert_not_called()
 
 
+    async def test_panel_rule_reports_other_product_and_picks_its_tone_without_reclassification(self):
+        await self.store.set("lead_ai_url", self.model_url())
+        await self.settings.set("lead_ai", 1)
+        await self.store.save_lead_ai_business(0, "ابزار طراحی", "درخواست اشتراک طراحی", "اشتراک ماهانه داریم.")
+        business, = await self.store.lead_ai_businesses()
+        panel = self.control.panel
+        _, terms_saved = await panel._take_lead_rule_field(
+            SimpleNamespace(text="اشتراک طراحی | creative tools"), str(business["id"]), "lead_terms",
+        )
+        _, tone_saved = await panel._take_lead_rule_field(
+            SimpleNamespace(text="رسمی و کوتاه"), str(business["id"]), "tone",
+        )
+        self.assertTrue(terms_saved and tone_saved)
+        await self.store.upsert_group(self.group_id, "گروه واقعی", None, 200, 1)
+        self.lead_msg_id = 36
+        message = SimpleNamespace(id=self.lead_msg_id, sender_id=339, message="اشتراک طراحی دارید؟")
+        sender = AsyncMock(return_value=SimpleNamespace(bot=False, first_name="مشتری"))
+        poster = herald.Poster(AsyncMock(), self.store, self.cfg, self.settings, account_id=1)
+        await poster._radar(self.group_id, message, sender)
+        lead = await self.store.lead(self.group_id, self.lead_msg_id)
+        self.assertEqual(lead["business_id"], business["id"])
+        self.assertEqual(lead["business_name"], "ابزار طراحی")
+        self.assertEqual(lead["category"], "business")
+
+        await self.control.feed_callback(self.callback("ai"))
+        requests = [payload for _, _, payload in self.endpoint.calls if payload is not None]
+        self.assertEqual(len(requests), 1)
+        self.assertIn("اشتراک ماهانه داریم.", requests[0]["messages"][0]["content"])
+        self.assertIn("رسمی و کوتاه", requests[0]["messages"][0]["content"])
+        self.mgr.send_reply.assert_not_called()
+
+    async def test_rule_phrase_boundaries_and_disable_refresh_the_radar(self):
+        await self.store.save_lead_ai_business(0, "ابزار", "درخواست ابزار", "اطلاعات سرویس")
+        business, = await self.store.lead_ai_businesses()
+        await self.store.set_lead_ai_business_field(business["id"], "lead_terms", "C++\ntelegram premium")
+        self.assertEqual(self.store.matching_lead_businesses("c++ دارید?"), [business["id"]])
+        self.assertEqual(self.store.matching_lead_businesses("telegram premiumplus دارید?"), [])
+        self.assertEqual(self.store.matching_lead_businesses("cqq دارید?"), [])
+        await self.store.disable_lead_ai_business(business["id"])
+        self.assertEqual(self.store.matching_lead_businesses("c++ دارید?"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
