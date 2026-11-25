@@ -35,6 +35,9 @@ class ModelEndpoint(BaseHTTPRequestHandler):
         if self.path != "/v1/chat/completions":
             self.respond(404, {})
             return
+        if body["messages"][0]["content"].startswith("متن لید را بر اساس"):
+            self.respond(200, {"choices": [{"message": {"content": self.server.routing_choice}}]})
+            return
         status, text = self.server.completion
         self.respond(status, {"choices": [{"message": {"content": text}}]})
 
@@ -74,6 +77,7 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         model = ThreadingHTTPServer(("127.0.0.1", 0), ModelEndpoint)
         model.calls = []
         model.completion = (200, f"<think>hidden</think>{self.reply}")
+        model.routing_choice = "0"
         thread = threading.Thread(target=model.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
         self.addCleanup(model.server_close)
@@ -242,6 +246,60 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         msg.reply_to.reply_to_peer_id = herald.tl_types.PeerChannel(9999)
         await poster._radar(self.group_id, msg, get_sender)
         self.assertIsNone(await self.store.lead(self.group_id, msg.id))
+
+
+    async def test_ai_routes_existing_report_without_ad_and_uses_only_selected_business(self):
+        await self.store.set("lead_ai_url", self.model_url())
+        await self.settings.set("lead_ai", 1)
+        await self.store.set("lead_ai_context", "لحن دوستانه")
+        panel = self.control.panel
+        _, done = await panel._take_lead_ai_business(SimpleNamespace(
+            text="وی‌پی‌ان\nسؤال دربارهٔ کانفیگ و تست\nپلن وی‌پی‌ان دارای نسخه آزمایشی است."
+        ), "0")
+        self.assertTrue(done)
+        await panel._take_lead_ai_business(SimpleNamespace(
+            text="ابزار طراحی\nسؤال دربارهٔ اشتراک برنامه طراحی\nاشتراک طراحی ماهانه است."
+        ), "0")
+        businesses = await self.store.lead_ai_businesses()
+        self.endpoint.routing_choice = str(businesses[0]["id"])
+        lead = await self.store.lead(self.group_id, self.lead_msg_id)
+        self.assertIsNone(lead["ad_text_id"])
+
+        generated = self.callback("ai")
+        await self.control.feed_callback(generated)
+        requests = [payload for _, _, payload in self.endpoint.calls if payload is not None]
+        self.assertEqual(len(requests), 2)
+        route_prompt, lead_message = requests[0]["messages"]
+        self.assertIn("سؤال دربارهٔ کانفیگ و تست", route_prompt["content"])
+        self.assertIn("سؤال دربارهٔ اشتراک برنامه طراحی", route_prompt["content"])
+        self.assertNotIn("اشتراک طراحی ماهانه است.", route_prompt["content"])
+        self.assertEqual(lead_message["content"], "سرویس رایگان دارید؟")
+        answer = requests[1]["messages"][0]["content"]
+        self.assertIn("لحن دوستانه", answer)
+        self.assertIn("پلن وی‌پی‌ان دارای نسخه آزمایشی است.", answer)
+        self.assertNotIn("اشتراک طراحی ماهانه است.", answer)
+        self.assertIn("وی‌پی‌ان", generated.message.reply.await_args.args[0])
+        self.mgr.send_reply.assert_not_called()
+
+    async def test_invalid_business_choice_requires_manual_selection_before_drafting(self):
+        await self.store.set("lead_ai_url", self.model_url())
+        await self.settings.set("lead_ai", 1)
+        await self.store.save_lead_ai_business(0, "وی‌پی‌ان", "کانفیگ و اتصال", "شرایط سرویس وی‌پی‌ان")
+        business, = await self.store.lead_ai_businesses()
+        self.endpoint.routing_choice = "9999"
+
+        await self.control.feed_callback(self.callback("ai"))
+        requests = [payload for _, _, payload in self.endpoint.calls if payload is not None]
+        self.assertEqual(len(requests), 1)
+        self.assertFalse(self.control._ai_drafts)
+        buttons = self.bot.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertIn(f"ld:ab:{self.group_id}:{self.lead_msg_id}:{business['id']}",
+                      {button.callback_data for row in buttons for button in row})
+        await self.control.feed_callback(self.callback("ab", arg=business["id"]))
+        answer = self.endpoint.calls[-1][2]["messages"][0]["content"]
+        self.assertIn("شرایط سرویس وی‌پی‌ان", answer)
+        self.assertTrue(self.control._ai_drafts)
+        self.mgr.send_reply.assert_not_called()
 
 
 if __name__ == "__main__":
