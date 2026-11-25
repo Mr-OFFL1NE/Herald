@@ -47,6 +47,7 @@ import gc
 import pathlib
 import html
 import logging
+import math
 import os
 import random
 import re
@@ -736,6 +737,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     # every ad has a with-link version (body) and optionally a no-link one
     ("ad_texts", "body_nolink", "TEXT"),
     ("ad_texts", "sent_nolink", "INTEGER DEFAULT 0"),
+    ("ad_texts", "bio_username", "TEXT"),
     # per group: may we post links? link_mode = auto / on / off (by hand)
     ("groups", "link_mode", "TEXT DEFAULT 'auto'"),
     ("groups", "links_ok", "INTEGER"),          # NULL unknown, 1 yes, 0 no (detected)
@@ -1173,6 +1175,12 @@ class Store:
             if not cur.rowcount:
                 return False
         return True
+
+    async def set_text_bio(self, text_id: int, username: str | None) -> bool:
+        cur = await self.ex(
+            "UPDATE ad_texts SET bio_username=? WHERE id=? AND enabled=1", (username, text_id),
+        )
+        return bool(cur.rowcount)
 
     # -- links per group -------------------------------------------------
 
@@ -1686,6 +1694,14 @@ class Store:
         )
         return {r["group_id"]: r["c"] for r in rows}
 
+    async def last_account_post_since(self, account_id: int, since: datetime) -> datetime | None:
+        rows = await self.q(
+            "SELECT p.sent_at FROM post_log p JOIN groups g ON g.chat_id=p.group_id "
+            "WHERE p.ok=1 AND p.sent_at>=? AND g.account_id=? ORDER BY p.sent_at DESC LIMIT 1",
+            (since.isoformat(timespec="seconds"), account_id),
+        )
+        return datetime.fromisoformat(rows[0]["sent_at"]) if rows else None
+
     async def post_results_today(self) -> tuple[int, int]:
         rows = await self.q(
             "SELECT COALESCE(SUM(ok=1),0) good, COALESCE(SUM(ok=0),0) bad "
@@ -1767,6 +1783,9 @@ class Settings:
     FIELDS: dict[str, tuple[str, str, int, int, int]] = {
         "gap_min": ("فاصله کمینه ارسال", "دقیقه", 1, 240, 2),
         "gap_max": ("فاصله بیشینه ارسال", "دقیقه", 2, 480, 5),
+        "ad_gap_floor": ("حداقل ۱۰ دقیقه بین تبلیغ‌ها", "", 0, 1, 1),
+        "ad_links": ("ارسال تبلیغ لینک‌دار", "", 0, 1, 1),
+        "ad_bio": ("تغییر بایو بر اساس متن تبلیغ", "", 0, 1, 1),
         "posts_per_group": ("سقف روزانه هر گروه", "بار", 1, 20, 1),
         "joins_per_day": ("سقف روزانه عضویت", "گروه", 0, 40, 1),
         "join_gap_min": ("فاصله کمینه عضویت", "دقیقه", 5, 240, 5),
@@ -1795,7 +1814,7 @@ class Settings:
         "lead_reply_pv": ("محل پیش‌فرض پاسخ", "", 0, 1, 1),
     }
     BOOLEAN = {"auto_leave", "lead_free", "lead_proxy", "lead_reply_pv", "auto_brake", "link_probe",
-               "free_reply", "report_on"}
+               "free_reply", "report_on", "ad_links", "ad_bio", "ad_gap_floor"}
 
     def __init__(self, store: "Store", cfg: Config) -> None:
         self.store = store
@@ -1806,6 +1825,9 @@ class Settings:
         return {
             "gap_min": self.cfg.gap_min,
             "gap_max": self.cfg.gap_max,
+            "ad_gap_floor": 1,
+            "ad_links": 1,
+            "ad_bio": 0,
             "posts_per_group": self.cfg.posts_per_group,
             "joins_per_day": self.cfg.joins_per_day,
             "join_gap_min": self.cfg.join_gap_min,
@@ -1952,12 +1974,24 @@ def has_link(text: str | None) -> bool:
     return bool(LINK_IN_TEXT_RE.search(text or ""))
 
 
+AD_LINK_RE = re.compile(
+    r"(?:[a-z][a-z0-9+.-]*://|(?:mailto|tel|tg):)\S+"
+    r"|@[a-z0-9_]{4,}"
+    r"|(?<![\w-])(?:[^\W_][\w-]*\.)+(?:xn--[\w-]+|[^\W\d_]{2,63})(?![\w-])"
+    r"|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
+    re.IGNORECASE,
+)
+AD_BIO_USERNAME_RE = re.compile(r"(?:(?:https?://)?t\.me/|@)?([a-z][a-z0-9_]{3,31})/?", re.IGNORECASE | re.ASCII)
+AD_GAP_FLOOR_SECONDS = 10 * 60
+
+
 def nolink_body(t: Any) -> str | None:
     """The version to send where links are not allowed. A text that has no link
     in it is fine everywhere, so it doubles as its own no-link version."""
-    if t["body_nolink"]:
-        return t["body_nolink"]
-    return t["body"] if not has_link(t["body"]) else None
+    for body in (t["body_nolink"], t["body"]):
+        if body and not AD_LINK_RE.search(body):
+            return body
+    return None
 
 
 def group_wants_link(g: Any, st: "Settings") -> bool:
@@ -1997,7 +2031,7 @@ async def pick_text(store: Store, with_link: bool = True) -> sqlite3.Row | None:
     texts = await store.texts()
     if with_link:
         # where links are allowed, an ad that carries one is worth more
-        texts = [t for t in texts if has_link(t["body"])] or texts
+        texts = [t for t in texts if AD_LINK_RE.search(t["body"] or "")] or texts
     else:
         texts = [t for t in texts if nolink_body(t)]
     if not texts:
@@ -2284,6 +2318,7 @@ class Poster:
         self._checks: set[asyncio.Task] = set()  # "is my post still there?" checks
         self.limited_until = 0.0  # monotonic; applies to every send from this account
         self._next_post_at = 0.0
+        self._ad_send_lock = asyncio.Lock()
         self._free_next = 0.0     # monotonic; spacing of automatic free-config answers
         self.on_event: Any = None       # Accounts.refresh_speed(account_id)
         self._watched: set[int] = set()
@@ -2607,7 +2642,7 @@ class Poster:
         g = await self.store.group(chat_id)
         if g is None or self.paused or await self.group_send_guard(chat_id):
             return
-        if has_link(text) and not group_wants_link(g, self.st):
+        if AD_LINK_RE.search(text) and (not self.st.get("ad_links") or not group_wants_link(g, self.st)):
             await self.store.bump_stat("free_auto_nolink")  # a link here would be deleted, maybe muted
             return
         lo, hi = sorted((self.st.get("free_delay_min"), self.st.get("free_delay_max")))
@@ -2626,6 +2661,8 @@ class Poster:
         try:
             await asyncio.sleep(delay)
             if not self.online or self.paused or await self.group_send_guard(chat_id):
+                return
+            if not self.st.get("ad_links") and AD_LINK_RE.search(body):
                 return
             await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False)
             await self.store.log_reply(chat_id, msg_id, actor_id=0, actor_name="🤖 جواب خودکار", mode="g",
@@ -2655,14 +2692,34 @@ class Poster:
         return self.account_send_guard()
 
     async def post_once(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool = True) -> tuple[bool, str]:
-        body = text["body"] if with_link else nolink_body(text)
-        if not body:
-            return False, "no text for this group"
+        async with self._ad_send_lock:
+            return await self._post_ad(group, text, with_link)
+
+    async def ad_gap_remaining(self) -> int:
+        if not self.st.get("ad_gap_floor"):
+            return 0
+        now = datetime.now(timezone.utc)
+        # Stored post timestamps have one-second precision.
+        floor = timedelta(seconds=AD_GAP_FLOOR_SECONDS + 1)
+        last = await self.store.last_account_post_since(self.account_id, now - floor)
+        return max(0, math.ceil((last + floor - now).total_seconds())) if last else 0
+
+    async def _post_ad(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool) -> tuple[bool, str]:
         chat_id = group["chat_id"]
         if error := await self.group_send_guard(chat_id):
             return False, error
+        group = await self.store.group(chat_id) or group
+        limit = group["daily_limit"] or self.st.get("posts_per_group")
+        if await self.store.posts_today(chat_id) >= limit:
+            return False, "سقف ارسال امروز این گروه پر شده."
+        if remaining := await self.ad_gap_remaining():
+            return False, f"⏳ تا ارسال تبلیغ بعدی این اکانت {fa(remaining)} ثانیه مانده."
+        with_link = with_link and bool(self.st.get("ad_links"))
+        if not (text["body"] if with_link else nolink_body(text)):
+            return False, "برای این تبلیغ نسخهٔ قابل ارسال وجود ندارد."
         pct = self.st.get("voice_pct")
         voice = pick_voice() if pct and not group["no_voice"] and random.randint(1, 100) <= pct else None
+        sent_text = False
         try:
             sent, link_used = None, False
             if voice:
@@ -2676,15 +2733,22 @@ class Poster:
             if sent is None:
                 if error := await self.group_send_guard(chat_id):
                     return False, error
-                sent = await self.client.send_message(chat_id, body, link_preview=False)
-                link_used = with_link and has_link(body)
+                with_link = with_link and bool(self.st.get("ad_links"))
+                body = text["body"] if with_link else nolink_body(text)
+                if not body:
+                    return False, "برای این تبلیغ نسخهٔ بدون لینک وجود ندارد."
+                if with_link:
+                    sent = await self.client.send_message(chat_id, body, link_preview=False)
+                else:
+                    sent = await self.client.send_message(chat_id, body, link_preview=False, parse_mode=None)
+                sent_text = True
+                link_used = with_link and bool(AD_LINK_RE.search(body))
             msg_id = getattr(sent, "id", None)
             await self.store.log_post(group["chat_id"], text["id"], True, with_link=with_link, msg_id=msg_id)
             if isinstance(msg_id, int):
                 self._check_later(group["chat_id"], msg_id, link_used)
             await self.store.bump_stat("posts")
             log.info("posted in %s", group["title"])
-            return True, ""
 
         except Exception as e:  # noqa: BLE001
             if await self._account_send_error(e):
@@ -2697,6 +2761,15 @@ class Poster:
             log.exception("post failed in %s", group["chat_id"])
             await self.store.log_post(chat_id, text["id"], False, str(e)[:200], with_link=with_link)
             return False, str(e)[:80]
+
+        if sent_text and self.st.get("ad_bio") and text["bio_username"] and not self.account_send_guard():
+            try:
+                await self.client(functions.account.UpdateProfileRequest(about="@" + text["bio_username"]))
+            except Exception as e:
+                log.warning("ad %s sent but its bio update failed", text["id"], exc_info=True)
+                await self._account_send_error(e)
+                await self._say(f"⚠️ تبلیغ #{text['id']} ارسال شد، ولی تغییر بایو انجام نشد.")
+        return True, ""
 
     # -- "I cannot write here" -------------------------------------------
 
@@ -2883,12 +2956,13 @@ class Poster:
                     await asyncio.sleep(600)
                     continue
                 now = time.monotonic()
-                wait = max(self.limited_until, self._next_post_at) - now
+                wait = max(self.limited_until - now, self._next_post_at - now, await self.ad_gap_remaining())
                 if wait > 0:
                     await asyncio.sleep(min(wait, 600))
                     continue
 
-                if await pick_text(self.store) is None:
+                links_enabled = bool(self.st.get("ad_links"))
+                if await pick_text(self.store, with_link=links_enabled) is None:
                     await asyncio.sleep(300)
                     continue
                 has_nolink = await pick_text(self.store, with_link=False) is not None
@@ -2896,10 +2970,10 @@ class Poster:
                 if group is None:
                     await asyncio.sleep(600)
                     continue
-                if (group["link_mode"] or "auto") == "auto" and not group["links_checked"]:
+                if links_enabled and (group["link_mode"] or "auto") == "auto" and not group["links_checked"]:
                     await self.probe_links(group)
                     group = await self.store.group(group["chat_id"]) or group
-                with_link = group_wants_link(group, self.st)
+                with_link = bool(self.st.get("ad_links")) and group_wants_link(group, self.st)
                 text = await pick_text(self.store, with_link)
                 if text is None:  # the group turned out to be no-link and there is no such text
                     await asyncio.sleep(60)
@@ -2916,7 +2990,8 @@ class Poster:
         peak hours, longer while warming up or braked."""
         factor, _ = await pace_factor(self.store, self.cfg, self.st)
         factor /= max(0.1, self.speed.factor)
-        lo = max(60, int(self.st.get("gap_min") * 60 * factor))
+        floor = AD_GAP_FLOOR_SECONDS if self.st.get("ad_gap_floor") else 60
+        lo = max(floor, int(self.st.get("gap_min") * 60 * factor))
         hi = max(lo + 60, int(self.st.get("gap_max") * 60 * factor))
         return lo, hi
 
@@ -4158,6 +4233,8 @@ class Control:
         links = await self.store.link_summary()
         if not texts:
             warnings.append("هیچ متن تبلیغی نیست")
+        elif not self.st.get("ad_links") and not any(nolink_body(t) for t in texts):
+            warnings.append("ارسال لینک‌دار خاموش است و هیچ تبلیغ بدون لینک آماده نیست")
         elif links["no"] and not any(nolink_body(t) for t in texts):
             warnings.append(f"متن بدون لینک نداری؛ {fa(links['no'])} گروه بی‌تبلیغ ماندند")
         pending = await self.store.prune_list()
@@ -4800,12 +4877,17 @@ class Control:
         await m.answer("▶️ ارسال شروع شد.")
 
     async def cmd_now(self, m: Message) -> None:
-        group = await pick_group(self.store, self.cfg, self.st)
+        links_enabled = bool(self.st.get("ad_links"))
+        if await pick_text(self.store, with_link=links_enabled) is None:
+            await m.answer("متنی برای ارسال نیست." if links_enabled else "یک متن بدون لینک به تبلیغ‌ها اضافه کن.")
+            return
+        has_nolink = await pick_text(self.store, with_link=False) is not None
+        group = await pick_group(self.store, self.cfg, self.st, allow_nolink=has_nolink)
         poster = self.mgr.poster(group["account_id"]) if group else None
         if group is None or poster is None:
             await m.answer("الان هیچ گروهی واجد شرایط نیست (سقف روزانه یا فاصله زمانی).")
             return
-        with_link = group_wants_link(group, self.st)
+        with_link = links_enabled and group_wants_link(group, self.st)
         text = await pick_text(self.store, with_link)
         if text is None:
             await m.answer("متنی برای ارسال نیست.")
@@ -5204,14 +5286,14 @@ class Panel:
     INPUT_TTL = 600  # how long a "send me X" prompt stays open, in seconds
 
     CATEGORIES: dict[str, tuple[str, str, list[str]]] = {
-        "post": ("⏱", "زمان‌بندی ارسال", ["gap_min", "gap_max", "posts_per_group", "peak_boost"]),
+        "post": ("⏱", "زمان‌بندی ارسال", ["gap_min", "gap_max", "ad_gap_floor", "posts_per_group", "peak_boost"]),
         "quiet": ("🌙", "ساعات سکوت", ["quiet_start", "quiet_end"]),
         "join": ("➕", "عضویت در گروه", ["joins_per_day", "join_gap_min", "join_gap_max"]),
         "voice": ("🎤", "ارسال ویس", ["voice_pct"]),
         "prune": ("🧹", "پاکسازی گروه‌ها", ["auto_leave", "min_msgs_per_day", "min_members"]),
         "lead": ("🔎", "سرنخ‌ها", ["lead_cooldown_h", "lead_proxy", "lead_free", "lead_reply_pv"]),
         "warm": ("🌱", "گرم‌کردن و ترمز", ["warmup_days", "warmup_start", "auto_brake", "kick_limit"]),
-        "link": ("🔗", "لینک در گروه‌ها", ["link_probe"]),
+        "link": ("🔗", "لینک و بایو", ["ad_links", "ad_bio", "link_probe"]),
         "free": ("🤖", "جواب خودکار رایگان", ["free_reply", "free_delay_min", "free_delay_max"]),
         "report": ("📬", "گزارش و بکاپ", ["report_on", "report_hour", "backup_days"]),
     }
@@ -5219,6 +5301,9 @@ class Panel:
     HINTS: dict[str, str] = {
         "gap_min": "کمترین فاصله بین دو ارسال پشت سر هم در هر اکانت (هر اکانت جدا ارسال می‌کند).",
         "gap_max": "بیشترین فاصله بین دو ارسال. هر بار یک عدد تصادفی بین کمینه و بیشینه انتخاب می‌شود.",
+        "ad_gap_floor": "وقتی روشن باشد، بین دو تبلیغ موفق هر اکانت حداقل ۱۰ دقیقه فاصله است. ارسال دستی /now هم این فاصله را رعایت می‌کند.",
+        "ad_links": "وقتی خاموش باشد، در همهٔ گروه‌ها فقط نسخهٔ بدون لینک ارسال می‌شود. جواب خودکارِ لینک‌دار هم فرستاده نمی‌شود.",
+        "ad_bio": "بعد از ارسال موفق متن، آی‌دی ثبت‌شده برای همان تبلیغ جای بایوی اکانت فرستنده را می‌گیرد.",
         "posts_per_group": "سقف پیش‌فرض ارسال در هر گروه در روز. هر گروه می‌تواند سقف جداگانه داشته باشد.",
         "peak_boost": "در ساعات پیک (۲۲ تا ۲) فاصله ارسال‌ها به همین نسبت کوتاه‌تر می‌شود.",
         "quiet_start": "از این ساعت به بعد هیچ تبلیغی ارسال نمی‌شود.",
@@ -5455,7 +5540,8 @@ class Panel:
         lines += ["🛰 <b>Herald</b>  ·  پنل مدیریت", _SEP, f"وضعیت: {state}"]
         if not self.mgr.paused:
             factor, mode = await pace_factor(store, self.cfg, st)
-            lo = max(1, int(st.get("gap_min") * factor))
+            floor = AD_GAP_FLOOR_SECONDS // 60 if st.get("ad_gap_floor") else 1
+            lo = max(floor, int(st.get("gap_min") * factor))
             hi = max(lo + 1, int(st.get("gap_max") * factor))
             lines.append(f"ریتم هر اکانت: هر {fa(lo)} تا {fa(hi)} دقیقه  ·  {mode}")
         accounts = await store.accounts()
@@ -5487,8 +5573,9 @@ class Panel:
         if not texts:
             lines += ["", "⚠️ هنوز متن تبلیغی نیست — از «📝 متن‌ها» اضافه کن."]
         elif not any(nolink_body(t) for t in texts):
-            no_link_groups = (await store.link_summary())["no"]
-            if no_link_groups:
+            if not st.get("ad_links"):
+                lines += ["", "⚠️ ارسال لینک‌دار خاموش است. از «📝 متن‌ها» یک نسخهٔ بدون لینک اضافه کن."]
+            elif no_link_groups := (await store.link_summary())["no"]:
                 lines += ["", f"⚠️ متن بدون لینک نداری؛ {fa(no_link_groups)} گروه بدون لینک تبلیغ نمی‌گیرند — از «📝 متن‌ها» اضافه کن."]
         if not groups:
             lines += ["", "⚠️ هنوز عضو هیچ گروهی نیستیم — از «📥 صف عضویت» لینک بده."]
@@ -5876,7 +5963,7 @@ class Panel:
             self._numbers(results.get((text_id, True))),
             f"<blockquote>{_esc(self._clip(r['body'] or ''))}</blockquote>",
         ]
-        if not has_link(r["body"]):
+        if not AD_LINK_RE.search(r["body"] or ""):
             lines.append("<i>ℹ️ این نسخه لینک یا آیدی ندارد.</i>")
         lines += ["", f"🚫 <b>بدون لینک</b> — {fa(r['sent_nolink'] or 0)} بار ارسال"]
         if nolink_body(r):
@@ -5887,12 +5974,15 @@ class Panel:
             lines.append("<i>همان متن بالا (لینک ندارد، پس همه‌جا قابل ارسال است).</i>")
         else:
             lines.append("⚠️ <i>ندارد؛ در گروه‌های بدون لینک از متن‌های دیگر استفاده می‌شود.</i>")
+        bio = f"@{r['bio_username']}" if r["bio_username"] else "تنظیم نشده"
+        lines += ["", f"👤 آی‌دی بایو: <code>{_esc(bio)}</code>"]
         rows = [[
             _b("✏️ ویرایش با لینک", f"h:in:tedl:{text_id}"),
             _b("✏️ ویرایش بدون لینک" if r["body_nolink"] else "➕ افزودن بدون لینک", f"h:in:tedn:{text_id}"),
         ]]
         if r["body_nolink"]:
             rows.append([_b("🗑 حذف نسخه بدون لینک", f"h:tdeln:{text_id}:{page}")])
+        rows.append([_b("👤 تنظیم آی‌دی بایو", f"h:in:tbio:{text_id}")])
         rows.append([_b(f"🗑 حذف کل متن #{fa(text_id)}", f"h:tdel:{text_id}:{page}")])
         rows.append([_b("🔙 متن‌ها", f"h:texts:{page}:{tab}"), _b(*HOME_BTN)])
         return View("\n".join(lines), _kb(*rows))
@@ -6390,7 +6480,8 @@ class Panel:
             f"فاصله {fa(st.get('join_gap_min'))} تا {fa(st.get('join_gap_max'))} دقیقه",
             f"🎤 ویس: {fa(st.get('voice_pct'))}٪ ارسال‌ها",
             f"🧹 پاکسازی کم‌فعالیت‌ها: {self.fmt('auto_leave')}",
-            f"🔗 لینک: خودکار برای هر گروه  ·  نامشخص‌ها: {self.fmt('link_probe')}",
+            f"🔗 ارسال لینک‌دار: {self.fmt('ad_links')}  ·  👤 تغییر بایو: {self.fmt('ad_bio')}",
+            f"⏱ حداقل ۱۰ دقیقه بین تبلیغ‌ها: {self.fmt('ad_gap_floor')}",
             f"🌱 گرم‌کردن اکانت جدید: {self.fmt('warmup_days')} از {self.fmt('warmup_start')}  ·  ترمز خودکار: {self.fmt('auto_brake')}",
             f"🤖 جواب خودکار رایگان: {self.fmt('free_reply')}  ·  📬 گزارش: {self.fmt('report_on')} ساعت {self.fmt('report_hour')}  ·  💾 بکاپ: {self.fmt('backup_days')}",
             f"🔎 سرنخ: یکی از هر نفر در {self.fmt('lead_cooldown_h')}  ·  پروکسی: {self.fmt('lead_proxy')}  ·  پاسخ: {self.fmt('lead_reply_pv')}",
@@ -6412,7 +6503,8 @@ class Panel:
             lines.append(f"• {Settings.FIELDS[key][0]}: <b>{self.fmt(key)}</b>")
         if cat == "post":
             factor, mode = await pace_factor(self.store, self.cfg, st)
-            lo = max(1, int(st.get("gap_min") * factor))
+            floor = AD_GAP_FLOOR_SECONDS // 60 if st.get("ad_gap_floor") else 1
+            lo = max(floor, int(st.get("gap_min") * factor))
             hi = max(lo + 1, int(st.get("gap_max") * factor))
             lines += ["", f"← همین الان: هر {fa(lo)} تا {fa(hi)} دقیقه ({mode})"]
         elif cat == "quiet":
@@ -6446,6 +6538,9 @@ class Panel:
         elif cat == "link":
             ls = await self.store.link_summary()
             lines += [
+                "",
+                self.HINTS["ad_links"],
+                "آی‌دی بایو را در صفحهٔ هر متن تبلیغ وارد کن. روشن کردن تغییر بایو، بایوی حساب فرستنده را با آن آی‌دی جایگزین می‌کند.",
                 "", f"گروه‌ها: 🔗 {fa(ls['yes'])} با لینک  ·  🚫 {fa(ls['no'])} بدون لینک  ·  ❔ {fa(ls['unknown'])} نامشخص",
                 "",
                 "<b>تشخیص خودکار:</b>",
@@ -6571,6 +6666,8 @@ class Panel:
                 "این نسخه در گروه‌هایی فرستاده می‌شود که لینک را پاک می‌کنند."),
         "tedl": ("✏️ <b>ویرایش نسخه با لینک</b>", "متن جدید را بفرست؛ جای نسخه فعلی را می‌گیرد."),
         "tedn": ("✏️ <b>نسخه بدون لینک</b>", "متن جدید را <b>بدون لینک و آیدی @</b> بفرست؛ جای نسخه فعلی را می‌گیرد."),
+        "tbio": ("👤 <b>آی‌دی بایو برای این تبلیغ</b>",
+                 "آی‌دی یا لینک عمومی کانال را بفرست، مثلاً <code>@YourChannel</code>. برای پاک کردن آی‌دی، <code>-</code> بفرست."),
         "freetxt": ("🤖 <b>متن جواب خودکار به درخواست رایگان</b>",
                     "متن را بفرست؛ مثلاً معرفی ربات کانفیگ رایگانت. هرجا <code>{name}</code> بنویسی اسم همان نفر جایش می‌نشیند.\n\n"
                     "مثال: <code>سلام {name} جان 🌹 کانفیگ رایگان و تست‌شده رو از @YourFreeBot بگیر</code>"),
@@ -6635,8 +6732,8 @@ class Panel:
     async def r_cancel(self, cq, args) -> View:
         self._waiting.pop((cq.message.chat.id, cq.from_user.id), None)
         mode, _, arg = ":".join(args).partition(":")
-        if mode in ("tnl", "tedl", "tedn"):
-            view = await self.v_text(_arg([arg], 0), 0, "n" if mode != "tedl" else "l") or await self.v_texts(0)
+        if mode in ("tnl", "tedl", "tedn", "tbio"):
+            view = await self.v_text(_arg([arg], 0), 0, "n" if mode in ("tnl", "tedn") else "l") or await self.v_texts(0)
             if mode == "tnl":
                 view.toast = "⏭ بعداً از صفحه همین متن «➕ افزودن بدون لینک» را بزن"
                 return view
@@ -6669,6 +6766,7 @@ class Panel:
             "tnl": lambda m, a: self._take_text_version(m, a, "tnl"),
             "tedl": lambda m, a: self._take_text_version(m, a, "tedl"),
             "tedn": lambda m, a: self._take_text_version(m, a, "tedn"),
+            "tbio": self._take_text_bio,
             "join": lambda m, a: self._take_links(m),
             "voice": lambda m, a: self._take_voice(m),
             "tpl": lambda m, a: self._take_template(m),
@@ -6716,7 +6814,7 @@ class Panel:
         if not body:
             return View("⚠️ این پیام متن نداشت. نسخه با لینک را بفرست."), False
         tid = await self.store.add_text(body)
-        if not has_link(body):
+        if not AD_LINK_RE.search(body):
             view = await self.v_text(tid, 0, header=(
                 f"✅ <b>متن #{fa(tid)} ذخیره شد.</b>\nℹ️ لینک یا آیدی ندارد، پس همین متن در گروه‌های بدون لینک هم "
                 "فرستاده می‌شود و نسخه دوم لازم نیست.\n"))
@@ -6732,7 +6830,7 @@ class Panel:
         if await self.store.text_by_id(tid) is None:
             return View("⚠️ این متن دیگر وجود ندارد.", _kb([_b("🔙 متن‌ها", "h:texts:0"), _b(*HOME_BTN)])), True
         if mode in ("tnl", "tedn"):
-            found = LINK_IN_TEXT_RE.search(body)
+            found = AD_LINK_RE.search(body)
             if found:
                 return View(f"⚠️ این متن هنوز لینک یا آیدی دارد: <code>{_esc(found.group(0)[:60])}</code>\n"
                             "نسخه بدون لینک نباید هیچ لینک یا آیدی @ داشته باشد. اصلاحش کن و دوباره بفرست."), False
@@ -6741,8 +6839,20 @@ class Panel:
                       else "✏️ <b>نسخه بدون لینک ذخیره شد.</b>\n")
             return await self.v_text(tid, 0, "n", header=header), True
         await self.store.set_text(tid, link=body)
-        note = "" if has_link(body) else "ℹ️ این نسخه لینک یا آیدی ندارد.\n"
+        note = "" if AD_LINK_RE.search(body) else "ℹ️ این نسخه لینک یا آیدی ندارد.\n"
         return await self.v_text(tid, 0, "l", header="✏️ <b>نسخه با لینک ذخیره شد.</b>\n" + note), True
+
+    async def _take_text_bio(self, m: Message, arg: str) -> tuple[View, bool]:
+        text_id = _arg([arg], 0)
+        value = (m.text or "").strip()
+        match = AD_BIO_USERNAME_RE.fullmatch(value)
+        if value != "-" and not match:
+            return View("⚠️ یک آی‌دی یا لینک عمومی تلگرام بفرست، مثلاً <code>@YourChannel</code>."), False
+        username = match[1] if match else None
+        if not await self.store.set_text_bio(text_id, username):
+            return await self.v_texts(0, header="⚠️ این متن دیگر وجود ندارد."), True
+        header = "✅ آی‌دی بایو ذخیره شد." if username else "✅ آی‌دی بایو پاک شد."
+        return await self.v_text(text_id, 0, header=header), True
 
     async def _take_links(self, m: Message) -> tuple[View, bool]:
         links = find_group_links(Control._all_links(m))
