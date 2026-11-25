@@ -82,7 +82,7 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         self.endpoint = model
         return f"http://127.0.0.1:{model.server_port}"
 
-    def callback(self, action, message_id=None, user_id=1):
+    def callback(self, action, message_id=None, user_id=1, arg=None):
         chat = SimpleNamespace(id=self.chat_id, type="supergroup")
         msg = SimpleNamespace(
             chat=chat, message_id=self.report_id if message_id is None else message_id,
@@ -90,7 +90,7 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         )
         sender = SimpleNamespace(id=user_id, first_name="Admin", last_name="")
         return SimpleNamespace(
-            data=f"ld:{action}:{self.group_id}:{self.lead_msg_id}",
+            data=f"ld:{action}:{self.group_id}:{self.lead_msg_id}" + (f":{arg}" if arg is not None else ""),
             from_user=sender, message=msg, answer=AsyncMock(),
         )
 
@@ -170,6 +170,78 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         await self.control.feed_callback(self.callback("ais", self.preview_id))
         self.assertEqual(self.control._ai_drafts, {})
         self.mgr.send_reply.assert_not_called()
+
+    async def test_business_context_from_panel_overrides_environment_and_can_be_cleared(self):
+        panel = self.control.panel
+        facts = "لحن دوستانه\nپشتیبانی تا ساعت ۲۰"
+        with patch.dict("os.environ", {"LEAD_AI_CONTEXT": "اطلاعات قبلی"}):
+            self.assertEqual(await self.control.lead_ai.business_context(), "اطلاعات قبلی")
+            view, done = await panel._take_lead_ai_context(SimpleNamespace(text=facts), "")
+            self.assertTrue(done)
+            self.assertIn("ثبت شده", view.text)
+            self.assertEqual(await self.control.lead_ai.business_context(), facts)
+            await panel._take_lead_ai_context(SimpleNamespace(text="-"), "")
+            self.assertEqual(await self.control.lead_ai.business_context(), "")
+
+    async def test_explicit_campaign_selection_sends_only_its_context_and_business_facts(self):
+        await self.store.set("lead_ai_url", self.model_url())
+        await self.settings.set("lead_ai", 1)
+        panel = self.control.panel
+        vpn = await self.store.add_text("اد اول")
+        other = await self.store.add_text("اد دوم")
+        business = "لحن دوستانه و پشتیبانی تا ساعت ۲۰"
+        vpn_facts = "اطلاعات وی‌پی‌ان\nهدف پیشنهاد نسخه آزمایشی"
+        other_facts = "اطلاعات اشتراک دوم\nهدف معرفی پلن ماهانه"
+        await panel._take_lead_ai_context(SimpleNamespace(text=business), "")
+        view, done = await panel._take_lead_ai_context(SimpleNamespace(text=vpn_facts), str(vpn))
+        self.assertTrue(done)
+        self.assertIn("اطلاعات و هدف تبلیغ: ثبت شده", view.text)
+        await panel._take_lead_ai_context(SimpleNamespace(text=other_facts), str(other))
+
+        await self.control.feed_callback(self.callback("aip", arg=0))
+        buttons = self.bot.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertIn(f"ld:ai:{self.group_id}:{self.lead_msg_id}:{vpn}",
+                      {button.callback_data for row in buttons for button in row})
+        self.assertEqual(self.endpoint.calls, [])
+
+        await self.control.feed_callback(self.callback("ai", arg=other))
+        system, message = self.endpoint.calls[-1][2]["messages"]
+        self.assertIn(business, system["content"])
+        self.assertIn(other_facts, system["content"])
+        self.assertNotIn(vpn_facts, system["content"])
+        self.assertEqual(message["content"], "سرویس رایگان دارید؟")
+
+        await self.control.feed_callback(self.callback("ai", arg=0))
+        system = self.endpoint.calls[-1][2]["messages"][0]["content"]
+        self.assertIn(business, system)
+        self.assertNotIn(other_facts, system)
+        self.mgr.send_reply.assert_not_called()
+
+    async def test_direct_ad_question_is_attributed_and_uses_its_context(self):
+        await self.store.set("lead_ai_url", self.model_url())
+        await self.settings.set("lead_ai", 1)
+        ad = await self.store.add_text("اشتراک ابزار طراحی")
+        await self.store.set_text_ai_context(ad, "توضیحات ابزار طراحی")
+        await self.store.upsert_group(self.group_id, "گروه واقعی", None, 200, 1)
+        await self.store.log_post(self.group_id, ad, True, msg_id=42)
+        poster = herald.Poster(AsyncMock(), self.store, self.cfg, self.settings, account_id=1)
+        self.lead_msg_id = 24
+        msg = SimpleNamespace(
+            id=self.lead_msg_id, sender_id=345, message="قیمت",
+            reply_to=SimpleNamespace(reply_to_msg_id=42, reply_to_peer_id=None),
+        )
+        get_sender = AsyncMock(return_value=SimpleNamespace(bot=False, first_name="مشتری"))
+        await poster._radar(self.group_id, msg, get_sender)
+        lead = await self.store.lead(self.group_id, self.lead_msg_id)
+        self.assertEqual(lead["ad_text_id"], ad)
+        self.assertEqual(lead["category"], "ad_reply")
+        await self.control.feed_callback(self.callback("ai"))
+        self.assertIn("توضیحات ابزار طراحی", self.endpoint.calls[-1][2]["messages"][0]["content"])
+
+        msg.id = 25
+        msg.reply_to.reply_to_peer_id = herald.tl_types.PeerChannel(9999)
+        await poster._radar(self.group_id, msg, get_sender)
+        self.assertIsNone(await self.store.lead(self.group_id, msg.id))
 
 
 if __name__ == "__main__":
