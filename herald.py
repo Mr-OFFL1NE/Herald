@@ -40,7 +40,7 @@ Layout
 
 from __future__ import annotations
 
-from telethon.errors.rpcbaseerrors import ForbiddenError
+from telethon.errors import PeerFloodError, RPCError
 import argparse
 import asyncio
 import gc
@@ -732,6 +732,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("accounts", "speed_mode", "TEXT DEFAULT 'auto'"),
     ("accounts", "speed_pct", "INTEGER DEFAULT 100"),
     ("accounts", "health_level", "INTEGER DEFAULT 0"),
+    ("accounts", "send_blocked_until", "REAL DEFAULT 0"),
     # every ad has a with-link version (body) and optionally a no-link one
     ("ad_texts", "body_nolink", "TEXT"),
     ("ad_texts", "sent_nolink", "INTEGER DEFAULT 0"),
@@ -1050,7 +1051,8 @@ class Store:
             "VALUES(?,?,?,?,?,?) "
             "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, "
             "username=excluded.username, members=excluded.members, left_at=NULL, "
-            "left_reason=NULL, enabled=1, account_id=excluded.account_id",
+            "left_reason=NULL, enabled=1, account_id=excluded.account_id "
+            "WHERE COALESCE(groups.blocked,0)=0",
             (chat_id, title, username, members, utcnow(), account_id),
         )
 
@@ -1097,6 +1099,29 @@ class Store:
             (utcnow(), reason, int(blocked), chat_id),
         )
 
+    async def record_group_kick(self, chat_id: int, account_id: int, reason: str) -> bool:
+        cur = await self.ex(
+            "UPDATE groups SET left_at=COALESCE(left_at,?), left_reason=?, enabled=0, blocked=1 "
+            "WHERE chat_id=? AND account_id=? AND COALESCE(blocked,0)=0",
+            (utcnow(), reason, chat_id, account_id),
+        )
+        return bool(cur.rowcount)
+
+    async def defer_group(self, chat_id: int, account_id: int, until: datetime) -> bool:
+        until_iso = until.isoformat(timespec="seconds")
+        cur = await self.ex(
+            "UPDATE groups SET muted_until=? WHERE chat_id=? AND account_id=? "
+            "AND left_at IS NULL AND (muted_until IS NULL OR muted_until<?)",
+            (until_iso, chat_id, account_id, until_iso),
+        )
+        return bool(cur.rowcount)
+
+    async def clear_permanent_mute(self, chat_id: int, account_id: int) -> None:
+        await self.ex(
+            "UPDATE groups SET muted_until=NULL WHERE chat_id=? AND account_id=? AND muted_until=?",
+            (chat_id, account_id, PERMANENT_MUTE.isoformat(timespec="seconds")),
+        )
+
     async def log_post(self, group_id: int, text_id: int, ok: bool, error: str = "",
                        with_link: bool = True, msg_id: int | None = None) -> None:
         await self.ex(
@@ -1106,7 +1131,7 @@ class Store:
         if ok:
             await self.ex(
                 "UPDATE groups SET last_post_at=?, posts_total=posts_total+1, fail_streak=0, "
-                "write_strikes=0, muted_until=NULL WHERE chat_id=?",
+                "write_strikes=0 WHERE chat_id=?",
                 (utcnow(), group_id),
             )
             column = "times_sent" if with_link else "sent_nolink"
@@ -1576,6 +1601,12 @@ class Store:
             tuple(fields[c] for c in cols) + (account_id,),
         )
 
+    async def hold_account_sends(self, account_id: int, until: float) -> None:
+        await self.ex(
+            "UPDATE accounts SET send_blocked_until=MAX(COALESCE(send_blocked_until,0),?) WHERE id=?",
+            (until, account_id),
+        )
+
     async def ensure_first_account(self, session: str) -> None:
         """The account that ran before multi-account support becomes account 1,
         and keeps every group it already had."""
@@ -2010,6 +2041,7 @@ async def pace_factor(store: Store, cfg: Config, st: "Settings") -> tuple[float,
 
 # A group that closed only voice messages: send the text, keep the group.
 VOICE_BLOCKED = {"ChatSendVoicesForbiddenError", "ChatSendMediaForbiddenError", "VoiceMessagesForbiddenError"}
+PERMANENT_MUTE = datetime.max.replace(tzinfo=timezone.utc)
 
 # What a removal costs in the health score. A flood wait is a softer warning,
 # PeerFlood (Telegram flagged the account for spam) a harder one.
@@ -2068,6 +2100,8 @@ def compute_speed(account: Any, posts: int, events: dict[str, int], st: "Setting
     # at least 40 posts in the denominator: 1 kick out of 2 posts is not "50%"
     sp.rate = 100 * sp.removals / max(posts, 40)
     share = sp.rate / max(1, st.get("kick_limit"))
+    if events.get("kick") or events.get("mute"):
+        share = max(share, HEALTH_LEVELS[0][0])
     for i, (limit, factor, _) in enumerate(HEALTH_LEVELS):
         if share < limit:
             sp.health = i
@@ -2248,7 +2282,8 @@ class Poster:
         self._ginfo: dict[int, tuple[str | None, str | None]] = {}
         self.speed = Speed()            # recomputed by Accounts.refresh_speed
         self._checks: set[asyncio.Task] = set()  # "is my post still there?" checks
-        self.limited_until = 0.0  # monotonic; Telegram spam-limited the whole account
+        self.limited_until = 0.0  # monotonic; applies to every send from this account
+        self._next_post_at = 0.0
         self._free_next = 0.0     # monotonic; spacing of automatic free-config answers
         self.on_event: Any = None       # Accounts.refresh_speed(account_id)
         self._watched: set[int] = set()
@@ -2264,16 +2299,21 @@ class Poster:
             except Exception:
                 log.warning("speed refresh failed", exc_info=True)
 
+    def set_speed(self, speed: Speed) -> None:
+        now = time.monotonic()
+        if speed.factor < self.speed.factor and self._next_post_at > now:
+            remaining = self._next_post_at - now
+            self._next_post_at = now + remaining * self.speed.factor / speed.factor
+        self.speed = speed
+
     async def may_own(self, chat_id: int) -> bool:
         """Every group belongs to exactly one of our accounts. Another account
         keeps a group it is already in, and a group that muted, banned or
         kicked one of our accounts is never joined by another one."""
         g = await self.store.group(chat_id)
-        if g is None or (g["account_id"] or 1) == self.account_id:
+        if g is None:
             return True
-        if g["blocked"]:
-            return False
-        return g["left_at"] is not None
+        return not g["blocked"] and ((g["account_id"] or 1) == self.account_id or g["left_at"] is not None)
 
     # -- discovery -------------------------------------------------------
 
@@ -2286,16 +2326,19 @@ class Poster:
                 continue
             if isinstance(e, Channel) and getattr(e, "broadcast", False):
                 continue
-            if not await self.may_own(full_chat_id(e)):
+            chat_id = full_chat_id(e)
+            if not await self.may_own(chat_id):
                 continue  # another of our accounts already covers this group
             await self.store.upsert_group(
-                full_chat_id(e),
+                chat_id,
                 getattr(e, "title", None),
                 getattr(e, "username", None),
                 int(getattr(e, "participants_count", 0) or 0),
                 account_id=self.account_id,
             )
-            seen.add(full_chat_id(e))
+            seen.add(chat_id)
+            if isinstance(e, Channel) and not e.min:
+                await self._apply_group_rights(chat_id, e.banned_rights, left=bool(e.left))
             count += 1
 
         # Groups we are no longer in - usually an old id left behind when a
@@ -2321,6 +2364,9 @@ class Poster:
         event objects, no network, no database."""
         try:
             kind = type(update).__name__
+            if kind in ("UpdateChannelParticipant", "UpdateChannel"):
+                await self._on_channel_update(update)
+                return
             if kind in ("UpdateNewChannelMessage", "UpdateNewMessage"):
                 msg = update.message
                 mtype = type(msg).__name__
@@ -2357,6 +2403,68 @@ class Poster:
         except Exception:
             log.exception("update handler failed")
 
+    async def _on_channel_update(self, update: Any) -> None:
+        chat_id = tg_utils.get_peer_id(tl_types.PeerChannel(update.channel_id))
+        if chat_id not in self._watched:
+            return
+        if isinstance(update, tl_types.UpdateChannelParticipant):
+            if update.user_id != self.me_id or update.actor_id == self.me_id:
+                return
+            participant = update.new_participant
+            if participant is None or isinstance(participant, tl_types.ChannelParticipantLeft):
+                await self._group_kicked(chat_id)
+            else:
+                await self._apply_group_rights(
+                    chat_id, getattr(participant, "banned_rights", None),
+                    left=bool(getattr(participant, "left", False)),
+                )
+            return
+        # Telethon attaches the channel entity bundled with UpdateChannel.
+        # Use that snapshot so a permissions update needs no extra API call.
+        entity = getattr(update, "_entities", {}).get(chat_id)
+        if isinstance(entity, tl_types.ChannelForbidden):
+            await self._group_kicked(chat_id)
+        elif isinstance(entity, Channel) and not entity.min:
+            await self._apply_group_rights(chat_id, entity.banned_rights, left=bool(entity.left))
+
+    async def _apply_group_rights(self, chat_id: int, rights: Any, left: bool = False) -> None:
+        if left or getattr(rights, "view_messages", False):
+            await self._group_kicked(chat_id)
+        elif getattr(rights, "send_messages", False) or getattr(rights, "send_plain", False):
+            until = self._mute_expiry(rights)
+            if until is None:
+                await self._group_muted(chat_id, PERMANENT_MUTE)
+            elif until > datetime.now(timezone.utc):
+                await self._group_muted(chat_id, until + timedelta(minutes=2))
+        else:
+            group = await self.store.group(chat_id)
+            if group and group["muted_until"] == PERMANENT_MUTE.isoformat(timespec="seconds"):
+                await self.store.clear_permanent_mute(chat_id, self.account_id)
+
+    @staticmethod
+    def _mute_expiry(rights: Any) -> datetime | None:
+        until = getattr(rights, "until_date", None)
+        if not isinstance(until, datetime):
+            return None
+        until = until if until.tzinfo else until.replace(tzinfo=timezone.utc)
+        return until if until.timestamp() > 0 else None
+
+    async def _group_kicked(self, chat_id: int, reason: str = "اخراج از گروه") -> None:
+        if not await self.store.record_group_kick(chat_id, self.account_id, reason):
+            return
+        self._watched.discard(chat_id)
+        self._ginfo.pop(chat_id, None)
+        await self._event("kick", chat_id)
+        group = await self.store.group(chat_id)
+        await self._say(f"🚪 «{group['title'] or chat_id}» — {reason}؛ ارسال به این گروه متوقف شد.")
+
+    async def _group_muted(self, chat_id: int, until: datetime) -> None:
+        if not await self.store.defer_group(chat_id, self.account_id, until):
+            return
+        await self._event("mute", chat_id)
+        group = await self.store.group(chat_id)
+        await self._say(f"🔇 دسترسی ارسال در «{group['title'] or chat_id}» محدود شد؛ ارسال متوقف شد.")
+
     async def _on_service(self, msg: Any) -> None:
         """We were added to / joined / removed from a group."""
         action = msg.action
@@ -2375,11 +2483,7 @@ class Poster:
                 log.debug("could not register new group", exc_info=True)
         elif name == "MessageActionChatDeleteUser" and action.user_id == me and msg.sender_id != me:
             if chat_id in self._watched:  # kicked
-                await self.store.mark_left(chat_id, "اخراج از گروه", blocked=True)
-                await self.refresh()
-                await self._event("kick", chat_id)
-                g = await self.store.group(chat_id)
-                await self._say(f"🚪 از «{g['title'] if g else chat_id}» اخراج شدیم")
+                await self._group_kicked(chat_id)
 
     async def on_new_chat(self, event) -> None:
         """Telethon ChatAction adapter (kept for tools and tests)."""
@@ -2501,7 +2605,7 @@ class Poster:
 
     async def _schedule_free_reply(self, chat_id: int, msg_id: int, text: str, first_name: str) -> None:
         g = await self.store.group(chat_id)
-        if g is None or self.paused or self.limited_until > time.monotonic():
+        if g is None or self.paused or await self.group_send_guard(chat_id):
             return
         if has_link(text) and not group_wants_link(g, self.st):
             await self.store.bump_stat("free_auto_nolink")  # a link here would be deleted, maybe muted
@@ -2521,7 +2625,7 @@ class Poster:
     async def _free_reply(self, chat_id: int, msg_id: int, body: str, delay: float) -> None:
         try:
             await asyncio.sleep(delay)
-            if not self.online or self.paused:
+            if not self.online or self.paused or await self.group_send_guard(chat_id):
                 return
             await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False)
             await self.store.log_reply(chat_id, msg_id, actor_id=0, actor_name="🤖 جواب خودکار", mode="g",
@@ -2529,19 +2633,34 @@ class Poster:
             await self.store.bump_stat("free_auto")
         except asyncio.CancelledError:
             raise
-        except UserBannedInChannelError:
-            await self._account_limited()
-        except Exception:
-            log.warning("automatic free reply failed", exc_info=True)
+        except Exception as e:
+            if not await self._account_send_error(e) and not await self.group_send_error(chat_id, e):
+                log.warning("automatic free reply failed", exc_info=True)
             await self.store.bump_stat("free_auto_failed")
 
     # -- posting ---------------------------------------------------------
+
+    def account_send_guard(self) -> str:
+        if self.limited_until > time.monotonic():
+            return "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
+        return ""
+
+    async def group_send_guard(self, chat_id: int) -> str:
+        group = await self.store.group(chat_id)
+        if (group is None or group["account_id"] != self.account_id or not group["enabled"]
+                or group["blocked"] or group["left_at"]):
+            return "ارسال به این گروه متوقف است."
+        if group["muted_until"] and group["muted_until"] > utcnow():
+            return "دسترسی ارسال در این گروه بسته است."
+        return self.account_send_guard()
 
     async def post_once(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool = True) -> tuple[bool, str]:
         body = text["body"] if with_link else nolink_body(text)
         if not body:
             return False, "no text for this group"
         chat_id = group["chat_id"]
+        if error := await self.group_send_guard(chat_id):
+            return False, error
         pct = self.st.get("voice_pct")
         voice = pick_voice() if pct and not group["no_voice"] and random.randint(1, 100) <= pct else None
         try:
@@ -2555,6 +2674,8 @@ class Poster:
                     # only voice is closed here: remember it and send the text instead
                     await self.store.set_group_fields(chat_id, no_voice=1)
             if sent is None:
+                if error := await self.group_send_guard(chat_id):
+                    return False, error
                 sent = await self.client.send_message(chat_id, body, link_preview=False)
                 link_used = with_link and has_link(body)
             msg_id = getattr(sent, "id", None)
@@ -2565,114 +2686,104 @@ class Poster:
             log.info("posted in %s", group["title"])
             return True, ""
 
-        except UserBannedInChannelError:
-            # Not this group: Telegram limited the whole ACCOUNT (spam). Leaving
-            # would throw away every group one by one, so pause the account.
-            await self.store.log_post(chat_id, text["id"], False, "UserBannedInChannel", with_link=with_link)
-            await self._account_limited()
-            return False, "account limited by Telegram"
-
-        except (ChatWriteForbiddenError, ChatAdminRequiredError, ForbiddenError) as e:
-            await self.store.log_post(chat_id, text["id"], False, type(e).__name__, with_link=with_link)
-            return False, await self._cannot_write(group, e)
-
-        except ChannelPrivateError:
-            reason = "اخراج یا حذف گروه"
-            await self.store.log_post(group["chat_id"], text["id"], False, "ChannelPrivate")
-            await self.store.mark_left(group["chat_id"], reason, blocked=True)
-            await self.refresh()
-            await self._say(f"🚪 از «{group['title']}» خارج شدیم — {reason}")
-            await self._event("kick", group["chat_id"])
-            return False, reason
-
-        except SlowModeWaitError as e:
-            await self.store.log_post(
-                group["chat_id"], text["id"], False, f"slowmode {e.seconds}s"
-            )
-            if e.seconds > 6 * 3600:
-                await self.leave(group["chat_id"], f"حالت آهسته {e.seconds//3600} ساعته")
-            return False, "slow mode"
-
-        except FloodWaitError as e:
-            log.warning("flood wait %ss", e.seconds)
-            await self.store.bump_stat("flood_waits")
-            await self._event("flood", group["chat_id"])
-            await self._say(f"⏳ تلگرام {e.seconds} ثانیه محدودیت گذاشت. صبر می‌کنم.")
-            await asyncio.sleep(e.seconds + 5)
-            return False, "flood wait"
-
         except Exception as e:  # noqa: BLE001
+            if await self._account_send_error(e):
+                reason = self.account_send_guard() or reply_error_text(e)
+            else:
+                reason = await self.group_send_error(chat_id, e)
+            if reason:
+                await self.store.log_post(chat_id, text["id"], False, type(e).__name__, with_link=with_link)
+                return False, reason
             log.exception("post failed in %s", group["chat_id"])
-            await self.store.log_post(group["chat_id"], text["id"], False, str(e)[:200])
+            await self.store.log_post(chat_id, text["id"], False, str(e)[:200], with_link=with_link)
             return False, str(e)[:80]
 
     # -- "I cannot write here" -------------------------------------------
 
     LIMIT_PAUSE = 6 * 3600
 
-    async def _account_limited(self) -> None:
-        if self.limited_until > time.monotonic():
-            return
-        self.limited_until = time.monotonic() + self.LIMIT_PAUSE
-        await self._event("peerflood")
-        await self._say(
-            "⛔️ تلگرام این اکانت را برای ارسال در گروه‌ها محدود کرده (اسپم). ارسالش ۶ ساعت متوقف شد "
-            "و از هیچ گروهی خارج نمی‌شود. وضعیت دقیق را در @SpamBot ببین."
-        )
+    async def _account_send_error(self, e: Exception) -> bool:
+        if isinstance(e, FloodWaitError):
+            seconds = e.seconds + 5
+            kind = "flood"
+            message = f"⏳ تلگرام {e.seconds} ثانیه محدودیت گذاشت؛ ارسال اکانت موقتاً متوقف شد."
+        elif (
+            isinstance(e, (PeerFloodError, UserBannedInChannelError))
+            or type(e).__name__ == "FrozenMethodInvalidError"
+            or (isinstance(e, RPCError) and e.message == "FROZEN_METHOD_INVALID")
+        ):
+            seconds = self.LIMIT_PAUSE
+            kind = "peerflood"
+            message = "⛔️ تلگرام ارسال این اکانت را محدود کرد. ارسال ۶ ساعت متوقف شد. وضعیت را در @SpamBot ببین."
+        else:
+            return False
+
+        now = time.monotonic()
+        if self.limited_until >= now + seconds - 1:
+            return True
+        self.limited_until = now + seconds
+        await self.store.hold_account_sends(self.account_id, time.time() + seconds)
+        if kind == "flood":
+            await self.store.bump_stat("flood_waits")
+        await self._event(kind)
+        await self._say(message)
+        return True
+
+    async def group_send_error(self, chat_id: int, e: Exception) -> str:
+        if isinstance(e, ChannelPrivateError):
+            reason = "عضویت یا دسترسی به گروه از دست رفت"
+            await self._group_kicked(chat_id, reason)
+            return reason
+        if isinstance(e, SlowModeWaitError):
+            await self.store.defer_group(
+                chat_id, self.account_id, datetime.now(timezone.utc) + timedelta(seconds=max(1, e.seconds)),
+            )
+            return reply_error_text(e)
+        if isinstance(e, (ChatWriteForbiddenError, ChatAdminRequiredError)) or type(e).__name__ in {
+            "ChatRestrictedError", "ChatSendPlainForbiddenError",
+        }:
+            return await self._cannot_write(chat_id)
+        return ""
 
     async def _write_block(self, chat_id: int) -> tuple[str, datetime | None]:
-        """Why can't we write? ('temp', until) / ('everyone', None) / ('perm', None) / ('unknown', None)"""
+        """Read Telegram's current send permissions for the group."""
         try:
-            entity = await self.client.get_entity(chat_id)  # fresh from Telegram, includes our restriction
+            entity = await asyncio.wait_for(self.client.get_entity(chat_id), timeout=5)
+        except ChannelPrivateError:
+            return "kick", None
         except Exception:
             return "unknown", None
         everyone = getattr(entity, "default_banned_rights", None)
-        if everyone is not None and getattr(everyone, "send_messages", False):
-            return "everyone", None  # only admins can write in this group
         mine = getattr(entity, "banned_rights", None)
-        if mine is not None and (getattr(mine, "send_messages", False) or getattr(mine, "send_plain", False)):
-            until = getattr(mine, "until_date", None)
-            if isinstance(until, datetime):
-                if until.tzinfo is None:
-                    until = until.replace(tzinfo=timezone.utc)
-                if until - datetime.now(timezone.utc) < timedelta(days=7):
-                    return "temp", until
-            return "perm", None
+        if getattr(entity, "left", False) or getattr(mine, "view_messages", False):
+            return "kick", None
+        if getattr(mine, "send_messages", False) or getattr(mine, "send_plain", False):
+            until = self._mute_expiry(mine)
+            if until is None:
+                return "perm", None
+            if until > datetime.now(timezone.utc):
+                return "temp", until
+        if getattr(everyone, "send_messages", False) or getattr(everyone, "send_plain", False):
+            return "everyone", None
         return "unknown", None
 
-    async def _cannot_write(self, group: Any, e: Exception) -> str:
-        """A temporary restriction (new members muted for a while, "join our
-        channel first" bots) must not cost us the group. Leave only when it is
-        permanent and still there a day later."""
-        chat_id = group["chat_id"]
+    async def _cannot_write(self, chat_id: int) -> str:
+        """Pause sends immediately while checking the group's restriction."""
         now = datetime.now(timezone.utc)
-        recent = False  # were we restricted right after posting? then it was a reaction to our ad
-        if group["last_post_at"]:
-            try:
-                last = datetime.fromisoformat(group["last_post_at"])
-                recent = now - (last if last.tzinfo else last.replace(tzinfo=timezone.utc)) < timedelta(hours=3)
-            except ValueError:
-                pass
+        # Block concurrent sends while the permissions query is in flight.
+        await self.store.defer_group(chat_id, self.account_id, now + timedelta(seconds=30))
         kind, until = await self._write_block(chat_id)
+        if kind == "kick":
+            await self._group_kicked(chat_id)
+            return "عضویت یا دسترسی به گروه از دست رفت"
         if kind == "temp":
-            await self.store.set_group_fields(chat_id, muted_until=(until + timedelta(minutes=2)).isoformat(timespec="seconds"))
-            if recent:
-                await self._event("mute", chat_id)
-            return "محدودیت موقت؛ بعد از پایانش دوباره امتحان می‌شود"
+            await self._group_muted(chat_id, until + timedelta(minutes=2))
+            return "دسترسی ارسال در این گروه موقتاً بسته است."
         if kind == "everyone":
             await self.leave(chat_id, "فقط ادمین‌ها می‌توانند بنویسند", blocked=True)
             return "فقط ادمین‌ها می‌نویسند"
-        strikes = (group["write_strikes"] or 0) + 1
-        if strikes >= 2:
-            await self.leave(chat_id, "سکوت/محدودیت دائمی", blocked=True)
-            return "سکوت دائمی؛ خارج شدیم"
-        await self.store.set_group_fields(
-            chat_id, write_strikes=strikes,
-            muted_until=(now + timedelta(hours=24)).isoformat(timespec="seconds"),
-        )
-        if recent:
-            await self._event("mute", chat_id)
-        return "اجازه نوشتن نداریم؛ فردا یک بار دیگر امتحان می‌شود"
+        await self._group_muted(chat_id, PERMANENT_MUTE if kind == "perm" else now + timedelta(hours=24))
+        return "دسترسی ارسال در این گروه بسته است."
 
     CHECK_AFTER = 90  # seconds; anti-link bots delete within a few seconds
 
@@ -2735,12 +2846,12 @@ class Poster:
         await self.store.set_link_status(chat_id, verdict, note)
 
     async def leave(self, chat_id: int, reason: str, blocked: bool = False, quiet: bool = False) -> None:
+        await self.store.mark_left(chat_id, reason, blocked=blocked)
+        await self.refresh()
         try:
             await self.client.delete_dialog(chat_id)
         except Exception:
             log.debug("leave failed", exc_info=True)
-        await self.store.mark_left(chat_id, reason, blocked=blocked)
-        await self.refresh()
         await self.store.bump_stat("left_groups")
         if quiet:
             return
@@ -2771,8 +2882,10 @@ class Poster:
                 if self.st.in_quiet_hours():
                     await asyncio.sleep(600)
                     continue
-                if self.limited_until > time.monotonic():
-                    await asyncio.sleep(600)
+                now = time.monotonic()
+                wait = max(self.limited_until, self._next_post_at) - now
+                if wait > 0:
+                    await asyncio.sleep(min(wait, 600))
                     continue
 
                 if await pick_text(self.store) is None:
@@ -2796,7 +2909,7 @@ class Poster:
             except Exception:
                 log.exception("posting loop error")
 
-            await asyncio.sleep(await self.next_gap())
+            self._next_post_at = time.monotonic() + await self.next_gap()
 
     async def gap_range(self) -> tuple[int, int]:
         """Seconds between two posts of this account: the settings, shorter in
@@ -2822,6 +2935,8 @@ class Poster:
         return "duplicate", f"↪️ «{owner['label'] if owner else 'اکانت دیگر'}» از قبل در این گروه است"
 
     async def _do_join(self, job: sqlite3.Row) -> None:
+        if self.account_send_guard():
+            return
         link = job["link"]
         acc = self.account_id
         # Private invite links (t.me/+hash or /joinchat/hash) need a different
@@ -3022,6 +3137,8 @@ class Poster:
             await asyncio.sleep(6 * 3600)
 
     async def _prune_round(self) -> None:
+        if self.account_send_guard():
+            return
         if not self.st.get("auto_leave"):
             await self.store.clear_prunes(self.account_id)
             return
@@ -3130,7 +3247,8 @@ class Accounts:
             # sequential_updates: one update at a time instead of a task per
             # update - bursts in busy groups no longer pile up in memory
             lambda session: TelegramClient(
-                session, cfg.api_id, cfg.api_hash, entity_cache_limit=400, sequential_updates=True
+                session, cfg.api_id, cfg.api_hash, entity_cache_limit=400,
+                sequential_updates=True, flood_sleep_threshold=0,
             )
         )
 
@@ -3216,6 +3334,10 @@ class Accounts:
             phone=getattr(me, "phone", None) or row["phone"],
         )
         poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
+        remaining = (row["send_blocked_until"] or 0) - time.time()
+        if remaining > 0:
+            poster.limited_until = time.monotonic() + remaining
+        client.flood_sleep_threshold = 0  # let the application see send rate limits immediately
         self.own_ids.add(me.id)
         poster.own_ids = self.own_ids
         poster.enabled = bool(row["enabled"])
@@ -3237,9 +3359,11 @@ class Accounts:
             await self.on_dm(SimpleNamespace(message=SimpleNamespace(message=text), get_sender=get_sender), _account_id)
 
         poster.on_private = on_private
+        await poster.refresh()
         client.add_event_handler(poster.on_raw, events.Raw(types=[
             tl_types.UpdateNewChannelMessage, tl_types.UpdateNewMessage,
             tl_types.UpdateShortMessage, tl_types.UpdateShortChatMessage,
+            tl_types.UpdateChannel, tl_types.UpdateChannelParticipant,
         ]))
         try:
             await poster.sync_dialogs()
@@ -3302,7 +3426,8 @@ class Accounts:
             return None
         posts, events = await self.store.account_health_inputs(account_id)
         sp = compute_speed(row, posts, events, self.st)
-        before, poster.speed = poster.speed, sp
+        before = poster.speed
+        poster.set_speed(sp)
         if not notify:
             return sp
         label = row["label"]
@@ -3613,22 +3738,30 @@ class Accounts:
         poster = self.poster(lead["account_id"])
         if poster is None or not poster.online:
             return "اکانتی که این پیام را دیده الان وصل نیست."
+        if error := poster.account_send_guard():
+            return error
         client = poster.client
         try:
             if mode == "p":
                 peer = await self._resolve_sender(client, lead)
+                if error := poster.account_send_guard():
+                    return error
                 await client.send_message(peer, text, link_preview=False)
                 # if they answer, the conversation shows up in the DM bridge
                 await self.store.touch_dm(lead["sender_id"], lead["sender_username"], lead["sender_name"])
                 await self.store.bump_stat("dm_out")
             else:
+                if error := await poster.group_send_guard(lead["group_id"]):
+                    return error
                 await client.send_message(lead["group_id"], text, reply_to=lead["msg_id"], link_preview=False)
             await self.store.bump_stat("lead_replies")
             return None
         except Exception as e:  # noqa: BLE001
             log.warning("lead reply failed: %s", type(e).__name__, exc_info=True)
-            if type(e).__name__ == "PeerFloodError":
-                await poster._event("peerflood")  # Telegram flagged it for spam: brake hard
+            if await poster._account_send_error(e):
+                return poster.account_send_guard() or reply_error_text(e)
+            if mode != "p" and (error := await poster.group_send_error(lead["group_id"], e)):
+                return error
             return reply_error_text(e)
 
 
@@ -4013,7 +4146,7 @@ class Control:
             kicks = f" · 🛑 {fa(x['kicks'])}" if x.get("kicks") else ""
             lines.append(f"{icon} {label} — ⚡️{fa(sp.pct)}٪{extra} · {fa(groups)} گروه · {fa(x.get('posts', 0))} ارسال{kicks}")
             if poster.limited_until > time.monotonic():
-                warnings.append(f"{label} از طرف تلگرام محدود شده (اسپم)")
+                warnings.append(f"ارسال {label} به‌خاطر محدودیت تلگرام متوقف است")
             elif sp.health >= 2:
                 warnings.append(f"{label} اخراج زیاد دارد ({sp.health_name})")
         ranked, _ = await self.best_texts()
@@ -4179,15 +4312,19 @@ class Control:
         if poster is None or not poster.online:
             await m.reply("❌ اکانتی که این پیام را گرفته الان وصل نیست.")
             return
+        if error := poster.account_send_guard():
+            await m.reply(error)
+            return
 
         try:
             await poster.client.send_message(user_id, m.text or "")
             await self.store.bump_stat("dm_out")
             await m.reply("✅ فرستاده شد")
-        except FloodWaitError as e:
-            await m.reply(f"⏳ محدودیت {e.seconds} ثانیه‌ای — بعداً امتحان کن")
         except Exception as e:  # noqa: BLE001
-            await m.reply(f"❌ نرسید: {str(e)[:120]}")
+            if await poster._account_send_error(e):
+                await m.reply(poster.account_send_guard() or reply_error_text(e))
+            else:
+                await m.reply(f"❌ نرسید: {str(e)[:120]}")
 
     # -- commands --------------------------------------------------------
 
@@ -4915,9 +5052,9 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 پیام‌های کد و رمز فوراً پاک می‌شوند.
 
 <b>🌱 گرم‌کردن:</b> اکانت جدید از ۲۰٪ سرعت شروع می‌کند و طی ۱۴ روز به ۱۰۰٪ می‌رسد. اگر اکانت قدیمی است، «⏭ پایان گرم‌کردن» را بزن.
-<b>🛑 ترمز خودکار:</b> اگر اکانتی در ۲۴ ساعت اخیر زیاد اخراج یا سکوت شود، سرعتش به ۷۵، ۵۰ یا ۲۵ درصد کم می‌شود. در حالت بحرانی عضو گروه جدید هم نمی‌شود. وقتی وضع بهتر شد، خودش برمی‌گردد و در هر دو حالت خبرت می‌کند.
+<b>🛑 ترمز خودکار:</b> با اولین اخراج یا محدودیت گروه، سرعت اکانت در حالت خودکار به ۷۵٪ یا کمتر می‌رسد. اخراج یا محدودیت‌های بیشتر در ۲۴ ساعت اخیر ممکن است سرعت را به ۵۰ یا ۲۵٪ برساند. در حالت بحرانی عضویت در گروه جدید متوقف می‌شود.
 <b>✋ سرعت دستی:</b> از ۱۰٪ تا ۱۵۰٪. در حالت دستی ترمز خودکار عمل نمی‌کند، ولی هشدار می‌دهد.
-<b>⛔️ محدودیت اسپم تلگرام:</b> ارسال آن اکانت ۶ ساعت متوقف می‌شود و از گروه‌ها خارج نمی‌شود. وضعیت را در ربات @SpamBot با همان اکانت ببین.
+<b>⛔️ محدودیت ارسال تلگرام:</b> ارسال آن اکانت ۶ ساعت متوقف می‌شود. برای FloodWait تا پایان زمان تعیین‌شده از طرف تلگرام صبر می‌کند. وضعیت محدودیت حساب را در @SpamBot ببین.
 <b>🗑 حذف اکانت:</b> Herald از آن اکانت خارج می‌شود. خود اکانت در گروه‌ها می‌ماند."""),
 
     ("leads", "🔎 سرنخ‌ها", """🔎 <b>سرنخ‌ها (مشتری‌های احتمالی)</b>
@@ -5014,8 +5151,8 @@ systemctl start herald</pre>
 <b>اکانت 🔴 است</b>
 خودش دوباره وصل می‌شود. اگر نشد، «🔄 اتصال دوباره» را بزن. اگر 🔑 بود، اکانت را حذف و دوباره اضافه کن.
 
-<b>«⛔️ محدود شده (اسپم)»</b>
-وضعیت را در @SpamBot با همان اکانت ببین. سرعت آن اکانت را دستی کم کن.
+<b>«⛔️ محدودیت ارسال تلگرام»</b>
+برای بررسی محدودیت حساب با همان اکانت به @SpamBot پیام بده.
 
 <b>سرنخی نمی‌آید</b>
 «🔎 پایش سرنخ» گروه‌ها روشن است؟ با 🧪 تست رادار امتحان کن.
@@ -5097,7 +5234,7 @@ class Panel:
         "lead_cooldown_h": "از هر نفر حداکثر یک سرنخ در این بازه گزارش می‌شود. صفر یعنی بدون محدودیت.",
         "warmup_days": "اکانت تازه‌اضافه‌شده در این مدت از سرعت روز اول به‌تدریج به ۱۰۰٪ می‌رسد (ارسال و عضویت). صفر = بدون گرم‌کردن.",
         "warmup_start": "سرعت اکانت جدید در روز اول، نسبت به تنظیمات عادی.",
-        "auto_brake": "اگر اکانتی زیاد اخراج یا محدود شود، سرعتش خودکار کم می‌شود و با بهتر شدن وضع برمی‌گردد.",
+        "auto_brake": "با اولین اخراج یا محدودیت گروه، سرعت اکانت در حالت خودکار کم می‌شود و با بهتر شدن وضع برمی‌گردد.",
         "kick_limit": "اخراج و محدودیت در هر ۱۰۰ ارسال (۲۴ ساعت اخیر). نصف این عدد = زیر نظر، بیشتر = ترمز ۷۵٪، ۵۰٪ یا ۲۵٪.",
         "link_probe": "گروهی که هنوز معلوم نیست لینک را قبول می‌کند یا نه: روشن = اول نسخه با لینک فرستاده و بعد چک می‌شود پاک شد یا نه؛ خاموش = تا معلوم شدن، بدون لینک.",
         "free_reply": "به کسی که در گروه کانفیگ یا فیلترشکن رایگان می‌خواهد، از همان اکانت روی پیامش با متن خودت جواب داده شود.",
@@ -5919,7 +6056,9 @@ class Panel:
                 "اولین ارسال با لینک امتحان می‌شود" if self.st.get("link_probe") else "فعلاً بدون لینک"))
         if g["deleted_posts"]:
             lines.append(f"🗑 پیام‌های پاک‌شده‌ی ما در این گروه: {fa(g['deleted_posts'])}")
-        if g["muted_until"] and g["muted_until"] > utcnow():
+        if g["muted_until"] == PERMANENT_MUTE.isoformat(timespec="seconds"):
+            lines.append("🔇 اجازه نوشتن نداریم؛ منتظر رفع محدودیت گروه هستیم.")
+        elif g["muted_until"] and g["muted_until"] > utcnow():
             lines.append(f"🔇 فعلاً اجازه نوشتن نداریم؛ دوباره امتحان می‌شود ({_until(g['muted_until'])})")
         if g["no_voice"]:
             lines.append("🎤 ویس در این گروه بسته است؛ فقط متن فرستاده می‌شود")
