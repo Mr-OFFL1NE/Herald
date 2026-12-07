@@ -1,3 +1,4 @@
+import asyncio
 import json
 import threading
 import unittest
@@ -342,6 +343,84 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.matching_lead_businesses("cqq دارید?"), [])
         await self.store.disable_lead_ai_business(business["id"])
         self.assertEqual(self.store.matching_lead_businesses("c++ دارید?"), [])
+
+    async def enable_auto_review(self):
+        self.cfg.control_chat_id = 1
+        self.bot.send_message.return_value = SimpleNamespace(message_id=self.preview_id)
+        await self.store.set("lead_ai_url", self.model_url())
+        await self.settings.set("lead_ai", 1)
+        await self.settings.set("lead_ai_auto", 1)
+
+    async def queued_review(self):
+        return (await self.store.q("SELECT * FROM ai_reply_reviews WHERE state='queued' ORDER BY id"))[0]
+
+    def review_callback(self, action, review_id, *, user_id=1, chat_id=1, message_id=91):
+        return SimpleNamespace(
+            data=f"ar:{action}:{review_id}", from_user=SimpleNamespace(id=user_id, first_name="Admin", last_name=""),
+            message=SimpleNamespace(chat=SimpleNamespace(id=chat_id, type="private"), message_id=message_id),
+            answer=AsyncMock(),
+        )
+
+    async def test_automatic_draft_survives_restart_and_requires_authorized_approval(self):
+        await self.enable_auto_review()
+        await self.store.update_lead(self.group_id, self.lead_msg_id, report_msg_id=self.report_id)
+        await self.store.mark_lead_reported(self.group_id, self.lead_msg_id, queue_ai=True)
+        await self.store.mark_lead_reported(self.group_id, self.lead_msg_id, queue_ai=True)
+        review = await self.queued_review()
+        await self.control.make_queued_ai_review(review)
+        self.assertIn(self.reply, self.bot.send_message.await_args.args[1])
+        self.mgr.send_reply.assert_not_called()
+        restored = herald.Control(self.bot, self.store, self.cfg, self.mgr)
+        await restored.feed_callback(self.review_callback("send", review["id"], user_id=2))
+        await restored.feed_callback(self.review_callback("send", review["id"], message_id=99))
+        self.mgr.send_reply.assert_not_called()
+        await asyncio.gather(*(restored.feed_callback(self.review_callback("send", review["id"])) for _ in range(2)))
+        self.assertEqual(self.mgr.send_reply.await_count, 1)
+        saved, = await self.store.q("SELECT draft, state, feedback, reviewer_id FROM ai_reply_reviews")
+        self.assertEqual(tuple(saved), (self.reply, "sent", "approved", 1))
+
+    async def test_negative_feedback_is_saved_and_reused_without_sharing_text(self):
+        await self.enable_auto_review()
+        await self.store.update_lead(self.group_id, self.lead_msg_id, report_msg_id=self.report_id)
+        await self.store.mark_lead_reported(self.group_id, self.lead_msg_id, queue_ai=True)
+        self.endpoint.completion = (200, "متن نامناسب شامل https://example.invalid/private")
+        review = await self.queued_review()
+        await self.control.make_queued_ai_review(review)
+        markup = self.bot.send_message.await_args.kwargs["reply_markup"]
+        self.assertEqual([b.text for row in markup.inline_keyboard for b in row], ["👎 نامناسب"])
+        await self.control.feed_callback(self.review_callback("send", review["id"]))
+        await self.control.feed_callback(self.review_callback("reject", review["id"]))
+        reason = self.review_callback("reason", review["id"])
+        reason.data += ":fact"
+        await self.control.feed_callback(reason)
+        self.mgr.send_reply.assert_not_called()
+        saved, = await self.store.q("SELECT draft, state, feedback FROM ai_reply_reviews")
+        self.assertEqual(tuple(saved), (self.endpoint.completion[1], "rejected", "fact"))
+        other = dict(review, sender_id=999)
+        guidance, examples = await self.control.ai_review_context(other, "general")
+        self.assertIn("واقعیت‌های تأییدشده", guidance)
+        self.assertEqual(examples, "")
+        _, examples = await self.control.ai_review_context(review, "general")
+        self.assertIn("پیش‌نویس ردشده", examples)
+
+    async def test_new_private_message_invalidates_an_older_draft(self):
+        await self.enable_auto_review()
+        sender = SimpleNamespace(id=123, username="customer")
+        client = SimpleNamespace(get_messages=AsyncMock(return_value=[]), send_message=AsyncMock())
+        self.mgr.posters[2] = SimpleNamespace(online=True, client=client, account_send_guard=lambda: None)
+        await self.store.record_ai_dm(2, 20, sender, "مشتری", "سلام", queue_ai=True)
+        first = await self.queued_review()
+        await self.control.make_queued_ai_review(first)
+        await self.store.record_ai_dm(2, 21, sender, "مشتری", "قیمت چقدره؟", queue_ai=True)
+        await self.control.feed_callback(self.review_callback("send", first["id"]))
+        client.send_message.assert_not_called()
+        second = await self.queued_review()
+        await self.control.make_queued_ai_review(second)
+        client.get_messages.return_value = [SimpleNamespace(id=21, out=False, message="قیمت چقدره؟")]
+        await self.control.feed_callback(self.review_callback("send", second["id"]))
+        client.send_message.assert_awaited_once_with(123, self.reply, reply_to=21, parse_mode=None, link_preview=False)
+        states = await self.store.q("SELECT state FROM ai_reply_reviews ORDER BY id")
+        self.assertEqual([r["state"] for r in states], ["obsolete", "sent"])
 
 
 if __name__ == "__main__":
