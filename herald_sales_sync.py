@@ -68,6 +68,43 @@ def trial_from_bot() -> dict[str, int]:
     return {"gb": mb // 1024, "hours": hours}
 
 
+def custom_from_bot() -> dict | None:
+    # Run the same quote as the signed Raven Mini App, inside its installed code.
+    # Only public totals and the selectable integer range leave the container.
+    script = """
+import asyncio
+import json
+from bot.keyboards import main_menu_kb
+from bot.services import pricing
+from config.settings import settings
+from database.engine import AsyncSessionLocal
+from database.tenant_ctx import tenant_context
+
+async def main():
+    if not settings.WEBHOOK_BASE:
+        return None
+    async with tenant_context(None):
+        button = next((b.text.split(' ', 1)[-1] for row in main_menu_kb().inline_keyboard for b in row if b.web_app), None)
+        if not button:
+            return None
+        async with AsyncSessionLocal() as session:
+            rules = await pricing.load_rules(session)
+            low, high, max_gb = (int(rules[k]) for k in ('min_days','max_days','max_volume_gb'))
+            if not (1 <= low <= high <= 365 and 1 <= max_gb <= 500):
+                raise ValueError('Unsupported Raven slider range')
+            amounts = []
+            for days in range(low, high+1):
+                row = [await pricing.quote(session, gb, days) for gb in range(1, max_gb+1)]
+                amounts.append([q['price'] if q['ok'] else None for q in row])
+            return dict(button=button, min_days=low, max_days=high, max_gb=max_gb, prices=amounts)
+
+print(json.dumps(asyncio.run(main()), ensure_ascii=False))
+"""
+    result = subprocess.run(["docker", "exec", "-i", "rebecca_bot", "python", "-"], input=script,
+                            capture_output=True, check=True, text=True, timeout=30)
+    return json.loads(result.stdout)
+
+
 def save_catalog(path: Path, data: dict) -> None:
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
         temp = Path(file.name)
@@ -87,7 +124,7 @@ def enrolled_buyers(db: sqlite3.Connection) -> list[sqlite3.Row]:
             SELECT id, sender_id, reviewed_at,
                 ROW_NUMBER() OVER (PARTITION BY sender_id ORDER BY reviewed_at, id) AS sequence
             FROM ai_reply_reviews
-            WHERE state='sent' AND sales_topic IN ('interest','price','objection','buy','value','trial')
+            WHERE state='sent' AND sales_topic IN ('interest','price','objection','buy','value','trial','budget','lowest','compare','ping')
                 AND reviewed_at IS NOT NULL AND sender_id > 0
         ) WHERE sequence=1
     """).fetchall()
@@ -221,13 +258,13 @@ def first_reseller_sales(buyers: list[int]) -> list[dict]:
 
 
 def sync_funnel(db: sqlite3.Connection, jarvis_db: Path | None) -> tuple[int | None, int]:
-    from herald_sales import RESELLER_TOPICS
+    from herald_sales import RESELLER_TOPICS, SUPPLIER_TOPICS
 
     deliveries = None
     if jarvis_db is not None:
         leads = sent_reviews(db, ("free", "proxy"))
         deliveries = store_first_events(db, "jarvis_config", leads, first_jarvis_deliveries(jarvis_db, list(leads)))
-    leads = sent_reviews(db, tuple(sorted(RESELLER_TOPICS)))
+    leads = sent_reviews(db, tuple(sorted(RESELLER_TOPICS | SUPPLIER_TOPICS)))
     sales = store_first_events(db, "reseller_sale", leads, first_reseller_sales(list(leads)))
     return deliveries, sales
 
@@ -248,7 +285,12 @@ def main() -> None:
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     data = active_catalog()
     trial = trial_from_bot() if data.pop("trial_enabled") else None
-    save_catalog(args.catalog, dict(data, checked_at=now, trial=trial, paid_bot=args.paid_bot,
+    try:
+        custom = custom_from_bot()
+    except (subprocess.SubprocessError, ValueError, OSError) as exc:
+        print(f"Raven custom quotes unavailable: {type(exc).__name__}")
+        custom = None
+    save_catalog(args.catalog, dict(data, checked_at=now, trial=trial, custom=custom, paid_bot=args.paid_bot,
                                    free_bot=args.free_bot, channel=args.channel))
     if args.catalog_only:
         print(f"Raven catalog synced: {len(data['plans'])} plans")
