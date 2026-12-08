@@ -4653,6 +4653,11 @@ class LeadAI:
 
     async def rewrite_vpn_copy(self, body: str, profile: str, examples: list[str], feedback: str) -> tuple[str, str]:
         protected, facts = herald_sales.lock_reply_facts(body)
+        # A leading price sentence stays in place. The model only edits the invitation after it.
+        first, _, tail = protected.partition(" ")
+        prefix = ""
+        if tail and first in facts and re.search(r"\d", facts[first]):
+            prefix, protected = first + " ", tail
         try:
             url, model, key = await self._connection()
             model = await asyncio.to_thread(self._model_id, url, model, key)
@@ -4672,7 +4677,7 @@ class LeadAI:
                 content = await asyncio.to_thread(self._completion, url, model, key, system, payload,
                                                   max_tokens=260, response_schema=schema)
             reply = json.loads(content)["reply"]
-            rewritten = herald_sales.restore_reply_facts(reply, facts)
+            rewritten = herald_sales.restore_reply_facts(prefix + reply, facts)
             if rewritten and len(rewritten) <= self.MAX_REPLY_LENGTH:
                 return model, rewritten
         except (LeadAIError, ValueError, KeyError, TypeError, AttributeError):
