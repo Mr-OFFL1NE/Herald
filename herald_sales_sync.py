@@ -269,6 +269,106 @@ def sync_funnel(db: sqlite3.Connection, jarvis_db: Path | None) -> tuple[int | N
     return deliveries, sales
 
 
+def as_utc(value: str) -> datetime:
+    stamp = datetime.fromisoformat(value)
+    return stamp.astimezone(timezone.utc) if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def referral_times(db: sqlite3.Connection, handles: dict[str, str], observed: datetime) -> dict:
+    patterns = {}
+    for bot, label in (("raven", "ریون"), ("jarvis", "جارویس")):
+        handle = re.escape(handles[bot])
+        patterns[bot] = re.compile(rf"(?<!\w){handle}(?!\w)|(?:توی|داخل|از|به|ربات|بات)\s+«?{label}(?!\w)", re.I)
+    leads: dict[str, dict[int, set[datetime]]] = {name: {} for name in handles}
+    # Group approvals appear in both ledgers. Repeated replies and sends from
+    # different accounts are reduced to one recipient for each destination.
+    for recipient, body, sent_at in db.execute("""
+        SELECT sender_id,COALESCE(sent_body,draft),reviewed_at FROM ai_reply_reviews
+        WHERE state='sent' AND sender_id>0 AND reviewed_at IS NOT NULL
+        UNION ALL
+        SELECT l.sender_id,r.body,r.created_at FROM lead_replies r JOIN vpn_leads l
+          ON l.group_id=r.group_id AND l.msg_id=r.msg_id
+        WHERE r.ok=1 AND l.sender_id>0
+    """):
+        if not body or not sent_at:
+            continue
+        try:
+            sent = as_utc(sent_at)
+        except (ValueError, TypeError):
+            continue
+        if sent > observed:
+            continue
+        for bot, token in patterns.items():
+            if token.search(body):
+                leads[bot].setdefault(recipient, set()).add(sent)
+    return leads
+
+
+def raven_registrations(buyers: list[int]) -> list[tuple[int, str]]:
+    entries = []
+    for offset in range(0, len(buyers), 300):
+        ids = ",".join(str(int(buyer)) for buyer in buyers[offset:offset + 300])
+        entries.extend(postgres(f"""
+            SELECT COALESCE(json_agg(json_build_array(telegram_id, joined_at)), '[]'::json)
+            FROM (SELECT telegram_id,MIN(joined_at) AS joined_at FROM public.users
+                WHERE tenant_id IS NULL AND joined_at IS NOT NULL AND telegram_id IN ({ids}) GROUP BY telegram_id) reg
+        """))
+    return entries
+
+
+def jarvis_registrations(path: Path, buyers: list[int]) -> list[tuple[int, str]]:
+    entries = []
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as jarvis:
+        for offset in range(0, len(buyers), 300):
+            batch = buyers[offset:offset + 300]
+            keys = ",".join("?" for _ in batch)
+            entries.extend(jarvis.execute(f"""
+                SELECT telegram_id,created_at FROM users WHERE created_at IS NOT NULL AND telegram_id IN ({keys})
+            """, batch))
+    return entries
+
+
+def save_acquisitions(db: sqlite3.Connection, destination: str, referrals: dict[int, set[datetime]],
+                      registrations: list[tuple[int, str]], observed: datetime) -> int:
+    first_joins: dict[int, datetime] = {}
+    for buyer, timestamp in registrations:
+        try:
+            joined = as_utc(timestamp)
+        except (ValueError, TypeError):
+            continue
+        if joined <= observed and (buyer not in first_joins or joined < first_joins[buyer]):
+            first_joins[buyer] = joined
+    result = []
+    for buyer, sends in referrals.items():
+        joined = first_joins.get(buyer)
+        referral = max((sent for sent in sends if joined and sent <= joined <= sent + timedelta(days=WINDOW_DAYS)), default=None)
+        result.append((destination, buyer, min(sends).isoformat(), referral.isoformat() if referral else None,
+                       joined.isoformat() if referral else None))
+    with db:
+        db.execute("DELETE FROM ai_vpn_acquisitions WHERE destination=?", (destination,))
+        db.executemany("INSERT INTO ai_vpn_acquisitions VALUES (?,?,?,?,?)", result)
+        db.execute("INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   (f"vpn_acquisition_sync:{destination}", observed.isoformat()))
+    return sum(row[-1] is not None for row in result)
+
+
+def sync_acquisition(db: sqlite3.Connection, paid_bot: str, free_bot: str, jarvis_db: Path | None,
+                     observed_at: str) -> dict[str, int]:
+    observed = as_utc(observed_at)
+    referrals = referral_times(db, {"raven": paid_bot, "jarvis": free_bot}, observed)
+    sources = {"raven": raven_registrations}
+    if jarvis_db is not None:
+        sources["jarvis"] = lambda buyers: jarvis_registrations(jarvis_db, buyers)
+    counts = {}
+    for bot, registrations in sources.items():
+        try:
+            leads = referrals[bot]
+            counts[bot] = save_acquisitions(db, bot, leads, registrations(list(leads)), observed)
+        except (sqlite3.Error, subprocess.SubprocessError, OSError, ValueError) as exc:
+            print(f"Acquisition sync unavailable for {bot}: {type(exc).__name__}")
+    return counts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--catalog", type=Path, required=True)
@@ -298,9 +398,12 @@ def main() -> None:
     with closing(sqlite3.connect(f"{args.herald_db.resolve().as_uri()}?mode=rw", uri=True, timeout=10)) as db:
         db.row_factory = sqlite3.Row
         enrolled, paid = sync_outcomes(db, now)
-        deliveries, reseller_sales = sync_funnel(db, args.jarvis_db if args.jarvis_db.is_file() else None)
+        jarvis_db = args.jarvis_db if args.jarvis_db.is_file() else None
+        deliveries, reseller_sales = sync_funnel(db, jarvis_db)
+        acquisitions = sync_acquisition(db, args.paid_bot, args.free_bot, jarvis_db, now)
     print(f"Raven catalog synced: {len(data['plans'])} plans; eligible first replies: {enrolled}; verified purchases: {paid}; "
           f"Jarvis first downloads: {deliveries}; first reseller sales: {reseller_sales}")
+    print(f"New registrations matched to Herald replies: {acquisitions}")
 
 
 if __name__ == "__main__":
