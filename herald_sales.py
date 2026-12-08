@@ -14,21 +14,42 @@ from typing import Any
 
 WINDOW_DAYS = 7
 MIN_PER_APPROACH = 20
+MAX_TURNS = 6
+DM_THREAD_HOURS = 48
 PLAYBOOK_PATH = Path(__file__).with_name("herald_sales_playbook.json")
 HANDLE = re.compile(r"[A-Za-z][A-Za-z0-9_]{4,31}\Z")
 BUYING = re.compile(r"خرید|بخر|بفروش|فروشند|اشتراک|(?:^|\s)پلن|قیمت|چند\s*(?:تومن|تومان|گیگ)|چنده|(?:^|\s)گیگ(?:\s|$)")
-REQUEST = re.compile(r"خرید|بخر|بفروش|معرفی|پیشنهاد|لازم|نیاز|میخوا|میخا|میخام|دارین|دارید|داره\b|بدین|بدید|بده|میفروش|چنده|قیمت|میگیر|میشه (?:بگیر|بخر)|دنبال|از کجا|خواهش|کسی.*(?:سراغ|شناس)|[?؟]")
+REQUEST = re.compile(r"خرید|بخر|بفروش|معرفی|پیشنهاد|لازم|نیاز|میخوا|میخا|میخام|دارین|دارید|داره\b|بدین|بدید|بده|میفروش|چنده|قیمت|میگیر|میشه (?:بگیر|بخر)|دنبال|از کجا|خواهش|لطفا|کسی.*(?:سراغ|شناس)|[?؟]")
+RAVEN = re.compile(r"(?:^|\W)(?:ریون|ریونز|ravens?(?:_robot)?)(?:\W|$)")
 PRICE = re.compile(r"قیمت|چنده|چقدر(?:ه| است)|چند (?:تومن|تومان)|تعرفه|هزینه|price")
-CHANNEL_REQUEST = re.compile(r"کانال(?:تون|تان)|کانال\s+(?:خودتون|رسمی|خودت|وی\s?پی\s?ان|ویپیان|فیلترشکن)|لینک کانال")
 TRIAL = re.compile(r"تست|امتحان|آزمایش|ازمایشی|trial")
 FREE = re.compile(r"رایگان|مجانی|مفتی|\bfree\b")
-SUPPORT = re.compile(r"(?:قطع|وصل)\s*(?:نمی|نم|شد|شده)|کار\s*نمی|قطعی|پشتیبانی|پیگیری|خطا|ارور|نصب|راه\s*اندازی|کانفیگم|سرویسم|پرداخت کردم|رسید|پس\s*دادن|برگشت پول|استرداد")
+SUPPORT = re.compile(r"(?:قطع|وصل)\s*(?:نمی|نم|شد|شده)|کار\s*نمی|قطعی|پشتیبانی|پیگیری|خطا|ارور|کانفیگم|سرویسم|پرداخت کردم|رسید|پس\s*دادن|برگشت پول|استرداد")
 RENEW = re.compile(r"تمدید|تموم شد|تمام شد|منقضی|انقضا")
 OBJECTION = re.compile(r"گرون|گران|ارزون|ارزان|مطمئن|اعتماد|تضمین|کلاهبرداری|نمیارزه")
-DECLINE = re.compile(r"(?:^|\s)(?:نمیخوام|نمیخام|نمیخواهم|لازم ندارم|نمیخرم|نمیخریم|پیام نده|مزاحم نشو|بیخیال|نمیخاد)(?:\s|$)")
-ROUTING_REQUEST = re.compile(r"صرف (?:نظر|نظر کردم)|(?:^|\s)(?:چت جی پی تی|chatgpt|openai|اکانت پرمیوم)(?:\s|$)")
+DECLINE = re.compile(r"(?:^|\s)(?:نمیخوام|نمیخام|نمیخواهم|لازم ندارم|نمیخرم|نمیخریم|پیام نده|مزاحم نشو|بیخیال|نمیخاد|فعلا نه|نه ممنون|صرف نظر)(?:[?\s]|$)")
+UNRELATED = re.compile(r"(?:^|\W)(?:چت جی پی تی|chatgpt|openai|پرمیوم|پریمیوم|ایفون|ایپد|دلار|طلا|مسکن|گوشی دست دوم|ماشین)(?:\W|$)")
 GIGABYTES = re.compile(r"(?<!\d)([0-9]{1,4})\s*(?:گیگ(?:ابایت)?|gb)\b")
 VOLUME_NAME = re.compile(r"نامحدود|unlimited")
+DEVICE = re.compile(r"(?:^|\s)(?:اندروید(?:ه|ی)?|اندروئید|android|ios|ایفون|ویندوز|windows|لینوکس|مک)(?:[\s?]|$)")
+CONNECTION_TEST = re.compile(r"(?:کار\s*میکنه|وصل\s*میشه|جواب\s*میده)")
+AFFIRMATIVE = re.compile(r"(?:اره|آره|بله|هستم|اوکی|باشه|خب|حتما|درسته)(?:\s+(?:لطفا|ممنون))?[? ]*\Z")
+CHECKOUT = re.compile(r"(?:از کجا|چطوری|چجوری|چطور|نحوه|لینک|روش)\s+(?:میشه\s+|میتونم\s+)?(?:بخر|بگیر|خرید|پرداخت)|(?:مرحله|نحوه|روش)\s+پرداخت")
+SHORT_VPN_REQUEST = re.compile(r"(?:vpn|وی\s?پی\s?ان|ویپیان|فیلتر\s?شکن|کانفیگ|کانفیک|پرو?کسی|پراکسی|proxy)[? ]*\Z")
+FOLLOWUP_WORDS = frozenset("""
+    سلام میشه اگه اگر قبلا قبلی ببخشید لطفا ممنون یه یک چند چقدر چقدره چجوری چطوری چطور چطورش از کجا
+    قیمت قیمتش قیمتتون چنده قیمتشو تومن تومان هزینه هزینهش تعرفه چقد میشه میدید میدی میدین میگیرم بگید بگی
+    پلن پلنا پلنها پلنش اشتراک حجم حجمش مصرف گیگ گیگابایت gb روز روزه ماه ماهه ماهانه سال ساله یکماهه
+    خودم من برام برای رو به در را و یا هم این همین اون همون شما شماها داره دارید دارین هست است باشه بفرست بفرستین
+    بفرستید بهم بگیر بگیرم بگیریم بخر بخرم بخریم خرید میخوام میخام میخا میخواهم میتونم بتونم فقط نیاز لازم دارم
+    تست امتحان آزمایش ازمایش آزمایشی ازمایشی رایگان مجانی محدود نامحدود ارزان ارزون گرون گران گرونه گرونتر
+    ارزانتر ارزونتر مطمئن اعتماد تضمین قابل کلاهبرداری نمیارزه کمتر بیشتر مناسب گزینه کدوم کدام پیشنهاد معرفی
+    روش مرحله نحوه پرداخت کنم کنیم کارت کارتی ریالی ارزی پول میدم بدم لینک ربات تمدید کنم دو سه چهار پنج شش
+    اندروید اندروئید android ios ایفون ویندوز windows لینوکس مک گوشی دستگاه تا نفر نفره گیم بازی
+    بله اره آره حتما خب درسته اوکی هستم الان امروز لطف نصف کامل توضیح بگو ببینم خریدش پلنتون
+    اول بعد قیمتت تومنه گوشیام گوشیم اندرویده اندرویدی دارن اینترنت ایرانسل همراه اول رایتل وایفای وای فای
+    روی کار میکنه وصل جواب میده بشه میشه
+""".split())
 FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 
 
@@ -36,37 +57,47 @@ def fa(value: int) -> str:
     return f"{value:,}".replace(",", "٬").translate(FA_DIGITS)
 
 
-def intent(text: str, *, group: bool, vpn: bool, only_proxy: bool, known_thread: bool = False) -> str | None:
-    if not text or ROUTING_REQUEST.search(text):
+def intent(text: str, *, vpn: bool, only_proxy: bool, previous_reply: str = "", unrelated: bool = False) -> str | None:
+    if not text or DECLINE.search(text) or SUPPORT.search(text) or re.search(r"صرف نظر", text):
         return None
-    if DECLINE.search(text):
-        return None if group else "decline"
+    request = bool(REQUEST.search(text) or SHORT_VPN_REQUEST.fullmatch(text))
     if only_proxy:
-        return None if group else "proxy"
-    if group and (not vpn or not REQUEST.search(text)):
+        return "proxy" if request else None
+    explicit = vpn or bool(RAVEN.search(text))
+    if not explicit and (not previous_reply or unrelated or UNRELATED.search(text)):
+        # A device name by itself is useful when continuing a sales conversation.
+        if previous_reply and DEVICE.fullmatch(text.rstrip("? ")):
+            return "device"
         return None
-    if CHANNEL_REQUEST.search(text) and (not group or not BUYING.search(text)):
-        return "channel"
-    relevant_dm = not group and any(pattern.search(text) for pattern in (SUPPORT, RENEW, TRIAL, PRICE, FREE))
-    if not (vpn or BUYING.search(text) or known_thread or relevant_dm):
-        if not group and re.fullmatch(r"(?:سلام|درود|وقت بخیر)(?:\s+خوبی)?[? ]*", text):
-            return "greeting"
-        return None
-    if SUPPORT.search(text):
-        return "support"
+    if not explicit:
+        # A previous VPN reply disambiguates a short follow-up, not a new product question.
+        words = re.findall(r"[^\W\d_]+|\d+", text)
+        if any(not (word.isdecimal() or word in FOLLOWUP_WORDS) for word in words):
+            return None
+    if AFFIRMATIVE.fullmatch(text):
+        question = previous_reply.rsplit(".", 1)[-1]
+        if "؟" not in question and "?" not in question:
+            return None
+        if PRICE.search(question) and TRIAL.search(question):
+            return "choice"
+        if TRIAL.search(question):
+            return "trial"
+        if PRICE.search(question):
+            return "price"
+        return "volume" if re.search(r"حجم|مصرف", question) else None
     if RENEW.search(text):
         return "renew"
-    if TRIAL.search(text):
+    if TRIAL.search(text) or (FREE.search(text) and (explicit or request)):
         return "trial"
-    if FREE.search(text):
-        return "free"
     if OBJECTION.search(text):
         return "objection"
     if PRICE.search(text) or GIGABYTES.search(text):
         return "price"
-    if BUYING.search(text):
+    if CHECKOUT.search(text) or BUYING.search(text):
         return "buy"
-    return "interest" if REQUEST.search(text) else None
+    if DEVICE.search(text) or CONNECTION_TEST.search(text):
+        return "device"
+    return "interest" if explicit and request else None
 
 
 @dataclass(frozen=True)
