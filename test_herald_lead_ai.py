@@ -387,7 +387,7 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         review = await self.queued_review()
         await self.control.make_queued_ai_review(review)
         markup = self.bot.send_message.await_args.kwargs["reply_markup"]
-        self.assertEqual([b.text for row in markup.inline_keyboard for b in row], ["👎 نامناسب"])
+        self.assertEqual([b.text for row in markup.inline_keyboard for b in row], ["👎 نامناسب", "✍️ جواب خودم"])
         await self.control.feed_callback(self.review_callback("send", review["id"]))
         await self.control.feed_callback(self.review_callback("reject", review["id"]))
         reason = self.review_callback("reason", review["id"])
