@@ -23,10 +23,25 @@ REQUEST = re.compile(r"خرید|بخر|بفروش|معرفی|پیشنهاد|لا
 RAVEN = re.compile(r"(?:^|\W)(?:ریون|ریونز|ravens?(?:_robot)?)(?:\W|$)")
 PRICE = re.compile(r"قیمت|چنده|چقدر(?:ه| است)|چند (?:تومن|تومان)|تعرفه|هزینه|price")
 TRIAL = re.compile(r"تست|امتحان|آزمایش|ازمایشی|trial")
+PREBUY_TRIAL = re.compile(r"قبل(?:\s+از)?\s+خرید\b.{0,30}(?:تست|امتحان)|(?:تست|امتحان).{0,30}\bقبل(?:\s+از)?\s+خرید\b")
 FREE = re.compile(r"رایگان|مجانی|مفتی|\bfree\b")
-SUPPORT = re.compile(r"(?:قطع|وصل)\s*(?:نمی|نم|شد|شده)|کار\s*نمی|قطعی|پشتیبانی|پیگیری|خطا|ارور|کانفیگم|سرویسم|پرداخت کردم|رسید|پس\s*دادن|برگشت پول|استرداد")
+SUPPORT = re.compile(r"وصل\s*(?:نمی|نشد)|قطع\s*(?:شده|میشه|میشم)|کار\s*نمی|پشتیبانی|خطا|ارور|کانفیگم|سرویسم|پرداخت کردم|برگشت پول|استرداد")
+OTHER_PROVIDER = re.compile(r"(?:یه|یک|سرویس|ربات|فروشنده|جای)\s+(?:جای\s+)?دیگه|از غیر ریون")
+REPLACEMENT = re.compile(r"جایگزین|یه\s+(?:فیلترشکن|کانفیگ|vpn)\s+(?:دیگه|جدید)|چی بخرم")
+SELLER_SEARCH = re.compile(r"(?:کسی|کی|دنبال).{0,30}فروشنده|فروشنده.{0,70}(?:میشناس|میشناسید|سراغ|معرفی)|\b(?:any|find)\b.{0,20}\b(?:seller|vendor)s?\b")
+PAID_REQUEST = re.compile(r"\b(?:خرید|بخرم|میخرم|خریدارم|بخریم|پولی|بفروشه|بفروشید)\b")
+GIVE_REQUEST = re.compile(r"\b(?:بده|بدید|بدین|بدن|بفرست|بفرسته|بفرستین|بفرستید|بفرستن)\b")
+OFFERING = re.compile(r"\bبیا(?:ید|ین)?\s+.{0,30}(?:بدم|بفرستم|معرفی کنم)|\b(?:بدم|بفرستم)\b.*(?:خوای|میخوای)|کانال\s+(?:ما|خودم)")
+PRIVATE_ASK = re.compile(r"\b(?:اگه|اگر)\s+داری\b|\b(?:میتونی|میشه)\s+(?:برام\s+)?(?:بفرستی|بدی)\b")
+PUBLIC_ASK = re.compile(r"\b(?:دوستان|رفقا|بچهها|کسی|هرکی|یکی|شما)\b")
+OWN_SERVICE = re.compile(r"خریدم|خریداری کردم|اشتراک(?:م| گرفتم)|کانفیگم|سرویسم|پرداخت کردم|تهیه کردم")
+PROXY_REQUEST = re.compile(r"میخوا|میخا|لازم|نیاز|لطفا|بد(?:ه|ید|ین|ن)\b|بفرست|از کجا|سراغ|پیشنهاد|معرفی|"
+                           r"\bدار(?:ین|ید|ی)\b|\b(?:کسی|کی|یکی)\s+.{0,70}\bدار(?:ه|ن)\b")
+JARVIS = re.compile(r"(?:^|\W)(?:جارویس|jarvis(?:vpn_robot)?)(?:\W|$)")
+LINK_REQUEST = re.compile(r"(?:^|\s)(?:لینک|ایدی|ادرس)(?:\s|$)")
 RENEW = re.compile(r"تمدید|تموم شد|تمام شد|منقضی|انقضا")
 OBJECTION = re.compile(r"گرون|گران|ارزون|ارزان|مطمئن|اعتماد|تضمین|کلاهبرداری|نمیارزه")
+QUALITY = re.compile(r"بدون\s+قطعی|پایدار|پر\s?سرعت|مطمئن|کیفیت|اعتماد")
 DECLINE = re.compile(r"(?:^|\s)(?:نمیخوام|نمیخام|نمیخواهم|لازم ندارم|نمیخرم|نمیخریم|پیام نده|مزاحم نشو|بیخیال|نمیخاد|فعلا نه|نه ممنون|صرف نظر)(?:[?\s]|$)")
 UNRELATED = re.compile(r"(?:^|\W)(?:چت جی پی تی|chatgpt|openai|پرمیوم|پریمیوم|ایفون|ایپد|دلار|طلا|مسکن|گوشی دست دوم|ماشین)(?:\W|$)")
 GIGABYTES = re.compile(r"(?<!\d)([0-9]{1,4})\s*(?:گیگ(?:ابایت)?|gb)\b")
@@ -44,7 +59,14 @@ RESELLER_INTENT = re.compile(
 )
 SELLER_AD = re.compile(r"فروش\s+(?:vpn|وی\s?پی\s?ان|ویپیان|کانفیگ|فیلتر\s?شکن|پنل|اکانت\s+vpn)")
 RESELLER_FOLLOWUP = re.compile(r"عمده|نمایندگی|همکاری|تعرفه|پرداخت|قیمت|چند(?:ه|\s)|چطوری|چجوری|از کجا|چقدر")
-FACT_TOKEN = re.compile(r"@[A-Za-z][A-Za-z0-9_]{4,31}|«[A-Za-z][A-Za-z0-9_]{4,31}»|«(?:خرید سرویس|درخواست نمایندگی|سرویس‌های من)»")
+RESELLER_TOPICS = frozenset({"reseller", "reseller_active", "reseller_start", "reseller_growth"})
+RESELLER_NEW = re.compile(r"تازه|شروع نکردم|میخوام شروع|اولین فروش|تجربه ندارم|از صفر|سودش چقد")
+RESELLER_GROWTH = re.compile(r"زیر\s?نماینده|زیر\s?نمایندگی|گسترش فروش|گسترش شبکه|نماینده بگیرم|شبکه فروش")
+RESELLER_ACTIVE = re.compile(r"مشتری\s?دارم|مشتریام|مشتریهام|مشتریهای من|میگیرم|دارم میفروشم|میفروشم|تعرفه|عمده|ربات اختصاصی")
+PRIORITIES = {"buy": 40, "price": 40, "value": 40, "reseller_active": 35, "reseller": 30, "reseller_start": 30,
+              "reseller_growth": 30, "trial": 25, "interest": 20, "objection": 20, "support": 15, "support_check": 10,
+              "free": 5, "proxy": 5}
+FACT_TOKEN = re.compile(r"@[A-Za-z][A-Za-z0-9_]{4,31}|«(?:ریون|جارویس|کانال ریون|لینک ریون|لینک جارویس|پشتیبانی|خرید سرویس|درخواست نمایندگی|سرویس‌های من)»")
 LOCKED_TOKEN = re.compile(r"\[F[1-9][0-9]*\]")
 CLAIM = re.compile(r"ضمانت|تضمین|همیشه|بدون قطعی|تحویل فوری|فعال شده|موجودی|تخفیف|نامحدود|بیو(?:م|ی)|تست رایگان")
 STYLE_PHRASES = ("اگه", "رو", "تومن", "برات", "می‌تونی", "میتونی", "بزن", "بگیر", "به کارت میاد", "همون‌جا", "بگو", "دمت گرم", "مرسی", "حتماً", "اوکی", "یه", "الان", "راحت", "اول", "داداش", "رفیق")
@@ -109,16 +131,52 @@ def restore_reply_facts(rewrite: str, facts: dict[str, str]) -> str | None:
     return LOCKED_TOKEN.sub(lambda match: facts[match[0]], rewrite)
 
 
+def addressed_elsewhere(text: str) -> bool:
+    return bool(not PUBLIC_ASK.search(text) and (text.startswith("@") or PRIVATE_ASK.search(text)))
+
+
 def intent(text: str, *, vpn: bool, only_proxy: bool, previous_reply: str = "", unrelated: bool = False,
            previous_topic: str = "") -> str | None:
-    if not text or DECLINE.search(text) or SUPPORT.search(text) or re.search(r"صرف نظر", text):
+    if not text or DECLINE.search(text) or (unrelated and not vpn):
         return None
-    request = bool(REQUEST.search(text) or SHORT_VPN_REQUEST.fullmatch(text))
+    raven = bool(RAVEN.search(text))
+    request = bool(REQUEST.search(text) or SHORT_VPN_REQUEST.fullmatch(text) or GIVE_REQUEST.search(text))
+    if (OFFERING.search(text) or text.startswith("مگه ")) and not PAID_REQUEST.search(text):
+        return None
+    if JARVIS.search(text) and (LINK_REQUEST.search(text) or JARVIS.fullmatch(text)):
+        return "proxy"
     if only_proxy:
-        return "proxy" if request else None
-    if (vpn or RAVEN.search(text) or previous_topic == "reseller") and RESELLER_INTENT.search(text):
-        return "reseller"
-    explicit = vpn or bool(RAVEN.search(text))
+        return "proxy" if PROXY_REQUEST.search(text) or SHORT_VPN_REQUEST.fullmatch(text) else None
+    explicit = vpn or raven
+    reseller = previous_topic in RESELLER_TOPICS or RESELLER_INTENT.search(text) and (
+        explicit or any(term in text for term in ("نمایندگی", "تعرفه همکاری", "کانفیگ عمده"))
+    )
+    if reseller:
+        if RESELLER_GROWTH.search(text):
+            return "reseller_growth"
+        if RESELLER_NEW.search(text):
+            return "reseller_start"
+        if previous_topic in RESELLER_TOPICS:
+            return "reseller_active" if RESELLER_ACTIVE.search(text) or RESELLER_FOLLOWUP.search(text) else None
+        return "reseller_active" if CHECKOUT.search(text) or LINK_REQUEST.search(text) else "reseller"
+    if previous_topic == "support_check" and raven and not REPLACEMENT.search(text):
+        return "support"
+    if SUPPORT.search(text):
+        if REPLACEMENT.search(text):
+            return "interest" if explicit or previous_reply else None
+        if raven:
+            return "support"
+        if vpn and GIVE_REQUEST.search(text) and not OWN_SERVICE.search(text):
+            return "interest" if PAID_REQUEST.search(text) else "free"
+        if explicit and OWN_SERVICE.search(text) and not OTHER_PROVIDER.search(text) and previous_topic != "support_check":
+            return "support_check"
+        return None
+    if raven and (LINK_REQUEST.search(text) or RAVEN.fullmatch(text)):
+        return "buy"
+    if PREBUY_TRIAL.search(text):
+        return "trial"
+    if GIGABYTES.search(text) and PRICE.search(text) and not unrelated and not re.search(r"بسته\s+اینترنت|اینترنت\s+سیمکارت", text):
+        return "value" if QUALITY.search(text) else "price"
     if not explicit and (not previous_reply or unrelated or UNRELATED.search(text)):
         # A device name by itself is useful when continuing a sales conversation.
         if previous_reply and DEVICE.fullmatch(text.rstrip("? ")):
@@ -129,8 +187,6 @@ def intent(text: str, *, vpn: bool, only_proxy: bool, previous_reply: str = "", 
         words = re.findall(r"[^\W\d_]+|\d+", text)
         if any(not (word.isdecimal() or word in FOLLOWUP_WORDS) for word in words):
             return None
-    if previous_topic == "reseller" and (RESELLER_FOLLOWUP.search(text) or AFFIRMATIVE.fullmatch(text)):
-        return "reseller"
     if AFFIRMATIVE.fullmatch(text):
         question = previous_reply.rsplit(".", 1)[-1]
         if "؟" not in question and "?" not in question:
@@ -144,12 +200,17 @@ def intent(text: str, *, vpn: bool, only_proxy: bool, previous_reply: str = "", 
         return "volume" if re.search(r"حجم|مصرف", question) else None
     if RENEW.search(text):
         return "renew"
-    if TRIAL.search(text) or (FREE.search(text) and (explicit or request)):
+    if TRIAL.search(text) and (request or previous_reply or explicit):
         return "trial"
-    if OBJECTION.search(text):
-        return "objection"
+    paid = PAID_REQUEST.search(text) or SELLER_SEARCH.search(text)
+    if (FREE.search(text) or (GIVE_REQUEST.search(text) and not paid)) and (explicit or (previous_reply and request)):
+        return "free"
     if PRICE.search(text) or GIGABYTES.search(text):
         return "price"
+    if paid and (OBJECTION.search(text) or QUALITY.search(text)):
+        return "value"
+    if OBJECTION.search(text) or QUALITY.search(text):
+        return "objection" if request or previous_reply else None
     if CHECKOUT.search(text) or BUYING.search(text):
         return "buy"
     if DEVICE.search(text) or CONNECTION_TEST.search(text):
@@ -231,12 +292,12 @@ class SalesDesk:
         fresh = datetime.now(timezone.utc) - approved <= timedelta(hours=4)
         plans = tuple(Plan(p["gb"], p["days"], p["toman"]) for p in data["plans"]) if fresh else ()
 
-        def display(handle: str) -> str:
-            return f"@{handle}" if links else f"«{handle}»"
+        def display(handle: str, name: str) -> str:
+            return f"@{handle}" if links else f"«{name}»"
 
-        buy = display(data["paid_bot"])
-        free = display(data["free_bot"]) if HANDLE.fullmatch(data.get("free_bot", "")) else buy
-        channel = display(data["channel"]) if HANDLE.fullmatch(data.get("channel", "")) else buy
+        buy = display(data["paid_bot"], "ریون")
+        free = display(data["free_bot"], "جارویس") if HANDLE.fullmatch(data.get("free_bot", "")) else "«جارویس»"
+        channel = display(data["channel"], "کانال ریون") if HANDLE.fullmatch(data.get("channel", "")) else buy
         volume = GIGABYTES.search(request)
         wants_unlimited = bool(VOLUME_NAME.search(request))
         matching = [p for p in plans if (volume and p.gb == int(volume[1])) or (wants_unlimited and p.gb == 0)]
@@ -245,7 +306,9 @@ class SalesDesk:
             all_plans = f"این پلن‌ها همه {fa(plans[0].days)} روزه‌ان. {items}"
         else:
             all_plans = "، ".join(p.label() for p in plans)
-        if matching:
+        if topic == "value" and plans and not (volume or wants_unlimited):
+            prices = min(plans, key=lambda p: p.toman).label()
+        elif matching:
             prices = "، ".join(p.label() for p in matching)
         elif volume or wants_unlimited:
             prices = ("قیمت این حجم رو اینجا ندارم. " if volume else "قیمت پلن بدون سقف رو اینجا ندارم. ")
@@ -256,13 +319,20 @@ class SalesDesk:
         else:
             prices = all_plans or f"قیمت‌های الان رو از بخش «خرید سرویس» توی {buy} ببین"
         trial_data = data.get("trial") if fresh else None
-        trial = (f"توی {buy} می‌تونی تست {fa(trial_data['hours'])} ساعته با {fa(trial_data['gb'])} گیگ بگیری."
-                 if trial_data else f"اگه می‌خوای ببینی تست هست، توی {buy} پیام بده.")
-        formats = {"buy": buy, "free": free, "channel": channel, "trial": trial, "prices": prices.rstrip(".؟")}
-        versions = {key: data.get(key) for key in ("paid_bot", "free_bot", "channel", "plans", "trial", "buy_enabled")}
+        trial = (f"توی {buy} می‌تونی اول روی اینترنت خودت تست کنی. تست {fa(trial_data['hours'])} ساعته‌ست و {fa(trial_data['gb'])} گیگ داره."
+                 if trial_data else f"اگه می‌خوای ببینی الان تست هست، توی {buy} بپرس.")
+        example = data.get("reseller_example") if fresh else None
+        margin = "سود اولین فروش به قیمت فروش خودت و هزینهٔ تأمین توی پنل بستگی داره."
+        if example:
+            margin = (f"مثلاً {fa(example['gb'])} گیگ {fa(example['days'])} روزه با هزینهٔ تأمین {fa(example['cost'])} تومن، "
+                      f"اگه {fa(example['retail'])} تومن بفروشی، {fa(example['retail'] - example['cost'])} تومن اختلاف داره، قبل از هزینه‌های دیگه.")
+        formats = {"buy": buy, "free": free, "channel": channel, "trial": trial, "prices": prices.rstrip(".؟"),
+                   "example": margin, "buy_hint": "" if links else " اگه لینک می‌خوای، پی‌وی بگو «لینک ریون».",
+                   "free_hint": "" if links else " برای لینکش پی‌وی بگو «لینک جارویس»."}
+        versions = {key: data.get(key) for key in ("paid_bot", "free_bot", "channel", "plans", "trial", "buy_enabled", "reseller_example")}
         digest = hashlib.sha256(json.dumps(versions, sort_keys=True).encode()).hexdigest()[:16]
         version = f"{digest}:{int(fresh)}"
-        if not data.get("buy_enabled", True) and topic in {"interest", "price", "buy", "objection"}:
+        if not data.get("buy_enabled", True) and topic in {"interest", "price", "buy", "objection", "value"}:
             path = f"فعلاً خرید سرویس بسته‌ست. اگه خواستی پیگیری کنی، توی {buy} پیام بده."
             return Offer(topic, "standard", version, (path,), guidance)
         templates = card["copy"].get(approach) or next(iter(card["copy"].values()))
