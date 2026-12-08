@@ -36,6 +36,16 @@ CONNECTION_TEST = re.compile(r"(?:کار\s*میکنه|وصل\s*میشه|جواب
 AFFIRMATIVE = re.compile(r"(?:اره|آره|بله|هستم|اوکی|باشه|خب|حتما|درسته)(?:\s+(?:لطفا|ممنون))?[? ]*\Z")
 CHECKOUT = re.compile(r"(?:از کجا|چطوری|چجوری|چطور|نحوه|لینک|روش)\s+(?:میشه\s+|میتونم\s+)?(?:بخر|بگیر|خرید|پرداخت)|(?:مرحله|نحوه|روش)\s+پرداخت")
 SHORT_VPN_REQUEST = re.compile(r"(?:vpn|وی\s?پی\s?ان|ویپیان|فیلتر\s?شکن|کانفیگ|کانفیک|پرو?کسی|پراکسی|proxy)[? ]*\Z")
+RESELLER_INTENT = re.compile(
+    r"فروشنده\s?(?:ام|هستم)|میفروش(?:م|یم)|فروش\s+(?:vpn|وی\s?پی\s?ان|ویپیان|کانفیگ|فیلتر\s?شکن|پنل)"
+    r"|(?:خرید|قیمت|سرویس|کانفیگ|فروش)\s+عمده|همکاری\s+با\s+(?:فروشنده|همکار|موبایل)"
+    r"|تعرفه\s+همکاری|درخواست\s+نمایندگی|پنل\s+نمایندگی|برای\s+مشتری(?:ام|هام|های\s+من)|\breseller\b|\bi (?:sell|resell)\b"
+)
+RESELLER_FOLLOWUP = re.compile(r"عمده|نمایندگی|همکاری|تعرفه|پرداخت|قیمت|چند(?:ه|\s)|چطوری|چجوری|از کجا|چقدر")
+FACT_TOKEN = re.compile(r"@[A-Za-z][A-Za-z0-9_]{4,31}|«[A-Za-z][A-Za-z0-9_]{4,31}»|«(?:خرید سرویس|درخواست نمایندگی|سرویس‌های من)»")
+LOCKED_TOKEN = re.compile(r"\[F[1-9][0-9]*\]")
+CLAIM = re.compile(r"ضمانت|تضمین|همیشه|بدون قطعی|تحویل فوری|فعال شده|موجودی|تخفیف|نامحدود|بیو(?:م|ی)|تست رایگان")
+STYLE_PHRASES = ("اگه", "رو", "تومن", "برات", "می‌تونی", "میتونی", "بزن", "بگیر", "به کارت میاد", "همون‌جا", "بگو", "دمت گرم", "مرسی", "حتماً", "اوکی", "یه", "الان", "راحت", "اول", "داداش", "رفیق")
 FOLLOWUP_WORDS = frozenset("""
     سلام میشه اگه اگر قبلا قبلی ببخشید لطفا ممنون یه یک چند چقدر چقدره چجوری چطوری چطور چطورش از کجا
     قیمت قیمتش قیمتتون چنده قیمتشو تومن تومان هزینه هزینهش تعرفه چقد میشه میدید میدی میدین میگیرم بگید بگی
@@ -49,6 +59,7 @@ FOLLOWUP_WORDS = frozenset("""
     بله اره آره حتما خب درسته اوکی هستم الان امروز لطف نصف کامل توضیح بگو ببینم خریدش پلنتون
     اول بعد قیمتت تومنه گوشیام گوشیم اندرویده اندرویدی دارن اینترنت ایرانسل همراه اول رایتل وایفای وای فای
     روی کار میکنه وصل جواب میده بشه میشه
+    عمده عمدهتون همکاری همکار تعرفه نمایندگی درخواست پنل مشتریام مشتریهام چندتا میفروشین
 """.split())
 FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 
@@ -57,12 +68,53 @@ def fa(value: int) -> str:
     return f"{value:,}".replace(",", "٬").translate(FA_DIGITS)
 
 
-def intent(text: str, *, vpn: bool, only_proxy: bool, previous_reply: str = "", unrelated: bool = False) -> str | None:
+def style_profile(replies: list[str]) -> str:
+    if not replies:
+        return ""
+    selected = [phrase for phrase in STYLE_PHRASES if any(re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text) for text in replies)]
+    average = sum(len(text.split()) for text in replies) // len(replies)
+    terms = f"عبارت‌های رایج ادمین: {', '.join(selected[:10])}." if selected else ""
+    return f"ریتم پیام‌های ادمین حدود {max(1, average)} کلمه است. {terms} فقط جایی که طبیعی است از این سبک استفاده کن."
+
+
+def lock_reply_facts(body: str) -> tuple[str, dict[str, str]]:
+    facts: dict[str, str] = {}
+
+    def lock(text: str) -> str:
+        key = f"[F{len(facts) + 1}]"
+        facts[key] = text
+        return key
+
+    parts = re.split(r"(?<=[.!؟?])\s+", body)
+    for index, part in enumerate(parts):
+        if re.search(r"\d", part):
+            parts[index] = lock(part)
+        else:
+            parts[index] = FACT_TOKEN.sub(lambda match: lock(match[0]), part)
+    return " ".join(parts), facts
+
+
+def restore_reply_facts(rewrite: str, facts: dict[str, str]) -> str | None:
+    rewrite = rewrite.strip()
+    if not rewrite or len(rewrite) > 540 or LOCKED_TOKEN.findall(rewrite) != list(facts):
+        return None
+    style = LOCKED_TOKEN.sub("", rewrite)
+    if re.search(r"[A-Za-z\d@#<>\[\]{}:/\\]", style) or CLAIM.search(style) or re.search(r"تومن|تومان|گیگ|ساعته|روزه", style):
+        return None
+    if not re.search(r"[آ-ی]", style):
+        return None
+    return LOCKED_TOKEN.sub(lambda match: facts[match[0]], rewrite)
+
+
+def intent(text: str, *, vpn: bool, only_proxy: bool, previous_reply: str = "", unrelated: bool = False,
+           previous_topic: str = "") -> str | None:
     if not text or DECLINE.search(text) or SUPPORT.search(text) or re.search(r"صرف نظر", text):
         return None
     request = bool(REQUEST.search(text) or SHORT_VPN_REQUEST.fullmatch(text))
     if only_proxy:
         return "proxy" if request else None
+    if (vpn or RAVEN.search(text) or previous_topic == "reseller") and RESELLER_INTENT.search(text):
+        return "reseller"
     explicit = vpn or bool(RAVEN.search(text))
     if not explicit and (not previous_reply or unrelated or UNRELATED.search(text)):
         # A device name by itself is useful when continuing a sales conversation.
@@ -74,6 +126,8 @@ def intent(text: str, *, vpn: bool, only_proxy: bool, previous_reply: str = "", 
         words = re.findall(r"[^\W\d_]+|\d+", text)
         if any(not (word.isdecimal() or word in FOLLOWUP_WORDS) for word in words):
             return None
+    if previous_topic == "reseller" and (RESELLER_FOLLOWUP.search(text) or AFFIRMATIVE.fullmatch(text)):
+        return "reseller"
     if AFFIRMATIVE.fullmatch(text):
         question = previous_reply.rsplit(".", 1)[-1]
         if "؟" not in question and "?" not in question:
