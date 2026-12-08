@@ -108,7 +108,7 @@ class Plan:
 
     def label(self) -> str:
         volume = f"{fa(self.gb)} گیگ" if self.gb else "مصرف منصفانه"
-        return f"{volume}، {fa(self.days)} روز، {fa(self.toman)} تومان"
+        return f"{volume} برای {fa(self.days)} روز می‌شه {fa(self.toman)} تومن"
 
 
 @dataclass(frozen=True)
@@ -183,30 +183,30 @@ class SalesDesk:
         volume = GIGABYTES.search(request)
         wants_unlimited = bool(VOLUME_NAME.search(request))
         matching = [p for p in plans if (volume and p.gb == int(volume[1])) or (wants_unlimited and p.gb == 0)]
-        all_plans = "، ".join(f"{fa(p.gb)} گیگ {fa(p.toman)} تومان" if p.gb else p.label() for p in plans)
-        if plans and len({p.days for p in plans}) == 1:
-            all_plans = f"پلن‌های {fa(plans[0].days)} روزه: {all_plans}"
-        elif plans:
+        if plans and all(p.gb and p.days == plans[0].days for p in plans):
+            items = "، ".join(f"{fa(p.gb)} گیگ {fa(p.toman)} تومن" for p in plans)
+            all_plans = f"این پلن‌ها همه {fa(plans[0].days)} روزه‌ان. {items}"
+        else:
             all_plans = "، ".join(p.label() for p in plans)
         if matching:
             prices = "، ".join(p.label() for p in matching)
         elif volume or wants_unlimited:
-            prices = ("برای این حجم قیمت ثبت‌شده‌ای ندارم. " if volume else "برای مصرف بدون سقف قیمت ثبت‌شده‌ای ندارم. ")
+            prices = ("قیمت این حجم رو اینجا ندارم. " if volume else "قیمت پلن بدون سقف رو اینجا ندارم. ")
             if plans:
                 prices += all_plans
             else:
-                prices += f"پلن‌های به‌روز را در {buy} ببین."
+                prices += f"پلن‌های الان رو توی {buy} ببین."
         else:
-            prices = all_plans or f"قیمت‌های به‌روز در بخش خرید سرویسِ {buy} نمایش داده می‌شن"
+            prices = all_plans or f"قیمت‌های الان رو از بخش «خرید سرویس» توی {buy} ببین"
         trial_data = data.get("trial") if fresh else None
-        trial = (f"برای امتحان اتصال، تست {fa(trial_data['hours'])} ساعته با {fa(trial_data['gb'])} گیگ حجم در {buy} هست."
-                 if trial_data else f"برای بررسی امکان تست، داخل {buy} پیام بده.")
+        trial = (f"توی {buy} می‌تونی تست {fa(trial_data['hours'])} ساعته با {fa(trial_data['gb'])} گیگ بگیری."
+                 if trial_data else f"اگه می‌خوای ببینی تست هست، توی {buy} پیام بده.")
         formats = {"buy": buy, "free": free, "channel": channel, "trial": trial, "prices": prices.rstrip(".؟")}
         versions = {key: data.get(key) for key in ("paid_bot", "free_bot", "channel", "plans", "trial", "buy_enabled")}
         digest = hashlib.sha256(json.dumps(versions, sort_keys=True).encode()).hexdigest()[:16]
         version = f"{digest}:{int(fresh)}"
         if not data.get("buy_enabled", True) and topic in {"interest", "price", "buy", "objection"}:
-            path = f"خرید سرویس فعلاً در دسترس نیست. برای اطلاع از وضعیت، داخل {buy} پیام بده."
+            path = f"فعلاً خرید سرویس بسته‌ست. اگه خواستی پیگیری کنی، توی {buy} پیام بده."
             return Offer(topic, "standard", version, (path,), guidance)
         templates = card["copy"].get(approach) or next(iter(card["copy"].values()))
         return Offer(topic, approach, version, tuple(template.format_map(formats) for template in templates), guidance)
