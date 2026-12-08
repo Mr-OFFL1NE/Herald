@@ -131,7 +131,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row["state"], "ready", question)
                 self.assertEqual(self.mgr.send_reply.await_count, seq - 1)
                 if seq == 3:
-                    self.assertIn("۱۲۹٬۰۰۰ تومان", row["draft"])
+                    self.assertIn("۱۲۹٬۰۰۰ تومن", row["draft"])
                 row = await self.approve(row)
                 self.assertEqual(row["state"], "sent")
 
@@ -167,7 +167,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
             result = await self.group_review("قیمت اشتراک وی پی ان ۳۰ گیگ چقدره؟")
         self.assertEqual(result["model"], "catalog")
         self.assertEqual(result["sales_topic"], "price")
-        self.assertIn("۱۲۹٬۰۰۰ تومان", result["draft"])
+        self.assertIn("۱۲۹٬۰۰۰ تومن", result["draft"])
         self.assertIn("Ravens_robot", result["draft"])
         self.assertNotIn("۱۶۹٬۰۰۰", result["draft"])
         self.assertNotIn("Wait", result["draft"])
@@ -195,7 +195,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         free = desk.offer("free", "standard", "رایگان", links=True)
         self.assertIn("@JarvisVPN_Robot", free.options[0])
         unlimited = desk.offer("price", "direct", "نامحدود", links=True)
-        self.assertIn("بدون سقف قیمت ثبت‌شده‌ای ندارم", unlimited.options[0])
+        self.assertIn("قیمت پلن بدون سقف رو اینجا ندارم", unlimited.options[0])
         self.assertIn("۲۰۰ گیگ", unlimited.options[0])
         self.assertTrue(self.control.ai_review_sendable(trial.options[0], True))
         self.assertFalse(self.control.ai_review_sendable("@randomvpn_bot", True))
