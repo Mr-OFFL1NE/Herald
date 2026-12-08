@@ -260,6 +260,45 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         row, = await self.store.q("SELECT review_id,outcome FROM ai_vpn_funnel_events")
         self.assertEqual(tuple(row), (1, "jarvis_config"))
 
+    async def test_conversion_counts_unique_new_users_for_each_bot_from_sent_replies(self):
+        sent = datetime.now(timezone.utc) - timedelta(days=10)
+        observed = sent + timedelta(days=20)
+        for i, (buyer, body, days, state) in enumerate((
+            (100, "از «Ravens_robot» بگیر.", -10, "sent"),
+            (100, "توی «ریون» تست بگیر.", 0, "sent"),
+            (100, "از @JarvisVPN_Robot بگیر.", 0, "sent"),
+            (100, "از JarvisVPN_Robot رایگان بگیر.", 1, "sent"),
+            (101, "لینک ریون https://t.me/Ravens_robot", 0, "sent"),
+            (102, "از «جارویس» بگیر.", 0, "sent"),
+            (103, "از @Ravens_robot بگیر.", 0, "ready"),
+            (105, "برای چند روز می‌خوای؟", 0, "sent"),
+        ), 1):
+            stamp = (sent + timedelta(days=days)).isoformat()
+            await self.store.ex(
+                "INSERT INTO ai_reply_reviews(kind,account_id,peer_id,message_id,sender_id,incoming,state,draft,created_at,reviewed_at) "
+                "VALUES('dm',1,?,?,?,'test',?,?,?,?)", (buyer, i, buyer, state, body, stamp, stamp),
+            )
+        await self.store.queue_lead_v2(
+            group_id=-1000, msg_id=44, account_id=1, sender_id=104, sender_name="test", sender_username=None,
+            group_title="test", msg_link="", body="تست VPN می‌خوام", category="trial", score=90,
+        )
+        await self.store.ex("INSERT INTO lead_replies(group_id,msg_id,mode,body,ok,created_at) VALUES(-1000,44,'g',?,1,?)",
+                            ("ریون رو توی «Ravens_robot» پیدا کن.", sent.isoformat()))
+        raven = [(100, (sent + timedelta(days=1)).replace(tzinfo=None).isoformat()),
+                 (101, (sent - timedelta(days=11)).isoformat()), (103, (sent + timedelta(days=1)).isoformat()),
+                 (104, (sent + timedelta(days=6)).isoformat())]
+        jarvis = [(100, (sent + timedelta(days=2)).isoformat()), (102, (sent + timedelta(days=9)).isoformat())]
+        with patch.object(sync, 'raven_registrations', return_value=raven) as get_raven, \
+             patch.object(sync, 'jarvis_registrations', return_value=jarvis) as get_jarvis:
+            totals = sync.sync_acquisition(self.store._conn, 'Ravens_robot', 'JarvisVPN_Robot', self.catalog, observed.isoformat())
+        self.assertEqual(totals, {'raven': 2, 'jarvis': 1})
+        self.assertEqual(set(get_raven.call_args.args[0]), {100, 101, 104})
+        self.assertEqual(set(get_jarvis.call_args.args[1]), {100, 102})
+        view = (await self.control.panel.v_conversion()).text
+        self.assertIn("ریون", view)
+        self.assertIn("ثبت‌نام تازه · <b>۲</b>", view)
+        self.assertIn("ثبت‌نام تازه · <b>۱</b>", view)
+
     async def test_short_proxy_request_reaches_herald_radar(self):
         poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
         sender = AsyncMock(return_value=SimpleNamespace(bot=False, first_name="مشتری", last_name=""))
