@@ -124,7 +124,7 @@ log = logging.getLogger("herald")
 # channel) is the strongest seller signal and is checked first.
 # ---------------------------------------------------------------------------
 
-LEAD_RULESET_VERSION = "v2"
+LEAD_RULESET_VERSION = "v3"
 LEAD_REPORT_MIN = 60  # score needed to send a report
 
 PERSIAN_TRANSLATION = str.maketrans({
@@ -313,7 +313,7 @@ class LeadVerdict:
 
     @property
     def report(self) -> bool:
-        return self.category in ("purchase", "connectivity", "free", "proxy", "ad_reply", "business", "reseller") and self.score >= LEAD_REPORT_MIN
+        return self.category in ("purchase", "connectivity", "trial", "free", "proxy", "ad_reply", "business", "reseller") and self.score >= LEAD_REPORT_MIN
 
 
 def classify_lead(text: str, meta: dict[str, Any] | None = None) -> LeadVerdict:
@@ -762,6 +762,12 @@ CREATE TABLE IF NOT EXISTS ai_vpn_purchases (
     payment_id INTEGER NOT NULL UNIQUE,
     paid_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ai_vpn_funnel_events (
+    review_id INTEGER NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('jarvis_config','reseller_sale')),
+    occurred_at TEXT NOT NULL,
+    PRIMARY KEY (outcome, review_id)
+);
 
 CREATE TABLE IF NOT EXISTS ai_vpn_prior_customers (review_id INTEGER PRIMARY KEY);
 
@@ -796,6 +802,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("ai_reply_reviews", "manual_by", "INTEGER"),
     ("ai_reply_reviews", "manual_input_id", "INTEGER"),
     ("ai_reply_reviews", "sent_body", "TEXT"),
+    ("ai_reply_reviews", "purchase_priority", "INTEGER NOT NULL DEFAULT 0"),
     ("groups", "account_id", "INTEGER DEFAULT 1"),
     # set when an account was muted, banned or kicked: no other account of
     # ours joins that group afterwards
@@ -813,6 +820,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("vpn_leads", "body", "TEXT"),
     ("vpn_leads", "category", "TEXT"),
     ("vpn_leads", "score", "INTEGER"),
+    ("vpn_leads", "purchase_priority", "INTEGER NOT NULL DEFAULT 0"),
     ("vpn_leads", "created_at", "TEXT"),
     ("vpn_leads", "report_msg_id", "INTEGER"),
     ("vpn_leads", "feedback", "TEXT"),
@@ -1045,11 +1053,11 @@ class Store:
     async def queue_lead_v2(self, **f: Any) -> None:
         await self.ex(
             "INSERT OR IGNORE INTO vpn_leads(group_id,msg_id,report_text,status,fmt,account_id,"
-            "sender_id,sender_name,sender_username,group_title,msg_link,body,category,score,created_at,ad_text_id,business_id) "
-            "VALUES(?,?,'','pending',2,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "sender_id,sender_name,sender_username,group_title,msg_link,body,category,score,created_at,ad_text_id,business_id,purchase_priority) "
+            "VALUES(?,?,'','pending',2,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (f["group_id"], f["msg_id"], f["account_id"], f["sender_id"], f["sender_name"],
              f["sender_username"], f["group_title"], f["msg_link"], f["body"], f["category"],
-             f["score"], utcnow(), f.get("ad_text_id"), f.get("business_id")),
+             f["score"], utcnow(), f.get("ad_text_id"), f.get("business_id"), f.get("purchase_priority", 0)),
         )
 
     async def lead(self, group_id: int, msg_id: int) -> sqlite3.Row | None:
@@ -1171,7 +1179,7 @@ class Store:
         return await self.q(
             "SELECT l.*, b.name AS business_name FROM vpn_leads l "
             "LEFT JOIN lead_ai_businesses b ON b.id=l.business_id AND b.enabled=1 "
-            "WHERE l.status='pending' AND l.attempts < ? ORDER BY l.rowid LIMIT ?",
+            "WHERE l.status='pending' AND l.attempts < ? ORDER BY l.purchase_priority DESC,l.rowid LIMIT ?",
             (8, limit),
         )
 
@@ -1184,9 +1192,9 @@ class Store:
             if queue_ai:
                 self._conn.execute(
                     "INSERT OR IGNORE INTO ai_reply_reviews(kind,account_id,peer_id,message_id,sender_id,"
-                    "sender_name,sender_username,incoming,source_url,created_at) "
+                    "sender_name,sender_username,incoming,source_url,created_at,purchase_priority) "
                     "SELECT 'lead',COALESCE(account_id,1),group_id,msg_id,sender_id,sender_name,"
-                    "sender_username,body,msg_link,? FROM vpn_leads WHERE group_id=? AND msg_id=? "
+                    "sender_username,body,msg_link,?,purchase_priority FROM vpn_leads WHERE group_id=? AND msg_id=? "
                     "AND sender_id > 0 AND trim(body) <> '' AND report_msg_id IS NOT NULL",
                     (utcnow(), group_id, msg_id),
                 )
@@ -1768,11 +1776,12 @@ class Store:
             if queue_ai and incoming.strip():
                 self._conn.execute(
                     "INSERT OR IGNORE INTO ai_reply_reviews(kind,account_id,peer_id,message_id,sender_id,"
-                    "sender_name,sender_username,incoming,created_at) SELECT 'dm',?,?,?,?,?,?,?,? "
+                    "sender_name,sender_username,incoming,created_at,purchase_priority) SELECT 'dm',?,?,?,?,?,?,?,?,? "
                     "WHERE NOT EXISTS (SELECT 1 FROM ai_reply_reviews WHERE kind='dm' "
                     "AND account_id=? AND peer_id=? AND message_id>?)",
                     (account_id, sender.id, message_id, sender.id, name, getattr(sender, "username", None),
-                     incoming[:1500], utcnow(), account_id, sender.id, message_id),
+                     incoming[:1500], utcnow(), herald_sales.PRIORITIES.get(vpn_sales_intent(normalize_lead_text(incoming)), 0),
+                     account_id, sender.id, message_id),
                 )
 
     async def record_ai_group_followup(self, account_id: int, group_id: int, sender_id: int,
@@ -1795,8 +1804,9 @@ class Store:
                     "UPDATE ai_reply_reviews SET state='obsolete' WHERE conversation_id=? AND state IN ('queued','ready')",
                     (conversation_id,),
                 )
-            anchor = "" if previous["sales_topic"] == "proxy" else (previous["sent_body"] or previous["draft"] or "")
-            if previous["closed"] or not vpn_sales_intent(normalized, anchor, previous["sales_topic"] or ""):
+            anchor = "" if previous["sales_topic"] in ("proxy", "free") else (previous["sent_body"] or previous["draft"] or "")
+            topic = vpn_sales_intent(normalized, anchor, previous["sales_topic"] or "")
+            if previous["closed"] or not topic:
                 return True
             sent, = self._conn.execute(
                 "SELECT COUNT(*) FROM ai_reply_reviews WHERE conversation_id=? AND state IN ('sent','sending','uncertain')",
@@ -1808,11 +1818,12 @@ class Store:
             source = f"{source.rsplit('/', 1)[0]}/{message_id}" if source and "/" in source else None
             saved = self._conn.execute(
                 "INSERT OR IGNORE INTO ai_reply_reviews(kind,account_id,peer_id,message_id,sender_id,"
-                "sender_name,sender_username,incoming,source_url,created_at,conversation_id,in_reply_to) "
-                "SELECT 'lead',?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM ai_reply_reviews "
+                "sender_name,sender_username,incoming,source_url,created_at,conversation_id,in_reply_to,purchase_priority) "
+                "SELECT 'lead',?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM ai_reply_reviews "
                 "WHERE conversation_id=? AND message_id>?)",
                 (account_id, group_id, message_id, sender_id, previous["sender_name"], previous["sender_username"],
-                 incoming[:1500], source, utcnow(), conversation_id, reply_to, conversation_id, message_id),
+                 incoming[:1500], source, utcnow(), conversation_id, reply_to, herald_sales.PRIORITIES.get(topic, 0),
+                 conversation_id, message_id),
             )
             if saved.rowcount:
                 self._conn.execute(
@@ -2478,6 +2489,7 @@ LEAD_CATEGORY = {
     "purchase": ("🛒", "درخواست خرید"),
     "reseller": ("🤝", "فروشندهٔ VPN / پیشنهاد همکاری"),
     "connectivity": ("📶", "مشکل اتصال"),
+    "trial": ("🧪", "تست قبل از خرید"),
     "free": ("🆓", "درخواست رایگان"),
     "proxy": ("🔌", "درخواست پروکسی"),
     "ad_reply": ("💬", "سؤال دربارهٔ تبلیغ"),
@@ -2551,8 +2563,10 @@ def render_lead(row: Any, replies: Any = (), account: str | None = None, extra: 
         except ValueError:
             pass
     meta_line = "  ·  ".join(filter(None, [f"🤖 {_esc(account)}" if account else "", f"🕐 {when}" if when else ""]))
+    priority = row["purchase_priority"] if "purchase_priority" in row.keys() else 0
+    priority_label = " · اولویت فروش بالا" if priority >= 35 else ""
     lines = [
-        f"{icon} <b>{label}</b>  ·  امتیاز {row['score']}",
+        f"{icon} <b>{label}</b>  ·  امتیاز رادار {row['score']}{priority_label}",
         f"<blockquote>{_esc(body)}</blockquote>",
         f"👤 {who}",
         f"👥 {_esc(row['group_title'])}",
@@ -2871,7 +2885,8 @@ class Poster:
             reply = getattr(msg, "reply_to", None)
             reply_id = getattr(reply, "reply_to_msg_id", None)
             reply_peer = getattr(reply, "reply_to_peer_id", None)
-            local_reply = reply_id and (reply_peer is None or tg_utils.get_peer_id(reply_peer) == chat_id)
+            topic_header = getattr(reply, "forum_topic", False) and not getattr(reply, "reply_to_top_id", None)
+            local_reply = reply_id and not topic_header and (reply_peer is None or tg_utils.get_peer_id(reply_peer) == chat_id)
             sales_auto = bool(os.getenv("HERALD_VPN_CATALOG") and self.st.get("lead_ai") and self.st.get("lead_ai_auto"))
             if (local_reply and body.strip() and isinstance(sender_id, int) and sender_id > 0
                     and not getattr(msg, "fwd_from", None) and sales_auto
@@ -2881,27 +2896,38 @@ class Poster:
                 return
             meta = message_meta(msg)
             verdict = classify_lead(body, meta)
-            direct = not getattr(msg, "fwd_from", None) and not any(meta.get(k) for k in ("from_channel", "via_bot"))
+            ad_text_id = await self.store.ad_id_for_message(chat_id, reply_id) if local_reply else None
+            direct = not getattr(msg, "fwd_from", None) and not any(meta.get(k) for k in ("from_channel", "via_bot", "buttons"))
             vpn_product = VPN_RE.search(PROXY_RE.sub(" ", verdict.normalized)) and not NOT_VPN_CONFIG_RE.search(verdict.normalized)
-            reseller = herald_sales.RESELLER_INTENT.search(verdict.normalized) or (verdict.category == "seller" and (
-                herald_sales.SELLER_AD.search(verdict.normalized)
-                or (PRICE_RE.search(verdict.normalized) and PLAN_RE.search(verdict.normalized))
-            ))
-            if sales_auto and direct and vpn_product and reseller and not herald_sales.DECLINE.search(verdict.normalized):
-                verdict = LeadVerdict(LEAD_REPORT_MIN, "reseller", [*verdict.reasons, "فروشندهٔ سرویس VPN"], verdict.normalized)
-            if (sales_auto and not verdict.report and verdict.category != "seller" and not getattr(msg, "fwd_from", None)
-                    and not any(meta.get(flag) for flag in ("from_channel", "via_bot", "buttons"))):
-                topic = vpn_sales_intent(verdict.normalized)
+            priority = 0
+            if sales_auto and direct:
+                norm = verdict.normalized
+                addressed = bool((reply_id and not topic_header and not ad_text_id) or herald_sales.addressed_elsewhere(norm))
+                topic = None if addressed else vpn_sales_intent(norm, "خرید VPN" if ad_text_id else "")
+                if verdict.category == "seller" and topic not in herald_sales.RESELLER_TOPICS:
+                    if (not addressed and vpn_product and not herald_sales.DECLINE.search(norm)
+                            and not herald_sales.SELLER_SEARCH.search(norm)
+                            and (herald_sales.SELLER_AD.search(norm) or (PRICE_RE.search(norm) and PLAN_RE.search(norm)))):
+                        topic = "reseller"
+                    elif topic not in ("trial", "value") and not herald_sales.SELLER_SEARCH.search(norm):
+                        topic = None
                 if topic:
-                    verdict = LeadVerdict(
-                        LEAD_REPORT_MIN, "proxy" if topic == "proxy" else "purchase",
-                        [*verdict.reasons, "درخواست مستقیم خرید یا پروکسی"], verdict.normalized,
-                    )
+                    category = {"proxy": "proxy", "free": "free", "trial": "trial",
+                                "support": "connectivity", "support_check": "connectivity"}.get(topic, "purchase")
+                    if topic in herald_sales.RESELLER_TOPICS:
+                        category = "reseller"
+                    priority = herald_sales.PRIORITIES.get(topic, 0)
+                    verdict = LeadVerdict(max(verdict.score, LEAD_REPORT_MIN), category, verdict.reasons, norm)
+                else:
+                    category = "seller" if verdict.category == "seller" else "irrelevant"
+                    verdict = LeadVerdict(verdict.score, category, [*verdict.reasons, "بدون درخواست قابل پاسخ"], norm)
+            elif sales_auto and verdict.report:
+                verdict = LeadVerdict(verdict.score, "irrelevant", verdict.reasons, verdict.normalized)
             matches = self.store.matching_lead_businesses(verdict.normalized)
             business_id = None
             if (
                 matches and verdict.category not in ("seller", "reseller")
-                and not any(meta.get(flag) for flag in ("from_channel", "via_bot", "forwarded_channel", "buttons"))
+                and not any(meta.get(flag) for flag in ("from_channel", "via_bot", "forwarded", "forwarded_channel", "buttons"))
                 and (
                     verdict.report or QUESTION_RE.search(verdict.normalized)
                     or BUY_STRONG_RE.search(verdict.normalized) or BUY_FIRST_RE.search(verdict.normalized)
@@ -2912,11 +2938,8 @@ class Poster:
                     [*verdict.reasons, "تطبیق عبارت لید"], verdict.normalized,
                 )
                 business_id = matches[0] if len(matches) == 1 else None
-            ad_text_id = None
-            if local_reply:
-                ad_text_id = await self.store.ad_id_for_message(chat_id, reply_id)
             if (
-                ad_text_id and not verdict.report and verdict.category != "seller"
+                ad_text_id and not sales_auto and not verdict.report and verdict.category != "seller"
                 and (
                     QUESTION_RE.search(verdict.normalized)
                     or BUY_STRONG_RE.search(verdict.normalized)
@@ -2942,7 +2965,7 @@ class Poster:
                 await self.store.bump_stat("lead_irrelevant")
                 return
             free = verdict.category == "free"
-            auto_text = (await self.store.get("free_reply_text") or "").strip() if free and self.st.get("free_reply") else ""
+            auto_text = (await self.store.get("free_reply_text") or "").strip() if free and not sales_auto and self.st.get("free_reply") else ""
             report = not (free and not self.st.get("lead_free"))
             if verdict.category == "proxy" and not self.st.get("lead_proxy"):
                 await self.store.bump_stat("lead_proxy_off")
@@ -2980,7 +3003,7 @@ class Poster:
                     sender_name=(name or "کاربر")[:80], sender_username=getattr(sender, "username", None),
                     group_title=str(title or chat_id)[:120], msg_link=link,
                     body=body[:1500], category=verdict.category, score=verdict.score,
-                    ad_text_id=ad_text_id, business_id=business_id,
+                    ad_text_id=ad_text_id, business_id=business_id, purchase_priority=priority,
                 )
                 await self.store.bump_stat("lead_reported")
             if auto_text:
@@ -2997,8 +3020,8 @@ class Poster:
         g = await self.store.group(chat_id)
         if g is None or self.paused or await self.group_send_guard(chat_id):
             return
-        if AD_LINK_RE.search(text) and (not self.st.get("ad_links") or not group_wants_link(g, self.st)):
-            await self.store.bump_stat("free_auto_nolink")  # a link here would be deleted, maybe muted
+        if AD_LINK_RE.search(text):
+            await self.store.bump_stat("free_auto_nolink")
             return
         lo, hi = sorted((self.st.get("free_delay_min"), self.st.get("free_delay_max")))
         now = time.monotonic()
@@ -3017,9 +3040,9 @@ class Poster:
             await asyncio.sleep(delay)
             if not self.online or self.paused or await self.group_send_guard(chat_id):
                 return
-            if not self.st.get("ad_links") and AD_LINK_RE.search(body):
+            if AD_LINK_RE.search(body):
                 return
-            await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False)
+            await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False, parse_mode=None)
             await self.store.log_reply(chat_id, msg_id, actor_id=0, actor_name="🤖 جواب خودکار", mode="g",
                                        template_id=None, body=body, ok=True)
             await self.store.bump_stat("free_auto")
@@ -4129,7 +4152,7 @@ class Accounts:
                         if sent:
                             await self.store.mark_lead_reported(
                                 group_id, msg_id, queue_ai=bool(self.st.get("lead_ai") and self.st.get("lead_ai_auto"))
-                                and not (row["category"] == "free" and self.st.get("free_reply")),
+                                and (bool(os.getenv("HERALD_VPN_CATALOG")) or not (row["category"] == "free" and self.st.get("free_reply"))),
                             )
                         else:
                             await self.store.record_lead_failure(
@@ -4170,13 +4193,15 @@ class Accounts:
                          delivery_ids: list[int] | None = None) -> str | None:
         """Send text to a lead: mode 'g' = reply in the group, 'p' = private
         message. Returns None on success, otherwise a reason the team can read."""
+        if mode != "p" and AD_LINK_RE.search(text):
+            return "جواب گروه باید بدون لینک و @آیدی باشه."
         poster = self.poster(lead["account_id"])
         if poster is None or not poster.online:
             return "اکانتی که این پیام را دیده الان وصل نیست."
         if error := poster.account_send_guard():
             return error
         client = poster.client
-        format_args = {"parse_mode": None} if plain else {}
+        format_args = {"parse_mode": None} if plain or mode != "p" else {}
         try:
             if mode == "p":
                 peer = await self._resolve_sender(client, lead)
@@ -5449,7 +5474,7 @@ class Control:
         rows = await self.store.q(
             "WITH first_reply AS (SELECT id, ROW_NUMBER() OVER (PARTITION BY sender_id "
             "ORDER BY reviewed_at,id) AS position FROM ai_reply_reviews WHERE state='sent' "
-            "AND sales_topic IN ('interest','price','objection','buy','free','trial') AND reviewed_at IS NOT NULL) "
+            "AND sales_topic IN ('interest','price','objection','buy','value','trial') AND reviewed_at IS NOT NULL) "
             "SELECT r.sales_approach, COUNT(p.review_id) AS paid, COUNT(*) AS exposed "
             "FROM first_reply f JOIN ai_reply_reviews r ON r.id=f.id "
             "LEFT JOIN ai_vpn_purchases p ON p.review_id=r.id "
@@ -5466,14 +5491,15 @@ class Control:
         if parent is not None and row["in_reply_to"]:
             parent = next((turn for turn in previous if turn["outgoing_msg_id"] == row["in_reply_to"]), parent)
         anchor = ""
-        if parent is not None and parent["sales_topic"] != "proxy":
+        if parent is not None and parent["sales_topic"] not in ("proxy", "free"):
             anchor = parent["draft"]
         elif parent is None and lead and lead["ad_text_id"]:
             anchor = "خرید VPN"
-        if lead is not None and lead["category"] == "reseller" and parent is None:
+        if row["kind"] == "lead" and parent is None and herald_sales.addressed_elsewhere(normalized):
+            return None
+        topic = vpn_sales_intent(normalized, anchor or "", (parent["sales_topic"] or "") if parent else "")
+        if lead is not None and lead["category"] == "reseller" and parent is None and topic not in herald_sales.RESELLER_TOPICS:
             topic = "reseller"
-        else:
-            topic = vpn_sales_intent(normalized, anchor or "", (parent["sales_topic"] or "") if parent else "")
         if topic is None:
             return None
         if topic == "price" and parent is not None and not herald_sales.GIGABYTES.search(normalized):
@@ -5483,17 +5509,11 @@ class Control:
         alternatives = self.vpn_desk.approaches(topic)
         results = await self.vpn_sales_results(row["kind"], topic) if len(alternatives) > 1 else {}
         approach = herald_sales.select_approach(alternatives, row["sender_id"], topic, results)
-        links = await self.ai_review_links(row)
+        links = row["kind"] == "dm"
         offer = self.vpn_desk.offer(topic, approach, normalized, links=links)
         sent = {turn["draft"] for turn in previous}
         fresh = tuple(option for option in offer.options if option not in sent)
         return herald_sales.Offer(offer.topic, offer.approach, offer.version, fresh or offer.options, offer.guidance)
-
-    async def ai_review_links(self, row: Any) -> bool:
-        if row["kind"] == "dm":
-            return True
-        group = await self.store.group(row["peer_id"])
-        return bool(group and group["link_mode"] != "off" and (group["link_mode"] == "on" or group["links_ok"] == 1))
 
     def reusable_ai_example(self, body: str) -> bool:
         return (len(body) <= 400 and not re.search(r"\d|[<>\[\]{}]", body) and not herald_sales.CLAIM.search(body)
@@ -5508,7 +5528,7 @@ class Control:
             (row["account_id"], row["kind"], offer.topic, request),
         )
         if matches:
-            links = await self.ai_review_links(row)
+            links = row["kind"] == "dm"
             for match in matches:
                 body = match["body"]
                 if self.reusable_ai_example(body) and (links or not AD_LINK_RE.search(body)):
@@ -5619,7 +5639,10 @@ class Control:
             ]
             scope = f"vpn:{offer.topic}"
             guidance, _ = await self.ai_review_context(row, scope)
-            model, draft = await self.personalized_vpn_copy(row, offer, guidance, history_lines)
+            if row["admin_msg_id"]:
+                model, draft = "catalog", offer.options[0]
+            else:
+                model, draft = await self.personalized_vpn_copy(row, offer, guidance, history_lines)
         else:
             if row["kind"] == "dm":
                 past = await self.ai_review_history(row, before=row["message_id"], limit=5)
@@ -5668,7 +5691,7 @@ class Control:
         text = self.ai_review_header(row)
         if offer:
             text += f"\n<i>پاسخ {fa(turn)} از {fa(herald_sales.MAX_TURNS)} این گفت‌وگو</i>"
-            if offer.topic == "reseller":
+            if offer.topic in herald_sales.RESELLER_TOPICS:
                 text += "\n🤝 <b>پیشنهاد همکاری فروش VPN</b>"
         if history_lines:
             text += "\n<i>پیام‌های قبلی</i>\n" + _esc("\n".join(history_lines))
@@ -5681,12 +5704,21 @@ class Control:
             text += "\n⚠️ این متن لینک دارد یا برای ارسال بیش از حد بلند است. می‌توانی آن را رد کنی."
         if row["kind"] == "dm":
             buttons.append([_b("📜 تاریخچهٔ کامل", f"ar:history:{review_id}")])
-        message = await self.bot.send_message(
-            self.cfg.control_chat_id, text, parse_mode=ParseMode.HTML, reply_markup=_kb(*buttons),
-        )
+        markup = _kb(*buttons)
+        admin_msg_id = row["admin_msg_id"]
+        if admin_msg_id:
+            try:
+                await self.bot.edit_message_text(text, self.cfg.control_chat_id, admin_msg_id,
+                                                 parse_mode=ParseMode.HTML, reply_markup=markup)
+            except TelegramBadRequest as exc:
+                if "not modified" not in str(exc):
+                    raise
+        else:
+            message = await self.bot.send_message(self.cfg.control_chat_id, text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            admin_msg_id = message.message_id
         await self.store.ex(
             "UPDATE ai_reply_reviews SET state='ready',admin_msg_id=? WHERE id=? AND state='queued'",
-            (message.message_id, review_id),
+            (admin_msg_id, review_id),
         )
 
     async def ai_review_loop(self) -> None:
@@ -5697,7 +5729,9 @@ class Control:
             queued = []
             try:
                 if self.ai_review_enabled() and not self.lead_ai._lock.locked():
-                    queued = await self.store.q("SELECT * FROM ai_reply_reviews WHERE state='queued' ORDER BY id LIMIT 1")
+                    queued = await self.store.q(
+                        "SELECT * FROM ai_reply_reviews WHERE state='queued' ORDER BY purchase_priority DESC,id LIMIT 1"
+                    )
                 for row in queued:
                     await self.make_queued_ai_review(row)
             except Exception as exc:
@@ -5755,8 +5789,8 @@ class Control:
         if not body or len(body) > LeadAI.MAX_REPLY_LENGTH:
             await message.reply("یه متن کوتاه تا ۸۰۰ کاراکتر بفرست.")
             return
-        if AD_LINK_RE.search(body) and not await self.ai_review_links(row):
-            await message.reply("این گروه لینک نمی‌پذیره. لطفاً جواب بدون لینک رو بفرست.")
+        if row["kind"] != "dm" and AD_LINK_RE.search(body):
+            await message.reply("برای گروه، جواب بدون لینک و @آیدی رو بفرست.")
             return
         changed = await self.store.ex(
             "UPDATE ai_reply_reviews SET manual_body=?,manual_by=?,manual_input_id=? WHERE id=? AND state='ready'",
@@ -5825,8 +5859,8 @@ class Control:
             if not self.ai_review_enabled() or not row["manual_body"]:
                 await cq.answer("این پیش‌نویس الان قابل ارسال نیست.", show_alert=True)
                 return
-            if AD_LINK_RE.search(row["manual_body"]) and not await self.ai_review_links(row):
-                await cq.answer("گروه الان لینک نمی‌پذیره.", show_alert=True)
+            if row["kind"] != "dm" and AD_LINK_RE.search(row["manual_body"]):
+                await cq.answer("برای گروه، جواب بدون لینک و @آیدی رو بفرست.", show_alert=True)
                 return
             if action == "sendexact" and not self.reusable_ai_example(row["manual_body"]):
                 await cq.answer("این متن برای بازپخش مناسب نیست. می‌تونی یادگیری لحن رو انتخاب کنی.", show_alert=True)
@@ -5851,6 +5885,10 @@ class Control:
             await cq.answer("این پیشنهاد قبلاً بررسی شده، قدیمی است یا ساخت خودکار خاموش است.", show_alert=True)
 
     async def approve_ai_review(self, cq: CallbackQuery, row: Any, manual: str = "") -> None:
+        sent_body = row["manual_body"] if manual else row["draft"]
+        if row["kind"] != "dm" and AD_LINK_RE.search(sent_body or ""):
+            await cq.answer("برای گروه، از «جواب خودم» متن بدون لینک و @آیدی بفرست.", show_alert=True)
+            return
         if row["sales_topic"] and not manual:
             if not self.vpn_offer_is_current(row["sales_topic"], row["sales_approach"], row["catalog_version"]):
                 await self.store.ex("UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state='ready'", (row["id"],))
@@ -5872,7 +5910,6 @@ class Control:
             return
         await cq.answer("در حال ارسال…")
         delivery_ids = [] if row["sales_topic"] else None
-        sent_body = row["manual_body"] if manual else row["draft"]
         uncertain = False
         try:
             if row["kind"] == "dm":
@@ -8027,7 +8064,12 @@ class Panel:
                 except (OSError, ValueError, KeyError, TypeError):
                     lines.append("⚠️ کاتالوگ Raven در دسترس نیست.")
                 counts = await self.store.q("SELECT COUNT(*) AS n FROM ai_vpn_purchases")
-                lines.append(f"خریدهای تأییدشدهٔ منتسب به پاسخ‌ها: {fa(counts[0]['n'])}")
+                outcomes = {r["outcome"]: r["n"] for r in await self.store.q(
+                    "SELECT outcome,COUNT(*) AS n FROM ai_vpn_funnel_events GROUP BY outcome"
+                )}
+                lines += [f"خرید تأییدشدهٔ ریون · {fa(counts[0]['n'])}",
+                          f"اولین دریافت کانفیگ جارویس · {fa(outcomes.get('jarvis_config', 0))}",
+                          f"اولین فروش از ربات اختصاصی نماینده · {fa(outcomes.get('reseller_sale', 0))}"]
         elif cat == "prune":
             pending = await self.store.prune_list()
             lines += [
