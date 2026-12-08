@@ -158,13 +158,14 @@ def lead_match_pattern(phrases: str) -> re.Pattern | None:
     return re.compile(r"(?<!\w)(?:" + "|".join(re.escape(term) for term in terms) + r")(?!\w)")
 
 
-def vpn_sales_intent(normalized: str, previous_reply: str = "") -> str | None:
+def vpn_sales_intent(normalized: str, previous_reply: str = "", previous_topic: str = "") -> str | None:
     if NOT_VPN_CONFIG_RE.search(normalized):
         return None
     return herald_sales.intent(
         normalized, vpn=bool(VPN_RE.search(normalized)), previous_reply=previous_reply,
         only_proxy=bool(PROXY_RE.search(normalized) and not VPN_RE.search(PROXY_RE.sub(" ", normalized))),
         unrelated=bool(OTHER_PRODUCT_RE.search(normalized) or NOT_VPN_CONFIG_RE.search(normalized)),
+        previous_topic=previous_topic,
     )
 
 
@@ -306,13 +307,13 @@ BOT_HANDLE_RE = re.compile(r"@[a-z0-9_]+bot\b|ربات\s+(?:خرید|فروش|م
 @dataclass
 class LeadVerdict:
     score: int
-    category: str          # purchase / connectivity / free / proxy / ad_reply / seller / irrelevant
+    category: str          # purchase / connectivity / free / proxy / ad_reply / business / reseller / seller / irrelevant
     reasons: list[str]
     normalized: str
 
     @property
     def report(self) -> bool:
-        return self.category in ("purchase", "connectivity", "free", "proxy", "ad_reply", "business") and self.score >= LEAD_REPORT_MIN
+        return self.category in ("purchase", "connectivity", "free", "proxy", "ad_reply", "business", "reseller") and self.score >= LEAD_REPORT_MIN
 
 
 def classify_lead(text: str, meta: dict[str, Any] | None = None) -> LeadVerdict:
@@ -743,6 +744,18 @@ CREATE TABLE IF NOT EXISTS ai_reply_reviews (
 CREATE INDEX IF NOT EXISTS idx_ai_review_queue ON ai_reply_reviews(state, id);
 CREATE INDEX IF NOT EXISTS idx_ai_review_scope ON ai_reply_reviews(kind, account_id, scope, reviewed_at);
 
+CREATE TABLE IF NOT EXISTS ai_reply_examples (
+    review_id     INTEGER PRIMARY KEY,
+    account_id    INTEGER NOT NULL,
+    kind          TEXT NOT NULL,
+    topic         TEXT NOT NULL,
+    request_key   TEXT NOT NULL,
+    body          TEXT NOT NULL,
+    mode          TEXT NOT NULL CHECK(mode IN ('tone','exact')),
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_examples_scope ON ai_reply_examples(account_id, kind, topic, review_id);
+
 CREATE TABLE IF NOT EXISTS ai_vpn_purchases (
     review_id INTEGER PRIMARY KEY,
     payment_id INTEGER NOT NULL UNIQUE,
@@ -778,6 +791,10 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("ai_reply_reviews", "outgoing_msg_id", "INTEGER"),
     ("ai_reply_reviews", "in_reply_to", "INTEGER"),
     ("ai_reply_reviews", "conversation_closed", "INTEGER NOT NULL DEFAULT 0"),
+    ("ai_reply_reviews", "manual_body", "TEXT"),
+    ("ai_reply_reviews", "manual_by", "INTEGER"),
+    ("ai_reply_reviews", "manual_input_id", "INTEGER"),
+    ("ai_reply_reviews", "sent_body", "TEXT"),
     ("groups", "account_id", "INTEGER DEFAULT 1"),
     # set when an account was muted, banned or kicked: no other account of
     # ours joins that group afterwards
@@ -1055,14 +1072,14 @@ class Store:
                 tuple(fields[c] for c in cols) + (group_id, msg_id),
             )
 
-    def _claim_lead_slot(self, user_id: int, cooldown_h: int) -> str:
+    def _claim_lead_slot(self, user_id: int, cooldown_h: int, allow_seller: bool = False) -> str:
         """Atomically: 'seller', 'cooldown' or 'ok' (and then the slot is taken)."""
         now = datetime.now(timezone.utc)
         with self._lock:
             row = self._conn.execute(
                 "SELECT last_lead_at, seller FROM lead_senders WHERE user_id=?", (user_id,)
             ).fetchone()
-            if row is not None and row["seller"]:
+            if row is not None and row["seller"] and not allow_seller:
                 return "seller"
             if row is not None and row["last_lead_at"] and cooldown_h > 0:
                 try:
@@ -1079,8 +1096,8 @@ class Store:
             self._conn.commit()
             return "ok"
 
-    async def claim_lead_slot(self, user_id: int, cooldown_h: int) -> str:
-        return self._claim_lead_slot(user_id, cooldown_h)
+    async def claim_lead_slot(self, user_id: int, cooldown_h: int, *, allow_seller: bool = False) -> str:
+        return self._claim_lead_slot(user_id, cooldown_h, allow_seller)
 
     async def set_seller(self, user_id: int, on: bool, by: str = "team") -> None:
         if on:
@@ -1777,8 +1794,8 @@ class Store:
                     "UPDATE ai_reply_reviews SET state='obsolete' WHERE conversation_id=? AND state IN ('queued','ready')",
                     (conversation_id,),
                 )
-            anchor = "" if previous["sales_topic"] == "proxy" else previous["draft"] or ""
-            if previous["closed"] or not vpn_sales_intent(normalized, anchor):
+            anchor = "" if previous["sales_topic"] == "proxy" else (previous["sent_body"] or previous["draft"] or "")
+            if previous["closed"] or not vpn_sales_intent(normalized, anchor, previous["sales_topic"] or ""):
                 return True
             sent, = self._conn.execute(
                 "SELECT COUNT(*) FROM ai_reply_reviews WHERE conversation_id=? AND state IN ('sent','sending','uncertain')",
@@ -1818,11 +1835,31 @@ class Store:
                 root = latest[0]["conversation_id"]
         root = root or row["id"]
         history = await self.q(
-            "SELECT incoming,draft,state,conversation_closed,sales_topic,outgoing_msg_id FROM ai_reply_reviews "
+            "SELECT incoming,COALESCE(sent_body,draft) AS draft,state,conversation_closed,sales_topic,outgoing_msg_id FROM ai_reply_reviews "
             "WHERE (conversation_id=? OR id=?) AND state IN ('sent','sending','uncertain') ORDER BY message_id,id",
             (root, root),
         )
         return root, history
+
+    async def finish_ai_review(self, row: Any, state: str, outgoing: int | None,
+                               body: str, manual: str = "") -> None:
+        now = utcnow()
+        sent = state == "sent"
+        with self._lock, self._conn:
+            changed = self._conn.execute(
+                "UPDATE ai_reply_reviews SET state=?,feedback=?,reviewed_at=?,outgoing_msg_id=?,sent_body=? "
+                "WHERE id=? AND state='sending'",
+                (state, ("manual" if manual else "approved") if sent else None, now, outgoing,
+                 body if sent else None, row["id"]),
+            )
+            if changed.rowcount and sent and manual:
+                request_key = normalize_lead_text(row["incoming"]).strip(" ?!.,")
+                self._conn.execute(
+                    "INSERT INTO ai_reply_examples(review_id,account_id,kind,topic,request_key,body,mode,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (row["id"], row["account_id"], row["kind"], row["sales_topic"] or "manual", request_key,
+                     body, manual, now),
+                )
 
     async def knows_user(self, user_id: int) -> bool:
         """Replies only go to people who wrote first. Never cold-message."""
@@ -2438,6 +2475,7 @@ def message_meta(msg: Any) -> dict[str, Any]:
 
 LEAD_CATEGORY = {
     "purchase": ("🛒", "درخواست خرید"),
+    "reseller": ("🤝", "فروشندهٔ VPN / پیشنهاد همکاری"),
     "connectivity": ("📶", "مشکل اتصال"),
     "free": ("🆓", "درخواست رایگان"),
     "proxy": ("🔌", "درخواست پروکسی"),
@@ -2529,8 +2567,8 @@ def render_lead(row: Any, replies: Any = (), account: str | None = None, extra: 
         line = f"📝 {FEEDBACK_LABELS.get(row['feedback'], row['feedback'])}"
         if row["feedback_by"]:
             line += f" — {_esc(row['feedback_by'])}"
-        if row["feedback"] == "seller":
-            line += "\n🚫 پیام‌های بعدی این فرد دیگر گزارش نمی‌شود"
+        if row["feedback"] == "seller" and row["category"] == "reseller":
+            line += "\n🤝 برای پیشنهاد همکاری علامت خورد"
         status.append(line)
     for r in replies[-3:]:
         where = "پیوی" if r["mode"] == "p" else "گروه"
@@ -2842,6 +2880,13 @@ class Poster:
                 return
             meta = message_meta(msg)
             verdict = classify_lead(body, meta)
+            direct = not getattr(msg, "fwd_from", None) and not any(meta.get(k) for k in ("from_channel", "via_bot"))
+            vpn_product = VPN_RE.search(PROXY_RE.sub(" ", verdict.normalized)) and not NOT_VPN_CONFIG_RE.search(verdict.normalized)
+            reseller = herald_sales.RESELLER_INTENT.search(verdict.normalized) or (
+                verdict.category == "seller" and PRICE_RE.search(verdict.normalized) and PLAN_RE.search(verdict.normalized)
+            )
+            if sales_auto and direct and vpn_product and reseller and not herald_sales.DECLINE.search(verdict.normalized):
+                verdict = LeadVerdict(LEAD_REPORT_MIN, "reseller", [*verdict.reasons, "فروشندهٔ سرویس VPN"], verdict.normalized)
             if (sales_auto and not verdict.report and verdict.category != "seller" and not getattr(msg, "fwd_from", None)
                     and not any(meta.get(flag) for flag in ("from_channel", "via_bot", "buttons"))):
                 topic = vpn_sales_intent(verdict.normalized)
@@ -2853,7 +2898,7 @@ class Poster:
             matches = self.store.matching_lead_businesses(verdict.normalized)
             business_id = None
             if (
-                matches and verdict.category != "seller"
+                matches and verdict.category not in ("seller", "reseller")
                 and not any(meta.get(flag) for flag in ("from_channel", "via_bot", "forwarded_channel", "buttons"))
                 and (
                     verdict.report or QUESTION_RE.search(verdict.normalized)
@@ -2910,8 +2955,8 @@ class Poster:
                 return
             if sender is None or getattr(sender, "bot", False):
                 return
-            # one report per person per N hours, never for someone marked as a seller
-            slot = await self.store.claim_lead_slot(sender_id, self.st.get("lead_cooldown_h"))
+            slot = await self.store.claim_lead_slot(sender_id, self.st.get("lead_cooldown_h"),
+                                                    allow_seller=verdict.category == "reseller")
             if slot != "ok":
                 await self.store.bump_stat("lead_" + slot)
                 return
@@ -4604,6 +4649,32 @@ class LeadAI:
             return model, offer.options[choice - 1]
         return "catalog", offer.options[0]
 
+    async def rewrite_vpn_copy(self, body: str, profile: str, examples: list[str], feedback: str) -> tuple[str, str]:
+        protected, facts = herald_sales.lock_reply_facts(body)
+        try:
+            url, model, key = await self._connection()
+            model = await asyncio.to_thread(self._model_id, url, model, key)
+            system = (
+                "این جواب فروش را کوتاه و طبیعی، با سبک ادمین بازنویسی کن. معنی و هدف جواب را حفظ کن. "
+                "همهٔ نشان‌های [F1] و مانند آن را به همان ترتیب، هرکدام دقیقاً یک‌بار کپی کن. "
+                "قیمت، وعده، راه تماس، اسم محصول یا مطلب تازه اضافه نکن. نمونه‌ها فقط برای سبک‌اند. "
+                'فقط JSON با یک کلید reply برگردان. '
+                + profile + feedback
+            )
+            payload = json.dumps({"جواب پایه": protected, "نمونه‌های مجاز": examples}, ensure_ascii=False)
+            schema = {"type": "object", "properties": {"reply": {"type": "string"}}, "required": ["reply"],
+                      "additionalProperties": False}
+            async with self._lock:
+                content = await asyncio.to_thread(self._completion, url, model, key, system, payload,
+                                                  max_tokens=260, response_schema=schema)
+            reply = json.loads(content)["reply"]
+            rewritten = herald_sales.restore_reply_facts(reply, facts)
+            if rewritten and len(rewritten) <= self.MAX_REPLY_LENGTH:
+                return model, rewritten
+        except (LeadAIError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        return "catalog", body
+
     def _generate(self, url: str, model: str, key: str, message: str, facts: str,
                   campaign: str, business: str, guidance: str = "", history: str = "",
                   for_review: bool = False) -> tuple[str, str]:
@@ -4733,6 +4804,7 @@ class Control:
         catalog = os.getenv("HERALD_VPN_CATALOG", "").strip()
         self.vpn_desk = herald_sales.SalesDesk(catalog) if catalog else None
         self._ai_drafts: dict[tuple[int, int], LeadAIDraft] = {}
+        self._manual_ai_prompts: dict[int, tuple[int, int, float]] = {}
         self._ai_sending: set[tuple[int, int]] = set()
         self._lead_delivering: set[tuple[int, int]] = set()
         self._dm_delivering: set[tuple[int, int]] = set()
@@ -5042,6 +5114,7 @@ class Control:
             (cmd("peak"), p.cmd_peak),
             (cmd("voices"), p.cmd_voices),
             (cmd("settings"), p.cmd_settings),
+            (cmd("ai_examples"), p.cmd_ai_examples),
             (cmd("leads"), p.cmd_leads),
             (cmd("cancel"), p.cmd_cancel),
             # quick text commands, kept for anyone used to them
@@ -5054,6 +5127,7 @@ class Control:
             (cmd("pause"), self.cmd_pause),
             (cmd("resume"), self.cmd_resume),
             (cmd("leadcsv"), self.cmd_leadcsv),
+            (self.is_manual_ai_reply, self.on_manual_ai_reply),
             # an open "send me a text / link / voice" prompt takes the next message
             (p.is_awaited, p.on_input),
             # anything that is a reply and not a command is a DM answer
@@ -5136,6 +5210,7 @@ class Control:
             BotCommand(command="texts", description="متن‌های تبلیغ"),
             BotCommand(command="queue", description="صف عضویت"),
             BotCommand(command="leads", description="سرنخ‌ها و پاسخ‌های آماده"),
+            BotCommand(command="ai_examples", description="جواب‌های دستی ذخیره‌شده"),
             BotCommand(command="settings", description="تنظیمات"),
             BotCommand(command="cancel", description="لغو ورودی در انتظار"),
             BotCommand(command="help", description="راهنما"),
@@ -5185,7 +5260,18 @@ class Control:
                 if lead["sender_id"]:
                     if feedback == "seller":
                         await self.store.set_seller(lead["sender_id"], True)
-                        note = " · دیگر از این فرد گزارشی نمی‌آید"
+                        normalized = normalize_lead_text(lead["body"] or "")
+                        if self.vpn_desk and VPN_RE.search(PROXY_RE.sub(" ", normalized)) and not NOT_VPN_CONFIG_RE.search(normalized):
+                            await self.store.update_lead(gid, mid, category="reseller")
+                            if self.ai_review_enabled():
+                                await self.store.mark_lead_reported(gid, mid, queue_ai=True)
+                                await self.store.ex(
+                                    "UPDATE ai_reply_reviews SET state='queued',admin_msg_id=NULL,manual_body=NULL,"
+                                    "manual_by=NULL,manual_input_id=NULL "
+                                    "WHERE kind='lead' AND peer_id=? AND message_id=? AND state IN ('ready','obsolete','failed') "
+                                    "AND COALESCE(sales_topic,'')<>'reseller'", (gid, mid),
+                                )
+                            note = " · برای همکاری بررسی می‌شود"
                     elif lead["feedback"] == "seller":
                         await self.store.set_seller(lead["sender_id"], False)
                 await self._redraw_lead(cq.message.chat.id, cq.message.message_id, gid, mid)
@@ -5324,7 +5410,8 @@ class Control:
     async def _ai_reply_unavailable(self, lead: Any) -> str:
         if not self.st.get("lead_ai"):
             return "پیشنهاد هوش مصنوعی خاموش است."
-        if lead["feedback"] in ("seller", "irrelevant") or not (lead["body"] or "").strip():
+        blocked_seller = lead["feedback"] == "seller" and lead["category"] != "reseller"
+        if lead["feedback"] == "irrelevant" or blocked_seller or not (lead["body"] or "").strip():
             return "این سرنخ برای پیشنهاد پاسخ آماده نیست."
         lead_id = (lead["group_id"], lead["msg_id"])
         if (lead_id in self._ai_sending or lead_id in self._lead_delivering
@@ -5359,7 +5446,8 @@ class Control:
             "LEFT JOIN ai_vpn_purchases p ON p.review_id=r.id "
             "LEFT JOIN ai_vpn_prior_customers previous ON previous.review_id=r.id "
             "WHERE f.position=1 AND r.kind=? AND r.sales_topic=? AND r.reviewed_at<=? "
-            "AND previous.review_id IS NULL GROUP BY r.sales_approach", (kind, topic, cutoff),
+            "AND previous.review_id IS NULL AND COALESCE(r.feedback,'')<>'manual' "
+            "GROUP BY r.sales_approach", (kind, topic, cutoff),
         )
         return {r["sales_approach"]: (r["paid"], r["exposed"]) for r in rows}
 
@@ -5373,7 +5461,10 @@ class Control:
             anchor = parent["draft"]
         elif parent is None and lead and lead["ad_text_id"]:
             anchor = "خرید VPN"
-        topic = vpn_sales_intent(normalized, anchor or "")
+        if lead is not None and lead["category"] == "reseller" and parent is None:
+            topic = "reseller"
+        else:
+            topic = vpn_sales_intent(normalized, anchor or "", (parent["sales_topic"] or "") if parent else "")
         if topic is None:
             return None
         if topic == "price" and parent is not None and not herald_sales.GIGABYTES.search(normalized):
@@ -5383,13 +5474,42 @@ class Control:
         alternatives = self.vpn_desk.approaches(topic)
         results = await self.vpn_sales_results(row["kind"], topic) if len(alternatives) > 1 else {}
         approach = herald_sales.select_approach(alternatives, row["sender_id"], topic, results)
-        group = await self.store.group(row["peer_id"]) if lead is not None else None
-        links = row["kind"] == "dm" or bool(group and (group["link_mode"] == "on" or group["links_ok"] == 1)
-                                                and group["link_mode"] != "off")
+        links = await self.ai_review_links(row)
         offer = self.vpn_desk.offer(topic, approach, normalized, links=links)
         sent = {turn["draft"] for turn in previous}
         fresh = tuple(option for option in offer.options if option not in sent)
         return herald_sales.Offer(offer.topic, offer.approach, offer.version, fresh or offer.options, offer.guidance)
+
+    async def ai_review_links(self, row: Any) -> bool:
+        if row["kind"] == "dm":
+            return True
+        group = await self.store.group(row["peer_id"])
+        return bool(group and group["link_mode"] != "off" and (group["link_mode"] == "on" or group["links_ok"] == 1))
+
+    def reusable_ai_example(self, body: str) -> bool:
+        return (len(body) <= 400 and not re.search(r"\d|[<>\[\]{}]", body) and not herald_sales.CLAIM.search(body)
+                and self.ai_review_sendable(body, True))
+
+    async def personalized_vpn_copy(self, row: Any, offer: herald_sales.Offer, feedback: str,
+                                    history: list[str]) -> tuple[str, str]:
+        samples = await self.store.q(
+            "SELECT body,mode,kind,topic,request_key FROM ai_reply_examples WHERE account_id=? "
+            "ORDER BY (kind=? AND topic=?) DESC, review_id DESC LIMIT 12",
+            (row["account_id"], row["kind"], offer.topic),
+        )
+        if not samples:
+            return await self.lead_ai.choose_vpn_copy(row["incoming"], offer, feedback, history)
+        request = normalize_lead_text(row["incoming"]).strip(" ?!.,")
+        links = await self.ai_review_links(row)
+        reusable = [sample for sample in samples if sample["mode"] == "exact" and self.reusable_ai_example(sample["body"])]
+        for sample in reusable:
+            body = sample["body"]
+            if (sample["kind"] == row["kind"] and sample["topic"] == offer.topic and sample["request_key"] == request
+                    and (links or not AD_LINK_RE.search(body))):
+                return "manual-template", body
+        profile = herald_sales.style_profile([sample["body"] for sample in samples])
+        public = [self.vpn_desk.allowed_links(sample["body"]) for sample in reusable[:3]]
+        return await self.lead_ai.rewrite_vpn_copy(offer.options[0], profile, public, feedback)
 
     def ai_review_sendable(self, body: str, sales: bool) -> bool:
         if sales:
@@ -5414,7 +5534,8 @@ class Control:
         guidance = "\n".join(AI_FEEDBACK_REASONS[key][1] for key in dict.fromkeys(r["feedback"] for r in reasons)
                              if key in AI_FEEDBACK_REASONS)
         examples = await self.store.q(
-            "SELECT state, draft FROM ai_reply_reviews WHERE kind=? AND account_id=? AND scope=? "
+            "SELECT state, CASE WHEN state='sent' THEN COALESCE(sent_body,draft) ELSE draft END AS draft "
+            "FROM ai_reply_reviews WHERE kind=? AND account_id=? AND scope=? "
             "AND peer_id=? AND sender_id=? AND state IN ('sent','rejected') AND draft IS NOT NULL "
             "ORDER BY reviewed_at DESC, id DESC LIMIT 2", (*scoped, row["peer_id"], row["sender_id"]),
         )
@@ -5453,7 +5574,8 @@ class Control:
             return None
         return {"group_id": row["peer_id"], "msg_id": row["message_id"], "account_id": row["account_id"],
                 "sender_id": row["sender_id"], "sender_name": row["sender_name"],
-                "sender_username": row["sender_username"], "body": row["incoming"], "feedback": None, "ad_text_id": None}
+                "sender_username": row["sender_username"], "body": row["incoming"], "feedback": None, "ad_text_id": None,
+                "category": None}
 
     async def make_queued_ai_review(self, row: Any) -> None:
         revision = self._ai_settings_revision
@@ -5483,7 +5605,7 @@ class Control:
             ]
             scope = f"vpn:{offer.topic}"
             guidance, _ = await self.ai_review_context(row, scope)
-            model, draft = await self.lead_ai.choose_vpn_copy(row["incoming"], offer, guidance, history_lines)
+            model, draft = await self.personalized_vpn_copy(row, offer, guidance, history_lines)
         else:
             if row["kind"] == "dm":
                 past = await self.ai_review_history(row, before=row["message_id"], limit=5)
@@ -5532,11 +5654,13 @@ class Control:
         text = self.ai_review_header(row)
         if offer:
             text += f"\n<i>پاسخ {fa(turn)} از {fa(herald_sales.MAX_TURNS)} این گفت‌وگو</i>"
+            if offer.topic == "reseller":
+                text += "\n🤝 <b>پیشنهاد همکاری فروش VPN</b>"
         if history_lines:
             text += "\n<i>پیام‌های قبلی</i>\n" + _esc("\n".join(history_lines))
         text += f"\n\n<b>پیشنهاد مدل</b>\n<blockquote>{_esc(draft[:1000])}</blockquote>"
         review_id = row["id"]
-        buttons = [[_b("👎 نامناسب", f"ar:reject:{review_id}")]]
+        buttons = [[_b("👎 نامناسب", f"ar:reject:{review_id}")], [_b("✍️ جواب خودم", f"ar:manual:{review_id}")]]
         if self.ai_review_sendable(draft, offer is not None):
             buttons[0].insert(0, _b("✅ تأیید و ارسال", f"ar:send:{review_id}"))
         else:
@@ -5598,6 +5722,48 @@ class Control:
         finally:
             self._dm_delivering.discard(thread)
 
+    def is_manual_ai_reply(self, message: Message) -> bool:
+        return bool(message.chat.id == self.cfg.control_chat_id and message.reply_to_message
+                    and message.reply_to_message.message_id in self._manual_ai_prompts)
+
+    async def on_manual_ai_reply(self, message: Message) -> None:
+        prompt = message.reply_to_message.message_id
+        review_id, reviewer, expiry = self._manual_ai_prompts[prompt]
+        if reviewer != message.from_user.id or expiry <= time.monotonic():
+            await message.reply("مهلت این پاسخ گذشته. دوباره «جواب خودم» رو بزن.")
+            return
+        rows = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (review_id,))
+        if not rows:
+            await message.reply("این پیش‌نویس دیگه در دسترس نیست.")
+            return
+        row = rows[0]
+        body = (message.text or "").strip()
+        if not body or len(body) > LeadAI.MAX_REPLY_LENGTH:
+            await message.reply("یه متن کوتاه تا ۸۰۰ کاراکتر بفرست.")
+            return
+        if AD_LINK_RE.search(body) and not await self.ai_review_links(row):
+            await message.reply("این گروه لینک نمی‌پذیره. لطفاً جواب بدون لینک رو بفرست.")
+            return
+        changed = await self.store.ex(
+            "UPDATE ai_reply_reviews SET manual_body=?,manual_by=?,manual_input_id=? WHERE id=? AND state='ready'",
+            (body, reviewer, message.message_id, review_id),
+        )
+        if not changed.rowcount:
+            await message.reply("این پیش‌نویس دیگه قابل ارسال نیست.")
+            return
+        self._manual_ai_prompts.pop(prompt, None)
+        key = f"{review_id}:{message.message_id}"
+        buttons = [[_b("✅ ارسال و یادگیری لحن", f"ar:sendtone:{key}")]]
+        notice = "لحن این متن برای جواب‌های بعدی به کار می‌ره."
+        if self.reusable_ai_example(body):
+            buttons.append([_b("📌 ارسال و ذخیره عین متن", f"ar:sendexact:{key}")])
+            notice += " فقط اگه متن عمومیه و اطلاعات شخصی نداره، عین متن رو ذخیره کن."
+        buttons.append([_b("↩️ برگشت به پیشنهاد مدل", f"ar:manualback:{key}")])
+        await self.bot.edit_message_text(
+            f"{self.ai_review_header(row)}\n\n<b>جواب تو</b>\n<blockquote>{_esc(body)}</blockquote>\n{_esc(notice)}",
+            self.cfg.control_chat_id, row["admin_msg_id"], parse_mode=ParseMode.HTML, reply_markup=_kb(*buttons),
+        )
+
     async def on_ai_review(self, cq: CallbackQuery) -> None:
         if not self._admin_pm(cq.message.chat, cq.from_user) or cq.message.chat.id != self.cfg.control_chat_id:
             return
@@ -5614,7 +5780,45 @@ class Control:
         if row["admin_msg_id"] != cq.message.message_id:
             await cq.answer("این دکمه به پیش‌نویس دیگری تعلق دارد.", show_alert=True)
             return
-        if action == "reason" and len(args) == 2 and args[1] in AI_FEEDBACK_REASONS and row["state"] == "rejected":
+        if action == "manual" and row["state"] == "ready":
+            now = time.monotonic()
+            self._manual_ai_prompts = {key: entry for key, entry in self._manual_ai_prompts.items()
+                                       if entry[2] > now and entry[0] != review_id}
+            await cq.answer("جوابت رو بنویس.")
+            prompt = await self.bot.send_message(
+                self.cfg.control_chat_id, "برای این پیش‌نویس، جواب خودت رو روی همین پیام ریپلای کن.",
+                reply_to=row["admin_msg_id"],
+            )
+            self._manual_ai_prompts[prompt.message_id] = (review_id, cq.from_user.id, now + 600)
+        elif action in ("manualback", "sendtone", "sendexact") and row["state"] == "ready":
+            if row["manual_by"] != cq.from_user.id or row["manual_input_id"] != _arg(args, 1):
+                await cq.answer("این تأیید برای جواب دستی فعلی نیست.", show_alert=True)
+                return
+            if action == "manualback":
+                changed = await self.store.ex(
+                    "UPDATE ai_reply_reviews SET manual_body=NULL,manual_by=NULL,manual_input_id=NULL "
+                    "WHERE id=? AND state='ready' AND manual_input_id=?", (review_id, row["manual_input_id"]),
+                )
+                if not changed.rowcount:
+                    await cq.answer("پیش‌نویس تغییر کرده. آخرین کارت رو بررسی کن.", show_alert=True)
+                    return
+                buttons = [[_b("👎 نامناسب", f"ar:reject:{review_id}")], [_b("✍️ جواب خودم", f"ar:manual:{review_id}")]]
+                if self.ai_review_sendable(row["draft"], bool(row["sales_topic"])):
+                    buttons[0].insert(0, _b("✅ تأیید و ارسال", f"ar:send:{review_id}"))
+                await cq.answer("برگشت به پیش‌نویس مدل.")
+                await self.show_ai_review_result(cq, row, "پیشنهاد مدل", buttons, answer=False)
+                return
+            if not self.ai_review_enabled() or not row["manual_body"]:
+                await cq.answer("این پیش‌نویس الان قابل ارسال نیست.", show_alert=True)
+                return
+            if AD_LINK_RE.search(row["manual_body"]) and not await self.ai_review_links(row):
+                await cq.answer("گروه الان لینک نمی‌پذیره.", show_alert=True)
+                return
+            if action == "sendexact" and not self.reusable_ai_example(row["manual_body"]):
+                await cq.answer("این متن برای بازپخش مناسب نیست. می‌تونی یادگیری لحن رو انتخاب کنی.", show_alert=True)
+                return
+            await self.approve_ai_review(cq, row, manual="exact" if action == "sendexact" else "tone")
+        elif action == "reason" and len(args) == 2 and args[1] in AI_FEEDBACK_REASONS and row["state"] == "rejected":
             await self.store.ex("UPDATE ai_reply_reviews SET feedback=?,reviewed_at=? WHERE id=? AND state='rejected'",
                                 (args[1], utcnow(), review_id))
             await self.show_ai_review_result(cq, row, f"👎 رد شد · {AI_FEEDBACK_REASONS[args[1]][0]}")
@@ -5626,53 +5830,55 @@ class Control:
             if changed.rowcount:
                 reasons = [[_b(label, f"ar:reason:{review_id}:{key}")] for key, (label, _) in AI_FEEDBACK_REASONS.items()]
                 await self.show_ai_review_result(cq, row, "👎 رد شد و متن ذخیره شد. علت را هم می‌توانی مشخص کنی.", reasons)
-        elif (action == "send" and row["state"] == "ready" and self.ai_review_enabled()
+        elif (action == "send" and row["state"] == "ready" and not row["manual_body"] and self.ai_review_enabled()
               and self.ai_review_sendable(row["draft"], bool(row["sales_topic"]))):
             await self.approve_ai_review(cq, row)
         else:
             await cq.answer("این پیشنهاد قبلاً بررسی شده، قدیمی است یا ساخت خودکار خاموش است.", show_alert=True)
 
-    async def approve_ai_review(self, cq: CallbackQuery, row: Any) -> None:
-        if row["sales_topic"]:
+    async def approve_ai_review(self, cq: CallbackQuery, row: Any, manual: str = "") -> None:
+        if row["sales_topic"] and not manual:
             if not self.vpn_offer_is_current(row["sales_topic"], row["sales_approach"], row["catalog_version"]):
                 await self.store.ex("UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state='ready'", (row["id"],))
                 await cq.answer("قیمت یا شرایط تغییر کرده. این پیشنهاد دیگر قابل ارسال نیست.", show_alert=True)
                 return
         changed = await self.store.ex(
             "UPDATE ai_reply_reviews SET state='sending',reviewer_id=? WHERE id=? AND state='ready' "
+            "AND manual_input_id IS ? "
             "AND (conversation_id IS NULL OR (EXISTS (SELECT 1 FROM ai_reply_reviews root "
             "WHERE root.id=ai_reply_reviews.conversation_id AND root.conversation_closed=0) "
             "AND NOT EXISTS (SELECT 1 FROM ai_reply_reviews pending "
             "WHERE pending.conversation_id=ai_reply_reviews.conversation_id AND pending.state='sending') "
             "AND (SELECT COUNT(*) FROM ai_reply_reviews prior WHERE prior.conversation_id=ai_reply_reviews.conversation_id "
             "AND prior.state IN ('sent','uncertain')) < ?))",
-            (cq.from_user.id, row["id"], herald_sales.MAX_TURNS),
+            (cq.from_user.id, row["id"], row["manual_input_id"] if manual else None, herald_sales.MAX_TURNS),
         )
         if not changed.rowcount:
             await cq.answer("این پیشنهاد قبلاً بررسی شده یا گفت‌وگو بسته است.", show_alert=True)
             return
         await cq.answer("در حال ارسال…")
         delivery_ids = [] if row["sales_topic"] else None
+        sent_body = row["manual_body"] if manual else row["draft"]
         uncertain = False
         try:
             if row["kind"] == "dm":
-                error = await self.send_ai_review_dm(row, delivery_ids)
+                error = await self.send_ai_review_dm(dict(row, draft=sent_body), delivery_ids)
             else:
                 lead = await self.ai_review_lead(row)
                 error = await self._ai_reply_unavailable(lead) if lead is not None else "لید دیگر موجود نیست."
                 if not error:
-                    error = await self._deliver(lead, row["draft"], "g", cq.from_user, None, plain=True,
+                    error = await self._deliver(lead, sent_body, "g", cq.from_user, None, plain=True,
                                                 delivery_ids=delivery_ids)
         except Exception as exc:
             log.warning("approved draft delivery failed: %s", type(exc).__name__)
             error = "نتیجهٔ ارسال مشخص نیست. قبل از ارسال دوباره، گفتگو را بررسی کن."
             uncertain = True
-        await self.store.ex(
-            "UPDATE ai_reply_reviews SET state=?,feedback=?,reviewed_at=?,outgoing_msg_id=? WHERE id=? AND state='sending'",
-            ("uncertain" if uncertain else "failed" if error else "sent", None if error else "approved", utcnow(),
-             delivery_ids[0] if delivery_ids else None, row["id"]),
+        await self.store.finish_ai_review(
+            row, "uncertain" if uncertain else "failed" if error else "sent", delivery_ids[0] if delivery_ids else None,
+            sent_body, manual,
         )
-        await self.show_ai_review_result(cq, row, f"⚠️ {error}" if error else "✅ تأیید، ارسال و ثبت شد.", answer=False)
+        status = "✅ جواب تو ارسال و ذخیره شد." if manual else "✅ تأیید، ارسال و ثبت شد."
+        await self.show_ai_review_result(cq, dict(row, draft=sent_body), f"⚠️ {error}" if error else status, answer=False)
 
     async def show_ai_review_result(self, cq: CallbackQuery, row: Any, status: str,
                                     buttons: list | None = None, *, answer: bool = True) -> None:
@@ -6610,6 +6816,8 @@ class Panel:
             "setn": self.r_setn,
             "setrst": self.r_setrst,
             "aitest": self.r_lead_ai_test,
+            "aiex": self.r_ai_examples,
+            "aiexstyle": self.r_ai_example_style_only,
             "aibiz": self.r_lead_ai_businesses,
             "in": self.r_input,
             "cancel": self.r_cancel,
@@ -6723,6 +6931,9 @@ class Panel:
 
     async def cmd_settings(self, m: Message) -> None:
         await self._send(m, await self.v_settings(), "settings")
+
+    async def cmd_ai_examples(self, m: Message) -> None:
+        await self._send(m, await self.v_ai_examples())
 
     async def cmd_leads(self, m: Message) -> None:
         await self._send(m, await self.v_leads(), "leads")
@@ -7779,7 +7990,7 @@ class Panel:
                 lines.append("🛑 ترمز فعال: " + "، ".join(_esc(x) for x in braked))
         elif cat == "lead":
             sellers = await self.store.sellers_count()
-            lines += ["", f"← {fa(sellers)} نفر به‌عنوان فروشنده علامت خورده‌اند و دیگر گزارش نمی‌شوند."]
+            lines += ["", f"← {fa(sellers)} نفر به‌عنوان فروشنده علامت خورده‌اند. فروشنده‌های VPN در مسیر همکاری می‌آیند."]
         elif cat == "ai":
             url, model = await self.c.lead_ai.settings()
             facts = await self.c.lead_ai.business_context()
@@ -7844,7 +8055,7 @@ class Panel:
         if cat == "ai":
             rows.insert(-1, [_b("🔗 آدرس API", "h:in:leadapi"), _b("🧠 نام مدل", "h:in:leadmodel")])
             rows.insert(-1, [_b("🏢 کسب‌وکارها", "h:aibiz:0"), _b("📋 قواعد مشترک", "h:in:leadfacts")])
-            rows.insert(-1, [_b("🧪 تست API", "h:aitest")])
+            rows.insert(-1, [_b("🧪 تست API", "h:aitest"), _b("✍️ جواب‌های ذخیره‌شده", "h:aiex:0")])
         if cat in ("lead", "free", "ai"):
             rows.append([_b("🔙 سرنخ‌ها", "h:leads"), _b(*HOME_BTN)])
         else:
@@ -7853,6 +8064,38 @@ class Panel:
 
     async def r_setcat(self, cq, args) -> View:
         return await self.v_setcat(args[0] if args else "post")
+
+    async def v_ai_examples(self, page: int = 0) -> View:
+        counts = await self.store.q("SELECT COUNT(*) AS n FROM ai_reply_examples")
+        total = counts[0]["n"]
+        per = 5
+        pages = max(1, (total + per - 1) // per)
+        page = max(0, min(page, pages - 1))
+        items = await self.store.q(
+            "SELECT review_id,body,mode FROM ai_reply_examples ORDER BY review_id DESC LIMIT ? OFFSET ?",
+            (per, page * per),
+        )
+        lines = [f"✍️ <b>جواب‌های دستی ذخیره‌شده</b> · {fa(total)}", _SEP]
+        if not items:
+            lines.append("روی یک پیش‌نویس «جواب خودم» رو بزن و جوابت رو بفرست تا اینجا ذخیره بشه.")
+        buttons = []
+        for item in items:
+            kind = "بازپخش عین متن" if item["mode"] == "exact" else "یادگیری لحن"
+            review_id = item["review_id"]
+            lines.append(f"#{fa(review_id)} · {kind}\n<blockquote>{_esc(_short(item['body'], 530))}</blockquote>")
+            if item["mode"] == "exact":
+                buttons.append([_b(f"فقط لحن #{fa(review_id)}", f"h:aiexstyle:{review_id}:{page}")])
+        return View("\n".join(lines), _kb(*buttons, self._pager("aiex", page, pages),
+                                             [_b("🔙 هوش مصنوعی لید", "h:setc:ai")]))
+
+    async def r_ai_examples(self, cq, args) -> View:
+        return await self.v_ai_examples(_arg(args, 0))
+
+    async def r_ai_example_style_only(self, cq, args) -> View:
+        await self.store.ex("UPDATE ai_reply_examples SET mode='tone' WHERE review_id=? AND mode='exact'", (_arg(args, 0),))
+        view = await self.v_ai_examples(_arg(args, 1))
+        view.toast = "بازپخش عین متن غیرفعال شد."
+        return view
 
     async def v_lead_ai_businesses(self, page: int = 0, notice: str = "") -> View:
         businesses = await self.store.lead_ai_businesses()
