@@ -169,6 +169,14 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(sales.restore_reply_facts("[F1] قیمت جدید ۱۴۰ تومن توی [F2] و [F3].", facts))
         self.assertIsNone(sales.restore_reply_facts("[F1] برو توی [F2].", facts))
 
+    async def test_model_edits_invitation_after_immutable_price_sentence(self):
+        body = "۳۰ گیگ برای ۳۰ روز می‌شه ۱۲۹٬۰۰۰ تومن. توی @Ravens_robot بزن روی «خرید سرویس»."
+        with self.mock_chat_completion('{"reply":"اگه VPN می‌خوای، یه سر به [F2] بزن و [F3] رو انتخاب کن."}') as complete:
+            source, reply = await self.control.lead_ai.rewrite_vpn_copy(body, "لحن خودمونی", [], "")
+        self.assertIn('"جواب پایه": "توی [F2] بزن روی [F3]."', complete.call_args.args[4])
+        self.assertEqual(source, "test-80b")
+        self.assertEqual(reply, "۳۰ گیگ برای ۳۰ روز می‌شه ۱۲۹٬۰۰۰ تومن. اگه VPN می‌خوای، یه سر به @Ravens_robot بزن و «خرید سرویس» رو انتخاب کن.")
+
     async def approve(self, row):
         cb = SimpleNamespace(
             data=f"ar:send:{row['id']}", from_user=SimpleNamespace(id=10, first_name="owner", last_name=""),
