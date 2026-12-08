@@ -69,17 +69,97 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["state"], "obsolete")
         self.bot.send_message.assert_not_awaited()
 
-    async def test_proxy_goes_to_jarvis_and_vpn_or_free_configuration_goes_to_raven(self):
-        for index, (question, handle, topic) in enumerate((
-            ("پروکسی تلگرام دارین؟", "JarvisVPN_Robot", "proxy"),
-            ("فیلترشکن می‌خوام", "Ravens_robot", "interest"),
-            ("کانفیگ رایگان دارین؟", "Ravens_robot", "trial"),
+    async def test_proxy_and_free_go_to_jarvis_while_paid_and_trial_go_to_raven(self):
+        for index, (question, name, topic) in enumerate((
+            ("پروکسی تلگرام دارین؟", "جارویس", "proxy"),
+            ("فیلترشکن می‌خوام", "ریون", "interest"),
+            ("کانفیگ رایگان دارین؟", "جارویس", "free"),
+            ("قبل خرید می‌تونم تست کنم؟", "ریون", "trial"),
         ), 1):
             with self.mock_chat_completion('{"choice": 1}'):
                 result = await self.group_review(question, index)
             self.assertEqual(result["sales_topic"], topic)
             self.assertEqual(result["state"], "ready")
-            self.assertIn(handle, result["draft"])
+            self.assertIn(name, result["draft"])
+            self.assertFalse(herald.AD_LINK_RE.search(result["draft"]))
+
+    async def test_real_messages_are_ranked_by_intent_and_side_conversations_are_skipped(self):
+        poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
+        sender = AsyncMock(return_value=SimpleNamespace(bot=False, first_name="مشتری", last_name=""))
+        cases = (
+            ("دوستان فیلترشکن می‌خوام، کسی داره بفرسته؟", "free", "جارویس"),
+            ("کسی فروشنده کانفیگ وی‌توری ارزون و پرسرعت و بدون قطعی می‌شناسه؟", "value", "۱۲۹٬۰۰۰"),
+            ("یکی یه کانفیگ بده", "free", "جارویس"),
+            ("من فیلتر شکنم خریدم ولی وصل نمیشم", "support_check", "از کدوم سرویس گرفتی؟"),
+            ("پروکسی فرق داره", None, None),
+            ("بیا یه چنل بهت بدم پروکسی داره", None, None),
+            ("یکی پروکسی خوبی اگه داری میتونی بفرستی", "proxy", "جارویس"),
+            ("اسم مخاطب، پروکسی خوبی اگه داری میتونی بفرستی", None, None),
+            ("کسی پروکسی داره که وصل بشه", "proxy", "جارویس"),
+            ("بچه‌ها وی پی ان شمام وصل نمیشه؟", None, None),
+            ("۳۰ گیگ چنده؟", "price", "۱۲۹٬۰۰۰"),
+            ("فیلترشکن ریون رو خریدم ولی وصل نمیشم", "support", "پشتیبانی"),
+        )
+        for msg_id, (question, expected, _) in enumerate(cases, 1):
+            await poster._radar(-1000, SimpleNamespace(id=msg_id, sender_id=200 + msg_id, message=question), sender)
+            lead = await self.store.lead(-1000, msg_id)
+            self.assertEqual(lead is not None, expected is not None, question)
+        pending = await self.store.pending_leads(limit=len(cases))
+        self.assertLess([row["msg_id"] for row in pending].index(2), [row["msg_id"] for row in pending].index(1))
+        for lead in pending:
+            msg_id = lead["msg_id"]
+            await self.store.update_lead(-1000, msg_id, report_msg_id=100 + msg_id)
+            await self.store.mark_lead_reported(-1000, msg_id, queue_ai=True)
+            row, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE message_id=?", (msg_id,))
+            with self.mock_chat_completion('{"choice": 1}'):
+                await self.control.make_queued_ai_review(row)
+            result, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (row["id"],))
+            _, topic, expected = cases[msg_id - 1]
+            self.assertEqual(result["sales_topic"], topic)
+            self.assertIn(expected, result["draft"])
+            self.assertFalse(herald.AD_LINK_RE.search(result["draft"]))
+
+    async def test_stale_group_draft_with_a_link_cannot_be_approved_and_private_link_is_preserved(self):
+        row = await self.group_review("کانفیگ رایگان می‌خوام")
+        await self.store.ex("UPDATE ai_reply_reviews SET draft='@JarvisVPN_Robot' WHERE id=?", (row["id"],))
+        self.assertEqual((await self.approve(row))["state"], "ready")
+        self.mgr.send_reply.assert_not_awaited()
+        await self.store.record_ai_dm(1, 38, SimpleNamespace(id=502, username=None), "test", "لینک جارویس", queue_ai=True)
+        row, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE kind='dm'")
+        await self.control.make_queued_ai_review(row)
+        row, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE kind='dm'")
+        self.assertEqual(row["state"], "ready")
+        self.assertIn("@JarvisVPN_Robot", row["draft"])
+
+    def test_support_and_reseller_followups_use_the_previous_stage(self):
+        for text, prior, expected in (
+            ("از ریون گرفتم", "support_check", "support"),
+            ("از یه ربات دیگه خریدم", "support_check", None),
+            ("برای مشتری‌هام می‌گیرم", "reseller", "reseller_active"),
+            ("تازه می‌خوام شروع کنم", "reseller", "reseller_start"),
+            ("چطوری زیرنماینده بگیرم؟", "reseller_active", "reseller_growth"),
+        ):
+            self.assertEqual(herald.vpn_sales_intent(herald.normalize_lead_text(text), "پاسخ قبلی", prior), expected)
+        self.product["reseller_example"] = {"gb": 30, "days": 30, "cost": 68000, "retail": 129000}
+        self.write_catalog()
+        offer = self.control.vpn_desk.offer("reseller_start", "standard", "تازه می‌خوام شروع کنم", links=False)
+        self.assertIn("۶۸٬۰۰۰", offer.options[0])
+        self.assertIn("۶۱٬۰۰۰ تومن اختلاف", offer.options[0])
+        self.assertIn("قبل از هزینه‌های دیگه", offer.options[0])
+
+    async def test_funnel_only_matches_the_first_result_after_a_relevant_sent_reply(self):
+        sent = datetime.now(timezone.utc) - timedelta(days=3)
+        research = {"reviewed_at": sent.isoformat(), "id": 1}
+        fresh = (sent + timedelta(days=1)).isoformat()
+        past = (sent - timedelta(days=1)).isoformat()
+        later = (sent + timedelta(days=9)).isoformat()
+        qualified = {"buyer": 100, "started_at": fresh, "occurred_at": fresh}
+        old_customer = {"buyer": 101, "started_at": past, "occurred_at": fresh}
+        outside = {"buyer": 102, "started_at": fresh, "occurred_at": later}
+        reviews = {100: [research], 101: [dict(research, id=2)], 102: [dict(research, id=3)]}
+        self.assertEqual(sync.store_first_events(self.store._conn, "jarvis_config", reviews, [qualified, old_customer, outside]), 1)
+        row, = await self.store.q("SELECT review_id,outcome FROM ai_vpn_funnel_events")
+        self.assertEqual(tuple(row), (1, "jarvis_config"))
 
     async def test_short_proxy_request_reaches_herald_radar(self):
         poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
@@ -108,7 +188,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
             await self.control.make_queued_ai_review(row)
         row, = await self.store.q("SELECT * FROM ai_reply_reviews")
         self.assertEqual(row["sales_topic"], "reseller")
-        self.assertIn("درخواست نمایندگی", row["draft"])
+        self.assertIn("برای مشتری‌هات کانفیگ می‌گیری یا تازه", row["draft"])
         self.assertNotIn("۱۲۹٬۰۰۰", row["draft"])
         self.mgr.send_reply.assert_not_awaited()
 
@@ -256,7 +336,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["model"], "catalog")
         self.assertEqual(result["sales_topic"], "price")
         self.assertIn("۱۲۹٬۰۰۰ تومن", result["draft"])
-        self.assertIn("Ravens_robot", result["draft"])
+        self.assertIn("ریون", result["draft"])
         self.assertNotIn("۱۶۹٬۰۰۰", result["draft"])
         self.assertNotIn("Wait", result["draft"])
         self.mgr.send_reply.assert_not_awaited()
