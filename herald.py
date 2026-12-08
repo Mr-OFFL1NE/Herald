@@ -124,7 +124,7 @@ log = logging.getLogger("herald")
 # channel) is the strongest seller signal and is checked first.
 # ---------------------------------------------------------------------------
 
-LEAD_RULESET_VERSION = "v3"
+LEAD_RULESET_VERSION = "v4"
 LEAD_REPORT_MIN = 60  # score needed to send a report
 
 PERSIAN_TRANSLATION = str.maketrans({
@@ -141,6 +141,7 @@ _EMOJI_RE = re.compile(
 
 def normalize_lead_text(value: str) -> str:
     value = (value or "").translate(PERSIAN_TRANSLATION).lower()
+    value = re.sub(r"(?<=\d)[,٬](?=\d{3}(?!\d))", "", value)
     value = re.sub(r"[ً-ٰٟـ]", "", value)  # harakat, tatweel
     value = value.replace("‌", "").replace("‍", "").replace("‏", "")
     value = re.sub(r"(.)\1{2,}", r"\1\1", value)  # "سلاااام" -> "سلاام"
@@ -158,14 +159,14 @@ def lead_match_pattern(phrases: str) -> re.Pattern | None:
     return re.compile(r"(?<!\w)(?:" + "|".join(re.escape(term) for term in terms) + r")(?!\w)")
 
 
-def vpn_sales_intent(normalized: str, previous_reply: str = "", previous_topic: str = "") -> str | None:
+def vpn_sales_intent(normalized: str, previous_reply: str = "", previous_topic: str = "", *, direct: bool = False) -> str | None:
     if NOT_VPN_CONFIG_RE.search(normalized):
         return None
-    return herald_sales.intent(
+    return herald_sales.decision(
         normalized, vpn=bool(VPN_RE.search(normalized)), previous_reply=previous_reply,
         only_proxy=bool(PROXY_RE.search(normalized) and not VPN_RE.search(PROXY_RE.sub(" ", normalized))),
         unrelated=bool(OTHER_PRODUCT_RE.search(normalized) or NOT_VPN_CONFIG_RE.search(normalized)),
-        previous_topic=previous_topic,
+        previous_topic=previous_topic, direct=direct or bool(previous_topic),
     )
 
 
@@ -1780,7 +1781,7 @@ class Store:
                     "WHERE NOT EXISTS (SELECT 1 FROM ai_reply_reviews WHERE kind='dm' "
                     "AND account_id=? AND peer_id=? AND message_id>?)",
                     (account_id, sender.id, message_id, sender.id, name, getattr(sender, "username", None),
-                     incoming[:1500], utcnow(), herald_sales.PRIORITIES.get(vpn_sales_intent(normalize_lead_text(incoming)), 0),
+                     incoming[:1500], utcnow(), herald_sales.PRIORITIES.get(vpn_sales_intent(normalize_lead_text(incoming), direct=True), 0),
                      account_id, sender.id, message_id),
                 )
 
@@ -1798,16 +1799,14 @@ class Store:
                 return False
             conversation_id = previous["conversation_id"]
             normalized = normalize_lead_text(incoming)
-            if herald_sales.DECLINE.search(normalized):
-                self._conn.execute("UPDATE ai_reply_reviews SET conversation_closed=1 WHERE id=?", (conversation_id,))
-                self._conn.execute(
-                    "UPDATE ai_reply_reviews SET state='obsolete' WHERE conversation_id=? AND state IN ('queued','ready')",
-                    (conversation_id,),
-                )
             anchor = "" if previous["sales_topic"] in ("proxy", "free") else (previous["sent_body"] or previous["draft"] or "")
-            topic = vpn_sales_intent(normalized, anchor, previous["sales_topic"] or "")
+            topic = vpn_sales_intent(normalized, anchor, previous["sales_topic"] or "", direct=True)
             if previous["closed"] or not topic:
                 return True
+            if topic == "decline":
+                self._conn.execute("UPDATE ai_reply_reviews SET conversation_closed=1 WHERE id=?", (conversation_id,))
+                self._conn.execute("UPDATE ai_reply_reviews SET state='obsolete' WHERE conversation_id=? AND state IN ('queued','ready')",
+                                   (conversation_id,))
             sent, = self._conn.execute(
                 "SELECT COUNT(*) FROM ai_reply_reviews WHERE conversation_id=? AND state IN ('sent','sending','uncertain')",
                 (conversation_id,),
@@ -2904,17 +2903,18 @@ class Poster:
                 norm = verdict.normalized
                 addressed = bool((reply_id and not topic_header and not ad_text_id) or herald_sales.addressed_elsewhere(norm))
                 topic = None if addressed else vpn_sales_intent(norm, "خرید VPN" if ad_text_id else "")
-                if verdict.category == "seller" and topic not in herald_sales.RESELLER_TOPICS:
-                    if (not addressed and vpn_product and not herald_sales.DECLINE.search(norm)
+                partner_topics = herald_sales.RESELLER_TOPICS | herald_sales.SUPPLIER_TOPICS
+                if verdict.category == "seller" and topic not in partner_topics:
+                    if (not addressed and vpn_product and not herald_sales.DECLINE.search(norm) and not herald_sales.NO_LEAD.search(norm)
                             and not herald_sales.SELLER_SEARCH.search(norm)
                             and (herald_sales.SELLER_AD.search(norm) or (PRICE_RE.search(norm) and PLAN_RE.search(norm)))):
                         topic = "reseller"
-                    elif topic not in ("trial", "value") and not herald_sales.SELLER_SEARCH.search(norm):
+                    elif topic not in ("trial", "value", "price", "budget", "lowest", "buy") and not herald_sales.SELLER_SEARCH.search(norm):
                         topic = None
                 if topic:
                     category = {"proxy": "proxy", "free": "free", "trial": "trial",
                                 "support": "connectivity", "support_check": "connectivity"}.get(topic, "purchase")
-                    if topic in herald_sales.RESELLER_TOPICS:
+                    if topic in partner_topics:
                         category = "reseller"
                     priority = herald_sales.PRIORITIES.get(topic, 0)
                     verdict = LeadVerdict(max(verdict.score, LEAD_REPORT_MIN), category, verdict.reasons, norm)
@@ -4691,6 +4691,7 @@ class LeadAI:
                 "همهٔ نشان‌های [F1] و مانند آن را به همان ترتیب، هرکدام دقیقاً یک‌بار کپی کن. "
                 "کلمات اطراف نشان‌ها را با لحن و ریتم ادمین از نو بنویس. اگر طبیعی است یک عبارت رایج ادمین را به کار ببر. "
                 "با مشتری معمولی توی چت حرف می‌زنی. رسمی، تبلیغاتی یا زیادی صمیمی نشو. "
+                "در یک یا دو جمله و بدون ایموجی بنویس. سؤال یا وعدهٔ جدید نساز. "
                 "قیمت، وعده، راه تماس، اسم محصول یا مطلب تازه اضافه نکن. نمونه‌ها فقط برای سبک‌اند. "
                 'فقط JSON با یک کلید reply برگردان. '
                 + profile + "\n" + feedback
@@ -5474,7 +5475,7 @@ class Control:
         rows = await self.store.q(
             "WITH first_reply AS (SELECT id, ROW_NUMBER() OVER (PARTITION BY sender_id "
             "ORDER BY reviewed_at,id) AS position FROM ai_reply_reviews WHERE state='sent' "
-            "AND sales_topic IN ('interest','price','objection','buy','value','trial') AND reviewed_at IS NOT NULL) "
+            "AND sales_topic IN ('interest','price','objection','buy','value','trial','budget','lowest','compare','ping') AND reviewed_at IS NOT NULL) "
             "SELECT r.sales_approach, COUNT(p.review_id) AS paid, COUNT(*) AS exposed "
             "FROM first_reply f JOIN ai_reply_reviews r ON r.id=f.id "
             "LEFT JOIN ai_vpn_purchases p ON p.review_id=r.id "
@@ -5497,22 +5498,29 @@ class Control:
             anchor = "خرید VPN"
         if row["kind"] == "lead" and parent is None and herald_sales.addressed_elsewhere(normalized):
             return None
-        topic = vpn_sales_intent(normalized, anchor or "", (parent["sales_topic"] or "") if parent else "")
-        if lead is not None and lead["category"] == "reseller" and parent is None and topic not in herald_sales.RESELLER_TOPICS:
+        if herald_sales.NO_LEAD.search(normalized):
+            return None
+        topic = vpn_sales_intent(normalized, anchor or "", (parent["sales_topic"] or "") if parent else "",
+                                 direct=parent is not None or row["kind"] == "dm")
+        partner_topics = herald_sales.RESELLER_TOPICS | herald_sales.SUPPLIER_TOPICS
+        if lead is not None and lead["category"] == "reseller" and parent is None and topic not in partner_topics:
             topic = "reseller"
         if topic is None:
             return None
-        if topic == "price" and parent is not None and not herald_sales.GIGABYTES.search(normalized):
-            last_request = normalize_lead_text(parent["incoming"])
-            if volume := herald_sales.GIGABYTES.search(last_request):
-                normalized += f" {volume[1]} گیگ"
+        # A reply to an earlier turn only uses facts through that turn of this buyer's conversation.
+        context = [normalize_lead_text(turn["incoming"]) for turn in previous[:previous.index(parent) + 1]] if parent is not None else []
+        need = herald_sales.Need.in_conversation(context, normalized)
+        if topic in ("trial", "ping", "device") and any(herald_sales.TRIED.search(text) for text in context):
+            topic = "post_trial"
         alternatives = self.vpn_desk.approaches(topic)
         results = await self.vpn_sales_results(row["kind"], topic) if len(alternatives) > 1 else {}
         approach = herald_sales.select_approach(alternatives, row["sender_id"], topic, results)
         links = row["kind"] == "dm"
-        offer = self.vpn_desk.offer(topic, approach, normalized, links=links)
+        offer = self.vpn_desk.offer(topic, approach, normalized, links=links, need=need)
         sent = {turn["draft"] for turn in previous}
         fresh = tuple(option for option in offer.options if option not in sent)
+        if not fresh and topic in ("free", "proxy", "proxy_only", "interest", "post_trial", "trial"):
+            return None
         return herald_sales.Offer(offer.topic, offer.approach, offer.version, fresh or offer.options, offer.guidance)
 
     def reusable_ai_example(self, body: str) -> bool:
@@ -5626,9 +5634,10 @@ class Control:
         if self.vpn_desk:
             root, prior = await self.store.ai_conversation(row)
             normalized = normalize_lead_text(row["incoming"])
-            if herald_sales.DECLINE.search(normalized) or "صرف نظر" in normalized:
+            declining = bool(herald_sales.DECLINE.search(normalized) or "صرف نظر" in normalized)
+            if declining:
                 await self.store.ex("UPDATE ai_reply_reviews SET conversation_closed=1 WHERE id=?", (root,))
-            elif len(prior) < herald_sales.MAX_TURNS and not any(turn["conversation_closed"] for turn in prior):
+            if len(prior) < herald_sales.MAX_TURNS and (declining or not any(turn["conversation_closed"] for turn in prior)):
                 offer = await self.vpn_offer(row, [turn for turn in prior if turn["state"] == "sent"], lead)
             if offer is None:
                 await self.store.ex("UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state='queued'", (row["id"],))
@@ -5691,7 +5700,7 @@ class Control:
         text = self.ai_review_header(row)
         if offer:
             text += f"\n<i>پاسخ {fa(turn)} از {fa(herald_sales.MAX_TURNS)} این گفت‌وگو</i>"
-            if offer.topic in herald_sales.RESELLER_TOPICS:
+            if offer.topic in (herald_sales.RESELLER_TOPICS | herald_sales.SUPPLIER_TOPICS):
                 text += "\n🤝 <b>پیشنهاد همکاری فروش VPN</b>"
         if history_lines:
             text += "\n<i>پیام‌های قبلی</i>\n" + _esc("\n".join(history_lines))
@@ -5898,7 +5907,7 @@ class Control:
             "UPDATE ai_reply_reviews SET state='sending',reviewer_id=? WHERE id=? AND state='ready' "
             "AND manual_input_id IS ? "
             "AND (conversation_id IS NULL OR (EXISTS (SELECT 1 FROM ai_reply_reviews root "
-            "WHERE root.id=ai_reply_reviews.conversation_id AND root.conversation_closed=0) "
+            "WHERE root.id=ai_reply_reviews.conversation_id AND (root.conversation_closed=0 OR ai_reply_reviews.sales_topic='decline')) "
             "AND NOT EXISTS (SELECT 1 FROM ai_reply_reviews pending "
             "WHERE pending.conversation_id=ai_reply_reviews.conversation_id AND pending.state='sending') "
             "AND (SELECT COUNT(*) FROM ai_reply_reviews prior WHERE prior.conversation_id=ai_reply_reviews.conversation_id "
