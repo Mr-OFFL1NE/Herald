@@ -1,0 +1,11 @@
+[Unit]
+Description=Sync verified Raven VPN products and purchases for Herald
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/herald
+ExecStart=/root/herald/.venv/bin/python /root/herald/herald_sales_sync.py --catalog /etc/herald-model/raven-catalog.json --herald-db /root/herald/herald.db --paid-bot Ravens_robot --free-bot JarvisVPN_Robot --channel RavensVPN
+UMask=0077
+NoNewPrivileges=yes
