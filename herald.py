@@ -755,6 +755,7 @@ CREATE TABLE IF NOT EXISTS ai_reply_examples (
     created_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_examples_scope ON ai_reply_examples(account_id, kind, topic, review_id);
+CREATE INDEX IF NOT EXISTS idx_ai_examples_exact ON ai_reply_examples(account_id,kind,topic,request_key,review_id) WHERE mode='exact';
 
 CREATE TABLE IF NOT EXISTS ai_vpn_purchases (
     review_id INTEGER PRIMARY KEY,
@@ -2882,9 +2883,10 @@ class Poster:
             verdict = classify_lead(body, meta)
             direct = not getattr(msg, "fwd_from", None) and not any(meta.get(k) for k in ("from_channel", "via_bot"))
             vpn_product = VPN_RE.search(PROXY_RE.sub(" ", verdict.normalized)) and not NOT_VPN_CONFIG_RE.search(verdict.normalized)
-            reseller = herald_sales.RESELLER_INTENT.search(verdict.normalized) or (
-                verdict.category == "seller" and PRICE_RE.search(verdict.normalized) and PLAN_RE.search(verdict.normalized)
-            )
+            reseller = herald_sales.RESELLER_INTENT.search(verdict.normalized) or (verdict.category == "seller" and (
+                herald_sales.SELLER_AD.search(verdict.normalized)
+                or (PRICE_RE.search(verdict.normalized) and PLAN_RE.search(verdict.normalized))
+            ))
             if sales_auto and direct and vpn_product and reseller and not herald_sales.DECLINE.search(verdict.normalized):
                 verdict = LeadVerdict(LEAD_REPORT_MIN, "reseller", [*verdict.reasons, "فروشندهٔ سرویس VPN"], verdict.normalized)
             if (sales_auto and not verdict.report and verdict.category != "seller" and not getattr(msg, "fwd_from", None)
@@ -4657,9 +4659,11 @@ class LeadAI:
             system = (
                 "این جواب فروش را کوتاه و طبیعی، با سبک ادمین بازنویسی کن. معنی و هدف جواب را حفظ کن. "
                 "همهٔ نشان‌های [F1] و مانند آن را به همان ترتیب، هرکدام دقیقاً یک‌بار کپی کن. "
+                "کلمات اطراف نشان‌ها را با لحن و ریتم ادمین از نو بنویس. اگر طبیعی است یک عبارت رایج ادمین را به کار ببر. "
+                "با مشتری معمولی توی چت حرف می‌زنی. رسمی، تبلیغاتی یا زیادی صمیمی نشو. "
                 "قیمت، وعده، راه تماس، اسم محصول یا مطلب تازه اضافه نکن. نمونه‌ها فقط برای سبک‌اند. "
                 'فقط JSON با یک کلید reply برگردان. '
-                + profile + feedback
+                + profile + "\n" + feedback
             )
             payload = json.dumps({"جواب پایه": protected, "نمونه‌های مجاز": examples}, ensure_ascii=False)
             schema = {"type": "object", "properties": {"reply": {"type": "string"}}, "required": ["reply"],
@@ -5492,21 +5496,26 @@ class Control:
 
     async def personalized_vpn_copy(self, row: Any, offer: herald_sales.Offer, feedback: str,
                                     history: list[str]) -> tuple[str, str]:
+        request = normalize_lead_text(row["incoming"]).strip(" ?!.,")
+        matches = await self.store.q(
+            "SELECT body FROM ai_reply_examples WHERE account_id=? AND kind=? AND topic=? AND request_key=? "
+            "AND mode='exact' ORDER BY review_id DESC LIMIT 12",
+            (row["account_id"], row["kind"], offer.topic, request),
+        )
+        if matches:
+            links = await self.ai_review_links(row)
+            for match in matches:
+                body = match["body"]
+                if self.reusable_ai_example(body) and (links or not AD_LINK_RE.search(body)):
+                    return "manual-template", body
         samples = await self.store.q(
-            "SELECT body,mode,kind,topic,request_key FROM ai_reply_examples WHERE account_id=? "
+            "SELECT body,mode FROM ai_reply_examples WHERE account_id=? "
             "ORDER BY (kind=? AND topic=?) DESC, review_id DESC LIMIT 12",
             (row["account_id"], row["kind"], offer.topic),
         )
         if not samples:
             return await self.lead_ai.choose_vpn_copy(row["incoming"], offer, feedback, history)
-        request = normalize_lead_text(row["incoming"]).strip(" ?!.,")
-        links = await self.ai_review_links(row)
         reusable = [sample for sample in samples if sample["mode"] == "exact" and self.reusable_ai_example(sample["body"])]
-        for sample in reusable:
-            body = sample["body"]
-            if (sample["kind"] == row["kind"] and sample["topic"] == offer.topic and sample["request_key"] == request
-                    and (links or not AD_LINK_RE.search(body))):
-                return "manual-template", body
         profile = herald_sales.style_profile([sample["body"] for sample in samples])
         public = [self.vpn_desk.allowed_links(sample["body"]) for sample in reusable[:3]]
         return await self.lead_ai.rewrite_vpn_copy(offer.options[0], profile, public, feedback)
