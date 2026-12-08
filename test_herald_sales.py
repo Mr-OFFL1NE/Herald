@@ -89,6 +89,81 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(lead)
         self.assertEqual(lead["category"], "proxy")
 
+    async def test_direct_vpn_seller_gets_reseller_offer_and_forwarded_ad_does_not(self):
+        poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
+        sender = AsyncMock(return_value=SimpleNamespace(bot=False, first_name="فروشنده", last_name=""))
+        await self.store.set_seller(51, True)
+        await poster._radar(-1000, SimpleNamespace(id=1, sender_id=51, message="خودم کانفیگ VPN می‌فروشم"), sender)
+        await poster._radar(-1000, SimpleNamespace(id=2, sender_id=52, message="فروش کانفیگ VPN",
+                                                  fwd_from=SimpleNamespace(channel_post=10)), sender)
+        lead = await self.store.lead(-1000, 1)
+        self.assertEqual(lead["category"], "reseller")
+        self.assertIsNone(await self.store.lead(-1000, 2))
+        await self.store.update_lead(-1000, 1, report_msg_id=101, feedback="seller")
+        await self.store.mark_lead_reported(-1000, 1, queue_ai=True)
+        row, = await self.store.q("SELECT * FROM ai_reply_reviews")
+        with self.mock_chat_completion('{"choice": 1}'):
+            await self.control.make_queued_ai_review(row)
+        row, = await self.store.q("SELECT * FROM ai_reply_reviews")
+        self.assertEqual(row["sales_topic"], "reseller")
+        self.assertIn("درخواست نمایندگی", row["draft"])
+        self.assertNotIn("۱۲۹٬۰۰۰", row["draft"])
+        self.mgr.send_reply.assert_not_awaited()
+
+    def review_action(self, row, action, suffix=""):
+        return SimpleNamespace(
+            data=f"ar:{action}:{row['id']}{suffix}", from_user=SimpleNamespace(id=10, first_name="owner", last_name=""),
+            message=SimpleNamespace(chat=SimpleNamespace(id=10, type="private"), message_id=row["admin_msg_id"]),
+            answer=AsyncMock(),
+        )
+
+    async def test_manual_answer_requires_confirmation_then_replays_exactly_for_matching_question(self):
+        question = "کانفیگ VPN می‌خوام"
+        with self.mock_chat_completion('{"choice": 1}'):
+            row = await self.group_review(question, 1)
+        original = row["draft"]
+        self.bot.send_message.return_value = SimpleNamespace(message_id=305)
+        await self.control.feed_callback(self.review_action(row, "manual"))
+        body = "اگه کانفیگ می‌خوای یه سر به «Ravens_robot» بزن، همون‌جا بگیر."
+        message = herald.Message(self.bot, 410, herald.TgChat(10), SimpleNamespace(id=10), body, reply_to=305)
+        await self.control.feed_message(message)
+        await self.control.feed_callback(self.review_action(row, "sendexact", ":409"))
+        await self.control.feed_callback(self.review_action(row, "send"))
+        self.mgr.send_reply.assert_not_awaited()
+        await self.control.feed_callback(self.review_action(row, "sendexact", ":410"))
+        self.mgr.send_reply.assert_awaited_once()
+        self.assertEqual(self.mgr.send_reply.await_args.args[1], body)
+        saved, = await self.store.q("SELECT state,draft,sent_body FROM ai_reply_reviews")
+        self.assertEqual(tuple(saved), ("sent", original, body))
+        example, = await self.store.q("SELECT body,mode FROM ai_reply_examples")
+        self.assertEqual(tuple(example), (body, "exact"))
+        next_draft = await self.group_review(question + "؟", 2)
+        self.assertEqual((next_draft["model"], next_draft["draft"]), ("manual-template", body))
+        self.assertIn(body, (await self.control.panel.v_ai_examples()).text)
+
+    async def test_style_learning_uses_traits_without_copying_private_example(self):
+        await self.store.ex(
+            "INSERT INTO ai_reply_examples VALUES(1,1,'lead','interest','سوال',?,'tone',?)",
+            ("دمت گرم. کد سفارشت ۱۲۳۴۵۶ بود.", herald.utcnow()),
+        )
+        rewrite = AsyncMock(return_value=("test-80b", "پلن‌ها توی «Ravens_robot» هستن."))
+        with patch.object(self.control.lead_ai, "rewrite_vpn_copy", rewrite):
+            await self.group_review("کانفیگ VPN می‌خوام", 1)
+        _, profile, examples, _ = rewrite.await_args.args
+        self.assertIn("دمت گرم", profile)
+        self.assertNotIn("۱۲۳۴۵۶", profile)
+        self.assertEqual(examples, [])
+        self.assertFalse(self.control.reusable_ai_example("کد سفارشت ۱۲۳۴۵۶ بود."))
+
+    def test_style_rewrite_retains_price_and_checkout_tokens(self):
+        body = "۳۰ گیگ برای ۳۰ روز می‌شه ۱۲۹٬۰۰۰ تومن. توی @Ravens_robot بزن روی «خرید سرویس»."
+        protected, facts = sales.lock_reply_facts(body)
+        self.assertEqual(protected, "[F1] توی [F2] بزن روی [F3].")
+        self.assertEqual(sales.restore_reply_facts("[F1] اگه خواستی، برو توی [F2] و بزن روی [F3].", facts),
+                         "۳۰ گیگ برای ۳۰ روز می‌شه ۱۲۹٬۰۰۰ تومن. اگه خواستی، برو توی @Ravens_robot و بزن روی «خرید سرویس».")
+        self.assertIsNone(sales.restore_reply_facts("[F1] قیمت جدید ۱۴۰ تومن توی [F2] و [F3].", facts))
+        self.assertIsNone(sales.restore_reply_facts("[F1] برو توی [F2].", facts))
+
     async def approve(self, row):
         cb = SimpleNamespace(
             data=f"ar:send:{row['id']}", from_user=SimpleNamespace(id=10, first_name="owner", last_name=""),
