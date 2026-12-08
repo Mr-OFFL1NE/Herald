@@ -101,6 +101,7 @@ def restore_reply_facts(rewrite: str, facts: dict[str, str]) -> str | None:
     if not rewrite or len(rewrite) > 540 or LOCKED_TOKEN.findall(rewrite) != list(facts):
         return None
     style = LOCKED_TOKEN.sub("", rewrite)
+    style = re.sub(r"\bVPN\b", "", style)
     if re.search(r"[A-Za-z\d@#<>\[\]{}:/\\]", style) or CLAIM.search(style) or re.search(r"تومن|تومان|گیگ|ساعته|روزه", style):
         return None
     if not re.search(r"[آ-ی]", style):
