@@ -81,8 +81,9 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.mgr.send_reply.assert_not_awaited()
 
     async def test_price_change_invalidates_an_awaiting_approval(self):
-        with self.mock_chat_completion("۲"):
+        with self.mock_chat_completion('{"choice": 2}'):
             row = await self.group_review("وی پی ان ۳۰ گیگ چنده؟")
+        self.assertEqual(row["model"], "test-80b")
         self.product["plans"][0]["toman"] = 135000
         self.write_catalog()
         cb = SimpleNamespace(
