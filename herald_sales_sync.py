@@ -6,6 +6,7 @@ import argparse
 import ast
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -33,6 +34,16 @@ def active_catalog() -> dict:
                 WHERE tenant_id IS NULL AND key='buy_service'), true),
             'trial_enabled', COALESCE((SELECT is_enabled FROM feature_settings
                 WHERE tenant_id IS NULL AND key='free_test'), true),
+            'reseller_example', (SELECT json_build_object('gb', 30, 'days', 30,
+                'cost', (round((30*day.num_value + tier.num_value)/1000)*1000)::int,
+                'retail', p.price::int)
+                FROM public.pricing_rules AS day, public.pricing_rules AS tier, public.pricing_rules AS volume, plans p
+                WHERE day.key='price_per_day' AND day.num_value>0 AND tier.key='gb_tier2_price' AND tier.num_value>0
+                AND volume.key='gb_tier2_limit' AND volume.num_value=30
+                AND p.tenant_id IS NULL AND p.is_active AND NOT p.is_points_plan
+                AND p.data_limit_gb=30 AND p.duration_days=30
+                AND p.price>(round((30*day.num_value + tier.num_value)/1000)*1000)
+                ORDER BY p.price,p.id LIMIT 1),
             'plans', COALESCE((SELECT json_agg(json_build_object(
                 'gb', data_limit_gb::int, 'days', duration_days, 'toman', price::int)
                 ORDER BY sort_order, price, id) FROM plans
@@ -76,7 +87,7 @@ def enrolled_buyers(db: sqlite3.Connection) -> list[sqlite3.Row]:
             SELECT id, sender_id, reviewed_at,
                 ROW_NUMBER() OVER (PARTITION BY sender_id ORDER BY reviewed_at, id) AS sequence
             FROM ai_reply_reviews
-            WHERE state='sent' AND sales_topic IN ('interest','price','objection','buy','free','trial')
+            WHERE state='sent' AND sales_topic IN ('interest','price','objection','buy','value','trial')
                 AND reviewed_at IS NOT NULL AND sender_id > 0
         ) WHERE sequence=1
     """).fetchall()
@@ -129,6 +140,98 @@ def sync_outcomes(db: sqlite3.Connection, observed_at: str) -> tuple[int, int]:
     return len(reviews), len(matched)
 
 
+def sent_reviews(db: sqlite3.Connection, topics: tuple[str, ...]) -> dict[int, list[sqlite3.Row]]:
+    keys = ",".join("?" for _ in topics)
+    reviews: dict[int, list[sqlite3.Row]] = {}
+    for row in db.execute(f"""SELECT id,sender_id,reviewed_at FROM ai_reply_reviews
+        WHERE state='sent' AND sender_id>0 AND reviewed_at IS NOT NULL AND sales_topic IN ({keys})
+        ORDER BY reviewed_at,id""", topics):
+        reviews.setdefault(row["sender_id"], []).append(row)
+    return reviews
+
+
+def store_first_events(db: sqlite3.Connection, outcome: str, reviews: dict[int, list[sqlite3.Row]],
+                       events: list[dict]) -> int:
+    matched = []
+    for event in events:
+        first = datetime.fromisoformat(event["occurred_at"])
+        if first.tzinfo is None:
+            first = first.replace(tzinfo=timezone.utc)
+        start = datetime.fromisoformat(event["started_at"]) if event.get("started_at") else first
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        for review in reviews.get(event["buyer"], ()):
+            sent = datetime.fromisoformat(review["reviewed_at"])
+            if sent <= start <= first <= sent + timedelta(days=WINDOW_DAYS):
+                matched.append((review["id"], outcome, first.isoformat()))
+                break
+    with db:
+        db.execute("DELETE FROM ai_vpn_funnel_events WHERE outcome=?", (outcome,))
+        db.executemany("INSERT INTO ai_vpn_funnel_events(review_id,outcome,occurred_at) VALUES (?,?,?)", matched)
+    return len(matched)
+
+
+def first_jarvis_deliveries(path: Path, buyers: list[int]) -> list[dict]:
+    if not buyers:
+        return []
+    events = []
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as jarvis:
+        jarvis.row_factory = sqlite3.Row
+        for offset in range(0, len(buyers), 300):
+            batch = buyers[offset:offset + 300]
+            keys = ",".join("?" for _ in batch)
+            events.extend(dict(row) for row in jarvis.execute(f"""
+                SELECT d.telegram_id AS buyer, d.first_served_at AS occurred_at, u.created_at AS started_at
+                FROM herald_config_deliveries d JOIN users u ON u.telegram_id=d.telegram_id
+                WHERE u.created_at IS NOT NULL AND d.telegram_id IN ({keys})
+            """, batch))
+    return events
+
+
+def first_reseller_sales(buyers: list[int]) -> list[dict]:
+    if not buyers:
+        return []
+    ids = ",".join(str(int(buyer)) for buyer in buyers)
+    tenants = postgres(f"""
+        SELECT COALESCE(json_agg(json_build_object('buyer',owner_user_id,'schema',schema_name,'created_at',created_at)), '[]'::json)
+        FROM public.tenants WHERE owner_user_id IN ({ids})
+            AND to_regclass(format('%I.payments',schema_name)) IS NOT NULL
+            AND to_regclass(format('%I.user_services',schema_name)) IS NOT NULL
+    """)
+    events: dict[int, dict] = {}
+    for tenant in tenants:
+        schema = tenant["schema"]
+        if not re.fullmatch(r"tenant_[0-9]+", schema):
+            continue
+        result = postgres(f"""
+            SELECT COALESCE(json_agg(paid.confirmed_at), '[]'::json)
+            FROM (SELECT p.confirmed_at FROM {schema}.payments p
+                WHERE p.amount>0 AND p.plan_id IS NOT NULL AND p.confirmed_at IS NOT NULL
+                    AND NOT COALESCE(p.is_renewal,false)
+                    AND COALESCE(to_jsonb(p)->>'status','confirmed') IN ('confirmed','auto_confirmed')
+                    AND EXISTS (SELECT 1 FROM {schema}.user_services s WHERE s.user_id=p.user_id AND s.plan_id=p.plan_id
+                        AND NOT COALESCE(s.is_points_service,false)
+                        AND s.created_at BETWEEN p.created_at AND p.confirmed_at + interval '10 minutes')
+                ORDER BY p.confirmed_at,p.id LIMIT 1) paid
+        """)
+        buyer = tenant["buyer"]
+        if result and (buyer not in events or result[0] < events[buyer]["occurred_at"]):
+            events[buyer] = {"buyer": buyer, "started_at": tenant["created_at"], "occurred_at": result[0]}
+    return list(events.values())
+
+
+def sync_funnel(db: sqlite3.Connection, jarvis_db: Path | None) -> tuple[int | None, int]:
+    from herald_sales import RESELLER_TOPICS
+
+    deliveries = None
+    if jarvis_db is not None:
+        leads = sent_reviews(db, ("free", "proxy"))
+        deliveries = store_first_events(db, "jarvis_config", leads, first_jarvis_deliveries(jarvis_db, list(leads)))
+    leads = sent_reviews(db, tuple(sorted(RESELLER_TOPICS)))
+    sales = store_first_events(db, "reseller_sale", leads, first_reseller_sales(list(leads)))
+    return deliveries, sales
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--catalog", type=Path, required=True)
@@ -136,6 +239,7 @@ def main() -> None:
     parser.add_argument("--paid-bot", required=True)
     parser.add_argument("--free-bot", required=True)
     parser.add_argument("--channel", required=True)
+    parser.add_argument("--jarvis-db", type=Path, default=Path("/root/vr_bot/vr_bot.db"))
     parser.add_argument("--catalog-only", action="store_true")
     args = parser.parse_args()
     for handle in (args.paid_bot, args.free_bot, args.channel):
@@ -152,7 +256,9 @@ def main() -> None:
     with closing(sqlite3.connect(f"{args.herald_db.resolve().as_uri()}?mode=rw", uri=True, timeout=10)) as db:
         db.row_factory = sqlite3.Row
         enrolled, paid = sync_outcomes(db, now)
-    print(f"Raven catalog synced: {len(data['plans'])} plans; eligible first replies: {enrolled}; verified purchases: {paid}")
+        deliveries, reseller_sales = sync_funnel(db, args.jarvis_db if args.jarvis_db.is_file() else None)
+    print(f"Raven catalog synced: {len(data['plans'])} plans; eligible first replies: {enrolled}; verified purchases: {paid}; "
+          f"Jarvis first downloads: {deliveries}; first reseller sales: {reseller_sales}")
 
 
 if __name__ == "__main__":
