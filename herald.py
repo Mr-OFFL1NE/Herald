@@ -769,6 +769,14 @@ CREATE TABLE IF NOT EXISTS ai_vpn_funnel_events (
     occurred_at TEXT NOT NULL,
     PRIMARY KEY (outcome, review_id)
 );
+CREATE TABLE IF NOT EXISTS ai_vpn_acquisitions (
+    destination TEXT NOT NULL CHECK(destination IN ('raven','jarvis')),
+    telegram_id INTEGER NOT NULL,
+    first_referred_at TEXT NOT NULL,
+    matched_referral_at TEXT,
+    registered_at TEXT,
+    PRIMARY KEY (destination, telegram_id)
+);
 
 CREATE TABLE IF NOT EXISTS ai_vpn_prior_customers (review_id INTEGER PRIMARY KEY);
 
@@ -5150,6 +5158,7 @@ class Control:
             (cmd("voices"), p.cmd_voices),
             (cmd("settings"), p.cmd_settings),
             (cmd("ai_examples"), p.cmd_ai_examples),
+            (cmd("conversion"), p.cmd_conversion),
             (cmd("leads"), p.cmd_leads),
             (cmd("cancel"), p.cmd_cancel),
             # quick text commands, kept for anyone used to them
@@ -5246,6 +5255,7 @@ class Control:
             BotCommand(command="queue", description="صف عضویت"),
             BotCommand(command="leads", description="سرنخ‌ها و پاسخ‌های آماده"),
             BotCommand(command="ai_examples", description="جواب‌های دستی ذخیره‌شده"),
+            BotCommand(command="conversion", description="جذب کاربر ریون و جارویس"),
             BotCommand(command="settings", description="تنظیمات"),
             BotCommand(command="cancel", description="لغو ورودی در انتظار"),
             BotCommand(command="help", description="راهنما"),
@@ -6877,6 +6887,7 @@ class Panel:
             "setrst": self.r_setrst,
             "aitest": self.r_lead_ai_test,
             "aiex": self.r_ai_examples,
+            "conversion": self.r_conversion,
             "aiexstyle": self.r_ai_example_style_only,
             "aibiz": self.r_lead_ai_businesses,
             "in": self.r_input,
@@ -6994,6 +7005,9 @@ class Panel:
 
     async def cmd_ai_examples(self, m: Message) -> None:
         await self._send(m, await self.v_ai_examples())
+
+    async def cmd_conversion(self, m: Message) -> None:
+        await self._send(m, await self.v_conversion())
 
     async def cmd_leads(self, m: Message) -> None:
         await self._send(m, await self.v_leads(), "leads")
@@ -7277,6 +7291,7 @@ class Panel:
         kb = _kb(
             [_b(f"💬 پاسخ‌های آماده ({fa(len(templates))})", "h:tpls")],
             [_b(f"🤖 پیشنهاد هوش مصنوعی: {self.fmt('lead_ai')}", "h:setc:ai")],
+            [_b("📈 جذب کاربر", "h:conversion")],
             [switch("lead_proxy", "🔌", "پروکسی"), switch("lead_free", "🆓", "رایگان")],
             [_b(f"🤖 جواب خودکار به رایگان‌ها: {'روشن ✅' if self.st.get('free_reply') else 'خاموش'}", "h:setc:free")],
             [_b("🧪 تست رادار", "h:in:radar"), _b("⚙️ تنظیمات سرنخ", "h:setc:lead")],
@@ -8121,6 +8136,7 @@ class Panel:
             rows.insert(-1, [_b("🔗 آدرس API", "h:in:leadapi"), _b("🧠 نام مدل", "h:in:leadmodel")])
             rows.insert(-1, [_b("🏢 کسب‌وکارها", "h:aibiz:0"), _b("📋 قواعد مشترک", "h:in:leadfacts")])
             rows.insert(-1, [_b("🧪 تست API", "h:aitest"), _b("✍️ جواب‌های ذخیره‌شده", "h:aiex:0")])
+            rows.insert(-1, [_b("📈 جذب کاربر", "h:conversion")])
         if cat in ("lead", "free", "ai"):
             rows.append([_b("🔙 سرنخ‌ها", "h:leads"), _b(*HOME_BTN)])
         else:
@@ -8129,6 +8145,33 @@ class Panel:
 
     async def r_setcat(self, cq, args) -> View:
         return await self.v_setcat(args[0] if args else "post")
+
+    async def v_conversion(self) -> View:
+        counts = {row["destination"]: (row["referred"], row["joined"]) for row in await self.store.q(
+            "SELECT destination,COUNT(*) AS referred,COUNT(registered_at) AS joined "
+            "FROM ai_vpn_acquisitions GROUP BY destination"
+        )}
+        paid, = await self.store.q("SELECT COUNT(*) AS n FROM ai_vpn_purchases")
+        configs, = await self.store.q("SELECT COUNT(*) AS n FROM ai_vpn_funnel_events WHERE outcome='jarvis_config'")
+        lines = ["📈 <b>جذب کاربر از هرالد</b>"]
+        for key, title, outcome in (
+            ("raven", "ریون", f"خرید تأییدشده · {fa(paid['n'])}"),
+            ("jarvis", "جارویس", f"اولین دریافت کانفیگ · {fa(configs['n'])}"),
+        ):
+            lines += ["", f"<b>{title}</b>"]
+            observed = await self.store.get(f"vpn_acquisition_sync:{key}", "")
+            if not observed:
+                lines.append("در انتظار اولین همگام‌سازی")
+                continue
+            referred, joined = counts.get(key, (0, 0))
+            rate = f"{fa(round(100 * joined / referred))}٪" if referred else "—"
+            lines += [f"افراد معرفی‌شده · {fa(referred)}", f"ثبت‌نام تازه · <b>{fa(joined)}</b> · نرخ جذب {rate}",
+                      outcome, f"آخرین همگام‌سازی · {ago(observed)}"]
+        lines += ["", "ثبت‌نام تازه با شناسهٔ تلگرام، تا ۷ روز بعد از معرفی ثبت‌شده تطبیق داده می‌شه."]
+        return View("\n".join(lines), _kb([_b("🔄 به‌روزرسانی", "h:conversion")], [_b("🔙 سرنخ‌ها", "h:leads")]))
+
+    async def r_conversion(self, cq, args) -> View:
+        return await self.v_conversion()
 
     async def v_ai_examples(self, page: int = 0) -> View:
         counts = await self.store.q("SELECT COUNT(*) AS n FROM ai_reply_examples")
