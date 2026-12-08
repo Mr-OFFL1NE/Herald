@@ -99,6 +99,8 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         lead = await self.store.lead(-1000, 1)
         self.assertEqual(lead["category"], "reseller")
         self.assertIsNone(await self.store.lead(-1000, 2))
+        retail = herald.normalize_lead_text("فروش کانفیگ VPN دارین؟")
+        self.assertNotEqual(herald.vpn_sales_intent(retail), "reseller")
         await self.store.update_lead(-1000, 1, report_msg_id=101, feedback="seller")
         await self.store.mark_lead_reported(-1000, 1, queue_ai=True)
         row, = await self.store.q("SELECT * FROM ai_reply_reviews")
@@ -137,9 +139,12 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tuple(saved), ("sent", original, body))
         example, = await self.store.q("SELECT body,mode FROM ai_reply_examples")
         self.assertEqual(tuple(example), (body, "exact"))
+        self.assertIn(body, (await self.control.panel.v_ai_examples()).text)
+        for i in range(10, 23):
+            await self.store.ex("INSERT INTO ai_reply_examples VALUES(?,1,'lead','interest','سوال',?,'tone',?)",
+                                (i, "بگو تا پلن‌ها رو بفرستم.", herald.utcnow()))
         next_draft = await self.group_review(question + "؟", 2)
         self.assertEqual((next_draft["model"], next_draft["draft"]), ("manual-template", body))
-        self.assertIn(body, (await self.control.panel.v_ai_examples()).text)
 
     async def test_style_learning_uses_traits_without_copying_private_example(self):
         await self.store.ex(
