@@ -45,6 +45,105 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
     def write_catalog(self):
         self.catalog.write_text(json.dumps(self.product), encoding="utf-8")
 
+    def enable_custom(self, min_days=1):
+        self.product["custom"] = {"button": "پنل تحت وب", "min_days": min_days, "max_days": 90, "max_gb": 80,
+                                  "prices": [[1000 * days + 2000 * gb for gb in range(1, 81)]
+                                             for days in range(min_days, 91)]}
+        self.product["reseller_example"] = {"gb": 30, "days": 30, "cost": 68000, "retail": 129000}
+        self.write_catalog()
+
+    def test_owner_conversation_examples(self):
+        self.enable_custom()
+        # Kept as evaluation examples. Customers never see a prompt containing this table.
+        examples = [
+            ("کسی پروکسی داره وصل شه؟", "", [], "proxy", "JarvisVPN_Robot"),
+            ("فقط پروکسی تلگرام می‌خوام، کانفیگ نه.", "proxy", [], "proxy_only", "فعلاً پروکسی تلگرام نداریم"),
+            ("یکی کانفیگ رایگان بده، عجله دارم.", "", [], "free", "JarvisVPN_Robot"),
+            ("بچه‌ها وی‌پی‌ان معرفی کنین.", "", [], "interest", "رایگان می‌خوای"),
+            ("رایگان می‌خوام.", "interest", [], "free", "JarvisVPN_Robot"),
+            ("این جارویس چرا می‌گه عضو کانال شو؟ مگه رایگان نیست؟", "", [], "jarvis_join", "شرط عضویت"),
+            ("کسی یه وی‌پی‌ان بده قبل خرید تست کنم؟", "", [], "trial", "تست رایگان"),
+            ("ارزون‌ترین چیزی که می‌شه خرید چنده؟", "", [], "lowest", "۱ گیگ برای ۱ روزه"),
+            ("فقط واسه امشب می‌خوام، ماهانه نمی‌خوام.", "", [], "price", "چند گیگ"),
+            ("۲ گیگ بسه.", "price", ["فقط واسه امشب می‌خوام"], "price", "۲ گیگ برای ۱ روز"),
+            ("۱۰ گیگ می‌خوام، چند؟", "", [], "price", "برای چند روز می‌خوای؟"),
+            ("یه هفته.", "price", ["۱۰ گیگ می‌خوام، چند؟"], "price", "۲۷٬۰۰۰"),
+            ("۱۵ گیگ ده‌روزه چنده؟", "", [], "price", "۴۰٬۰۰۰"),
+            ("فقط یه گیگ می‌خوام. می‌شه؟", "", [], "price", "چند روز"),
+            ("با ۵۰ هزار تومن برای یه هفته چقدر می‌تونم بگیرم؟", "", [], "budget", "۲۱ گیگ"),
+            ("من فقط سه روز سفرم. چرا باید یه ماه بخرم؟", "", [], "price", "۳ روز"),
+            ("پنجاه گیگ ماهانه چند؟", "", [], "price", "۵۰ گیگ برای ۳۰ روز"),
+            ("اگه ۲۰ گیگ بگیرم چی؟", "price", ["پنجاه گیگ ماهانه چند؟"], "price", "۲۰ گیگ برای ۳۰ روز"),
+            ("بین ۳۰ و ۶۰ گیگ موندم. ماه قبل حدود ۳۵ گیگ مصرف کردم.", "", [], "price", "۳۵ گیگ برای ۳۰ روز"),
+            ("همین ۲۰ گیگ ده‌روزه خوبه، از کجا بگیرم؟", "", [], "buy", "خرید از کیف پول"),
+            ("قبلی رو ایرانسل وصل نشد. مال شما کار می‌کنه؟", "", [], "trial", "همون اینترنت"),
+            ("تست کردم، خوب بود. ۳۰ گیگ سی‌روزه چند؟", "trial", [], "price", "۳۰ گیگ برای ۳۰ روز"),
+            ("گرونه.", "price", [], "objection", "چند گیگ"),
+            ("فقط تا آخر هفته لازمش دارم.", "objection", ["قیمت ۱۰ گیگ ۳۰ روزه"], "price", "چند روز"),
+            ("یه جا همین حجم رو ارزون‌تر می‌ده.", "price", ["۱۰ گیگ برای ۷ روز"], "compare", "همون تعداد روزه"),
+            ("واسه کالاف می‌خوام. پینگش چنده؟", "", [], "ping", "پینگ روی خط خودت"),
+            ("دوتایی می‌خوایم استفاده کنیم. هم‌زمان می‌شه؟", "", [], "devices", "پشتیبانی"),
+            ("پول زدم ولی سرویسم نیومده.", "", [], "support_check", "کدوم سرویس"),
+            ("همون اشتراک قبلیم رو چطوری تمدید کنم؟", "", [], "renew", "تمدید سرویس"),
+            ("برای مشتریام کانفیگ می‌گیرم. عمده هم دارین؟", "", [], "reseller_active", "درخواست نمایندگی"),
+            ("می‌خوام فروش رو شروع کنم. ربات خودمم می‌تونم داشته باشم؟", "", [], "reseller_bot", "ربات فروش خودت"),
+            ("خودم ربات فروش دارم. همکاری با شما چه فایده‌ای داره؟", "", [], "reseller_discover", "قیمت تأمین"),
+            ("بیشتر قیمت تأمین مهمه.", "reseller_discover", [], "reseller_terms", "کدوم حجم و مدت"),
+            ("از هر فروش چند تومن برام می‌مونه؟", "", [], "reseller_margin", "۶۱٬۰۰۰"),
+            ("خودمم می‌تونم نماینده بگیرم؟", "reseller_margin", [], "reseller_growth", "زیرنمایندگی"),
+            ("زهرا پروکسی داری برام بفرستی؟", "", [], None, ""),
+            ("بیا یه چنل بهت بدم پروکسی داره", "", [], None, ""),
+            ("فعلاً نمی‌خوام، اگه خواستم می‌گم.", "price", [], "decline", "باشه"),
+            ("ده روز می‌رم سفر، روزی حدود یه گیگ مصرف دارم", "", [], "price", "۱۰ گیگ برای ۱۰ روز"),
+            ("بیاید وی پی آن بخرید تست هم میدم برید حال کنید", "", [], None, ""),
+            ("فک کن فیلتر شکن بفروشی", "", [], None, ""),
+        ]
+        for text, prior, history, expected, phrase in examples:
+            with self.subTest(text=text):
+                normalized = herald.normalize_lead_text(text)
+                topic = None if not prior and sales.addressed_elsewhere(normalized) else herald.vpn_sales_intent(normalized, previous_topic=prior)
+                self.assertEqual(topic, expected)
+                if topic:
+                    need = sales.Need.in_conversation([herald.normalize_lead_text(x) for x in history], normalized)
+                    offer = self.control.vpn_desk.offer(topic, "standard", normalized, links=False, need=need)
+                    self.assertIn(phrase, offer.options[0])
+                    self.assertFalse(herald.AD_LINK_RE.search(offer.options[0]))
+        self.assertIsNone(herald.vpn_sales_intent(herald.normalize_lead_text(examples[1][0])))
+
+    def test_one_day_is_compared_only_when_live_raven_limit_permits_it(self):
+        self.enable_custom(min_days=7)
+        desk = self.control.vpn_desk
+        self.assertIn("حداقل مدت", desk.offer("price", "standard", "1 گیگ 1 روز", links=False).options[0])
+        self.assertIn("۱ گیگ برای ۷ روزه", desk.offer("lowest", "standard", "", links=False).options[0])
+        self.enable_custom(min_days=1)
+        self.assertIn("۱ گیگ برای ۱ روزه", desk.offer("lowest", "standard", "", links=False).options[0])
+
+    async def test_group_buyers_keep_separate_amounts_and_direct_decline_closes_one(self):
+        self.enable_custom()
+        self.store.vpn_ok.add(-1000)
+        poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
+
+        async def send(lead, body, mode, *, plain, delivery_ids):
+            delivery_ids.append(1000 + lead["msg_id"])
+
+        self.mgr.send_reply.side_effect = send
+        first = await self.approve(await self.group_review("۱۰ گیگ می‌خوام، چند؟", 1))
+        second = await self.approve(await self.group_review("۲۰ گیگ می‌خوام، چند؟", 2))
+        for buyer, parent, index, reply, expected in (
+            (201, first, 3, "یه هفته", "۱۰ گیگ برای ۷ روز"),
+            (202, second, 4, "یه هفته", "۲۰ گیگ برای ۷ روز"),
+            (201, first, 5, "فعلاً نمی‌خوام، اگه خواستم می‌گم.", "باشه، هر وقت خواستی."),
+        ):
+            await poster._radar(-1000, SimpleNamespace(id=index, sender_id=buyer, message=reply,
+                                reply_to=SimpleNamespace(reply_to_msg_id=parent["outgoing_msg_id"])), None)
+            row, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE message_id=?", (index,))
+            await self.control.make_queued_ai_review(row)
+            row, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (row["id"],))
+            self.assertIn(expected, row["draft"])
+            self.assertEqual((await self.approve(row))["state"], "sent")
+        root, = await self.store.q("SELECT conversation_closed FROM ai_reply_reviews WHERE id=?", (first["id"],))
+        self.assertTrue(root["conversation_closed"])
+
     async def group_review(self, incoming, message_id=1):
         await self.store.queue_lead_v2(
             group_id=-1000, msg_id=message_id, account_id=1, sender_id=200 + message_id,
@@ -71,10 +170,10 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_proxy_and_free_go_to_jarvis_while_paid_and_trial_go_to_raven(self):
         for index, (question, name, topic) in enumerate((
-            ("پروکسی تلگرام دارین؟", "جارویس", "proxy"),
-            ("فیلترشکن می‌خوام", "ریون", "interest"),
-            ("کانفیگ رایگان دارین؟", "جارویس", "free"),
-            ("قبل خرید می‌تونم تست کنم؟", "ریون", "trial"),
+            ("پروکسی تلگرام دارین؟", "JarvisVPN_Robot", "proxy"),
+            ("فیلترشکن می‌خوام", "رایگان می‌خوای", "interest"),
+            ("کانفیگ رایگان دارین؟", "JarvisVPN_Robot", "free"),
+            ("قبل خرید می‌تونم تست کنم؟", "Ravens_robot", "trial"),
         ), 1):
             with self.mock_chat_completion('{"choice": 1}'):
                 result = await self.group_review(question, index)
@@ -87,17 +186,17 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
         sender = AsyncMock(return_value=SimpleNamespace(bot=False, first_name="مشتری", last_name=""))
         cases = (
-            ("دوستان فیلترشکن می‌خوام، کسی داره بفرسته؟", "free", "جارویس"),
+            ("دوستان فیلترشکن می‌خوام، کسی داره بفرسته؟", "free", "JarvisVPN_Robot"),
             ("کسی فروشنده کانفیگ وی‌توری ارزون و پرسرعت و بدون قطعی می‌شناسه؟", "value", "۱۲۹٬۰۰۰"),
-            ("یکی یه کانفیگ بده", "free", "جارویس"),
+            ("یکی یه کانفیگ بده", "free", "JarvisVPN_Robot"),
             ("من فیلتر شکنم خریدم ولی وصل نمیشم", "support_check", "از کدوم سرویس گرفتی؟"),
             ("پروکسی فرق داره", None, None),
             ("بیا یه چنل بهت بدم پروکسی داره", None, None),
-            ("یکی پروکسی خوبی اگه داری میتونی بفرستی", "proxy", "جارویس"),
+            ("یکی پروکسی خوبی اگه داری میتونی بفرستی", "proxy", "JarvisVPN_Robot"),
             ("اسم مخاطب، پروکسی خوبی اگه داری میتونی بفرستی", None, None),
-            ("کسی پروکسی داره که وصل بشه", "proxy", "جارویس"),
+            ("کسی پروکسی داره که وصل بشه", "proxy", "JarvisVPN_Robot"),
             ("بچه‌ها وی پی ان شمام وصل نمیشه؟", None, None),
-            ("۳۰ گیگ چنده؟", "price", "۱۲۹٬۰۰۰"),
+            ("۳۰ گیگ چنده؟", "price", "برای چند روز می‌خوای؟"),
             ("فیلترشکن ریون رو خریدم ولی وصل نمیشم", "support", "پشتیبانی"),
         )
         for msg_id, (question, expected, _) in enumerate(cases, 1):
@@ -287,7 +386,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
                                     reply_to=SimpleNamespace(reply_to_msg_id=1001)), None)
             self.assertEqual(len(await self.store.q("SELECT id FROM ai_reply_reviews")), 1)
 
-            for seq, question in enumerate(("اندروید", "قیمت ۳۰ گیگ؟", "گرونه", "تست دارین؟", "از کجا بخرم؟"), 2):
+            for seq, question in enumerate(("اندروید", "قیمت ۳۰ گیگ ۳۰ روزه؟", "گرونه", "تست دارین؟", "از کجا بخرم؟"), 2):
                 await poster._radar(-1000, SimpleNamespace(id=seq, sender_id=201, message=question,
                                     reply_to=SimpleNamespace(reply_to_msg_id=row["outgoing_msg_id"])), None)
                 candidates = await self.store.q("SELECT * FROM ai_reply_reviews WHERE message_id=?", (seq,))
@@ -314,7 +413,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.mgr.posters[2] = SimpleNamespace(online=True, client=client, account_send_guard=lambda: None)
         for message_id, text, expected in (
             (1, "سلام خوبی؟", "obsolete"), (2, "فیلترشکن دارین؟", "ready"),
-            (3, "قیمت سیب‌زمینی چنده؟", "obsolete"), (4, "قیمت ۳۰ گیگ چقدره؟", "ready"),
+            (3, "قیمت سیب‌زمینی چنده؟", "obsolete"), (4, "قیمت ۳۰ گیگ ماهانه چقدره؟", "ready"),
         ):
             await self.store.record_ai_dm(2, message_id, sender, "مشتری", text, queue_ai=True)
             candidate, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE message_id=?", (message_id,))
@@ -332,19 +431,19 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_direct_prices_and_checkout_are_grounded_even_if_model_returns_analysis(self):
         with self.mock_chat_completion("Wait, maybe suggest a competitor"):
-            result = await self.group_review("قیمت اشتراک وی پی ان ۳۰ گیگ چقدره؟")
+            result = await self.group_review("قیمت اشتراک وی پی ان ۳۰ گیگ ۳۰ روزه چقدره؟")
         self.assertEqual(result["model"], "catalog")
         self.assertEqual(result["sales_topic"], "price")
         self.assertIn("۱۲۹٬۰۰۰ تومن", result["draft"])
-        self.assertIn("ریون", result["draft"])
+        self.assertIn("Ravens_robot", result["draft"])
         self.assertNotIn("۱۶۹٬۰۰۰", result["draft"])
         self.assertNotIn("Wait", result["draft"])
         self.mgr.send_reply.assert_not_awaited()
 
     async def test_price_change_invalidates_an_awaiting_approval(self):
         with self.mock_chat_completion('{"choice": 2}'):
-            row = await self.group_review("وی پی ان ۳۰ گیگ چنده؟")
-        self.assertEqual(row["model"], "test-80b")
+            row = await self.group_review("وی پی ان ۳۰ گیگ ۳۰ روزه چنده؟")
+        self.assertEqual(row["model"], "catalog")
         self.product["plans"][0]["toman"] = 135000
         self.write_catalog()
         cb = SimpleNamespace(
@@ -358,8 +457,10 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
     def test_trial_and_unlimited_are_not_invented(self):
         desk = self.control.vpn_desk
         trial = desk.offer("trial", "standard", "تست", links=True)
-        self.assertIn("۳ ساعته", trial.options[0])
-        self.assertIn("۱ گیگ", trial.options[0])
+        self.assertIn("تست رایگان", trial.options[0])
+        self.product["trial"] = None
+        self.write_catalog()
+        self.assertNotIn("تست رایگان", desk.offer("trial", "standard", "تست", links=True).options[0])
         free = desk.offer("free", "standard", "رایگان", links=True)
         self.assertIn("@JarvisVPN_Robot", free.options[0])
         unlimited = desk.offer("price", "direct", "نامحدود", links=True)
