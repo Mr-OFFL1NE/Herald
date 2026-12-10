@@ -307,27 +307,93 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(lead)
         self.assertEqual(lead["category"], "proxy")
 
-    async def test_direct_vpn_seller_gets_reseller_offer_and_forwarded_ad_does_not(self):
+    async def test_seller_pitches_are_excluded_but_the_same_sender_can_request_wholesale(self):
         poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
         sender = AsyncMock(return_value=SimpleNamespace(bot=False, first_name="فروشنده", last_name=""))
         await self.store.set_seller(51, True)
         await poster._radar(-1000, SimpleNamespace(id=1, sender_id=51, message="خودم کانفیگ VPN می‌فروشم"), sender)
         await poster._radar(-1000, SimpleNamespace(id=2, sender_id=52, message="فروش کانفیگ VPN",
                                                   fwd_from=SimpleNamespace(channel_post=10)), sender)
-        lead = await self.store.lead(-1000, 1)
-        self.assertEqual(lead["category"], "reseller")
+        self.assertIsNone(await self.store.lead(-1000, 1))
         self.assertIsNone(await self.store.lead(-1000, 2))
-        retail = herald.normalize_lead_text("فروش کانفیگ VPN دارین؟")
-        self.assertNotEqual(herald.vpn_sales_intent(retail), "reseller")
-        await self.store.update_lead(-1000, 1, report_msg_id=101, feedback="seller")
-        await self.store.mark_lead_reported(-1000, 1, queue_ai=True)
+        await poster._radar(-1000, SimpleNamespace(id=3, sender_id=51, message="خودم کانفیگ VPN می‌فروشم. برای مشتری‌هام عمده دارین؟"), sender)
+        lead = await self.store.lead(-1000, 3)
+        self.assertEqual(lead["category"], "reseller")
+        await self.store.update_lead(-1000, 3, report_msg_id=101)
+        await self.store.mark_lead_reported(-1000, 3, queue_ai=True)
         row, = await self.store.q("SELECT * FROM ai_reply_reviews")
         with self.mock_chat_completion('{"choice": 1}'):
             await self.control.make_queued_ai_review(row)
         row, = await self.store.q("SELECT * FROM ai_reply_reviews")
-        self.assertEqual(row["sales_topic"], "reseller")
-        self.assertIn("برای مشتری‌هات کانفیگ می‌گیری یا تازه", row["draft"])
+        self.assertEqual(row["sales_topic"], "reseller_active")
+        self.assertIn("درخواست نمایندگی", row["draft"])
         self.assertNotIn("۱۲۹٬۰۰۰", row["draft"])
+        self.mgr.send_reply.assert_not_awaited()
+
+    def test_radar_regressions_from_recent_groups(self):
+        cases = (
+            ("سلام وی پی ان بدون قطعی میخوای بیا پی پیام بده", "seller"),
+            ("هر کس کانفیگ میخواد پیوی من بیاد", "seller"),
+            ("کانفیگ پر سرعت با تست رایگان میخوای؟ بزن رو پروفایلم", "seller"),
+            ("سرور قوی ترکیه ۱۰ گیگ ۶۵ هزار تومن تست موجود", "seller"),
+            ("پنل نمایندگی موجود شد، هر ترابایت فقط ۴۹۷ هزار تومن، بایو چک شه", "seller"),
+            ("دوستان کسی فیلتر شکن نمیخرع!؟", "seller"),
+            ("وی پی ان پرسرعت بدون قطی قیمت مناسب هرکی خاس پی درخدمتم", "seller"),
+            ("اگه مشکل سرعت داری سرویس های فیلترشکن ما رو تست کن، سرعت و پایداری عالی", "seller"),
+            ("S VPN بالاترین سرعت، یک گیگ تست رایگان قبل خرید برای همه، جهت خرید pv", "seller"),
+            ("فیلترشکن اختصاصی با گارانتی؛ کسایی که بار اول از ما خرید کنن ۳ گیگ هدیه می‌گیرن", "seller"),
+            ("این پروکسی جدیده که گذاشتم بیو پینگش عجیب پایینه اگه لازم دارید بردارید", "seller"),
+            ("سلام کسی وی پی ان یا فیلترشکن بدون قطعی و سریع میخواد و ارزون بیاد پیوی", "seller"),
+            ("فیلتر شکن نداری بیا برات بفرستم", "seller"),
+            ("پینگ", "irrelevant"),
+            ("یه گپ دعوت شدم ببین چه خبره ۳۰ نفر ایز تایپینگ", "irrelevant"),
+            ("از شطرنج‌بازا چرا تست دوپینگ می‌گیرن؟", "irrelevant"),
+            ("تست کردم دیدم آخرش یه خواب خوب میچسبه", "irrelevant"),
+            ("https://t.me/proxy?port=443", "irrelevant"),
+            ("فقط واسه امشب ماشین می‌خوام", "irrelevant"),
+            ("فروش کانفیگ VPN دارین؟", "purchase"),
+            ("کسی فروشنده کانفیگ وی‌توری ارزون و پرسرعت و بدون قطعی می‌شناسه؟", "purchase"),
+            ("خریدارم، کانفیک ۳۰ گیگ ماهانه برای ایرانسل تا ۱۲۰ هزار تومن", "purchase"),
+            ("کسی کانفیگ ۳۰ گیگ پرسرعت ۱۰۰ هزار تومنی نداره؟", "purchase"),
+            ("بچه‌ها وی پی ان با تست رایگان و پشتیبانی ۲۴ ساعته برای ایرانسل میخوام https://t.me/example", "trial"),
+            ("پروکسی داره کسی من وصل نمیشمم", "proxy"),
+            ("پروکسی خوب داری", "proxy"),
+            ("باپروکسی نمیشه ویسکال وصل شد؟", "connectivity"),
+            ("والا فیلتر شکنم جواب نمیده", "connectivity"),
+            ("با چی وصل شدین؟", "connectivity"),
+            ("یه فیل‌شکن خوب معرفی میکنید بی‌زحمت", "purchase"),
+            ("هنوز فیلترشکن پایدار پیدا نکردم", "purchase"),
+            ("فقط پروکسی می‌خوام کانفیگ نه", "proxy"),
+            ("کانفیگ وی۲ری برای کالاف میخوام", "purchase"),
+            ("۱۰ گیگ برای ۷ روز چند درمیاد؟", "purchase"),
+            ("با ۵۰ هزار تومن برای یه هفته چقدر می‌تونم بگیرم؟", "purchase"),
+            ("برای مشتریام کانفیگ میگیرم عمده دارین؟", "reseller"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                result = herald.classify_lead(text)
+                self.assertEqual(result.category, expected)
+                self.assertEqual(result.report, expected not in {"seller", "irrelevant"})
+        normalized = herald.normalize_lead_text("برای یه هفته تا ۱۰۰٬۰۰۰ تومن بودجه دارم")
+        self.assertIn("100000", normalized)
+
+    async def test_short_price_reply_reads_the_local_product_context(self):
+        poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
+        sender = AsyncMock(return_value=SimpleNamespace(bot=False, first_name="مشتری", last_name=""))
+        for index, context in enumerate(("فروش فیلترشکن ۳۰ گیگ ۱۰۰ هزار تومن", "فروش گوشی آیفون"), 1):
+            msg = SimpleNamespace(id=index, sender_id=50+index, message="قیمتش؟", reply_to=SimpleNamespace(reply_to_msg_id=77),
+                                  get_reply_message=AsyncMock(return_value=SimpleNamespace(message=context)))
+            await poster._radar(-1000, msg, sender)
+        self.assertEqual((await self.store.lead(-1000, 1))["category"], "ad_reply")
+        self.assertIsNone(await self.store.lead(-1000, 2))
+
+    async def test_seller_feedback_retires_the_preview(self):
+        row = await self.group_review("کانفیگ وی‌پی‌ان می‌خوام")
+        cb = self.review_action(row, "send")
+        cb.data = "vf:-1000:1:seller"
+        await self.control.feed_callback(cb)
+        saved, = await self.store.q("SELECT state FROM ai_reply_reviews WHERE id=?", (row["id"],))
+        self.assertEqual(saved["state"], "obsolete")
         self.mgr.send_reply.assert_not_awaited()
 
     def review_action(self, row, action, suffix=""):
