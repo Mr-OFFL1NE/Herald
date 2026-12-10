@@ -117,14 +117,11 @@ log = logging.getLogger("herald")
 # ---------------------------------------------------------------------------
 # Lead radar v2
 #
-# Every message gets two independent scores: how much it reads like someone
-# ASKING for a VPN, and how much it reads like someone SELLING one. A message
-# is reported only when it is about VPNs, carries a real request, and does not
-# look like an ad. Message metadata (forwarded, buttons, links, posted as a
-# channel) is the strongest seller signal and is checked first.
+# Judge the direction of each message before choosing a sales reply. Prices,
+# specifications and links can describe what a customer wants to buy.
 # ---------------------------------------------------------------------------
 
-LEAD_RULESET_VERSION = "v4"
+LEAD_RULESET_VERSION = "v5"
 LEAD_REPORT_MIN = 60  # score needed to send a report
 
 PERSIAN_TRANSLATION = str.maketrans({
@@ -134,9 +131,6 @@ PERSIAN_TRANSLATION = str.maketrans({
     "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4", "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
     "؟": "?", "،": ",",
 })
-_EMOJI_RE = re.compile(
-    "[\U0001F300-\U0001FAFF☀-➿⬀-⯿\U0001F000-\U0001F2FF‼-㊙]"
-)
 
 
 def normalize_lead_text(value: str) -> str:
@@ -144,7 +138,7 @@ def normalize_lead_text(value: str) -> str:
     value = re.sub(r"(?<=\d)[,٬](?=\d{3}(?!\d))", "", value)
     value = re.sub(r"[ً-ٰٟـ]", "", value)  # harakat, tatweel
     value = value.replace("‌", "").replace("‍", "").replace("‏", "")
-    value = re.sub(r"(.)\1{2,}", r"\1\1", value)  # "سلاااام" -> "سلاام"
+    value = re.sub(r"([^\W\d_])\1{2,}", r"\1\1", value)  # "سلاااام" -> "سلاام"
     value = re.sub(r"[^\w\s@.+:/?$%-]", " ", value, flags=re.UNICODE)
     value = re.sub(r"\bمی\s+(?=[آ-ی])", "می", value)  # "می خوام" -> "میخوام"
     return re.sub(r"\s+", " ", value).strip()
@@ -160,14 +154,32 @@ def lead_match_pattern(phrases: str) -> re.Pattern | None:
 
 
 def vpn_sales_intent(normalized: str, previous_reply: str = "", previous_topic: str = "", *, direct: bool = False) -> str | None:
-    if NOT_VPN_CONFIG_RE.search(normalized):
+    normalized = MESSAGE_URL_RE.sub(" ", normalized).strip()
+    vpn = vpn_subject(normalized)
+    other = bool(OTHER_PRODUCT_RE.search(normalized) or NOT_VPN_CONFIG_RE.search(normalized))
+    if (other and not vpn) or is_seller_offer(normalized):
         return None
-    return herald_sales.decision(
-        normalized, vpn=bool(VPN_RE.search(normalized)), previous_reply=previous_reply,
+    topic = herald_sales.decision(
+        normalized, vpn=vpn, previous_reply=previous_reply,
         only_proxy=bool(PROXY_RE.search(normalized) and not VPN_RE.search(PROXY_RE.sub(" ", normalized))),
-        unrelated=bool(OTHER_PRODUCT_RE.search(normalized) or NOT_VPN_CONFIG_RE.search(normalized)),
+        unrelated=other,
         previous_topic=previous_topic, direct=direct or bool(previous_topic),
     )
+    if topic:
+        return topic
+    if herald_sales.DECLINE.search(normalized) or herald_sales.NO_LEAD.search(normalized):
+        return None
+    if PROXY_RE.search(normalized) and herald_sales.ONLY_PROXY.search(normalized):
+        return None  # Report a proxy-only lead without recommending a configuration.
+    if vpn and (asks_to_buy(normalized) or OWN_CONNECTION_RE.search(normalized) or WORKS_Q_RE.search(normalized)):
+        if PROXY_RE.search(normalized) and not VPN_RE.search(PROXY_RE.sub(" ", normalized)):
+            return "proxy"
+        if SELLER_NEEDED_RE.search(normalized):
+            return "value" if herald_sales.QUALITY.search(normalized) or herald_sales.OBJECTION.search(normalized) else "buy"
+        if herald_sales.TRIAL.search(normalized) and not herald_sales.OWN_SERVICE.search(normalized):
+            return "trial"
+        return "free" if FREE_RE.search(normalized) else "interest"
+    return None
 
 
 def _rx(*parts: str) -> re.Pattern:
@@ -177,8 +189,8 @@ def _rx(*parts: str) -> re.Pattern:
 # -- what the message is about ----------------------------------------------
 
 VPN_RE = _rx(
-    r"\bvpn", r"وی\s?پی\s?ان", r"ویپیان", r"فیلتر\s?شکن", r"ضد\s?فیلتر", r"\bv2ray", r"\bv2rayng",
-    r"وی\s?تو\s?ری", r"\bv2\b", r"کانفیگ", r"کانفیک", r"\bconfig", r"پرو?کسی", r"پراکسی", r"\bproxy",
+    r"\bvpn", r"وی\s?پی\s?ان", r"ویپیان", r"فیلتر\s?شک(?:ن|ون)", r"فیل\s?شکن", r"ضد\s?فیلتر", r"\bv2ray", r"\bv2rayng",
+    r"وی\s?(?:تو|2)\s?ری", r"\bv2\b", r"ک(?:ا)?نفی[گکق]", r"\bconfig", r"پرو?کسی", r"پراکسی", r"\bproxy", r"\bmtproto\b",
     r"وا?یرگارد", r"wire\s?guard", r"open\s?vpn", r"\bvless", r"\bvmess", r"\btrojan", r"تروجان",
     r"shadow\s?socks", r"شادو\s?ساکس", r"\boutline", r"اوت\s?لاین", r"hiddify", r"هیدیفای",
     r"napster", r"ناپستر", r"psiphon", r"سایفون", r"express\s?vpn", r"اکسپرس", r"nord\s?vpn",
@@ -202,11 +214,11 @@ OTHER_PRODUCT_RE = _rx(
 
 BUY_STRONG_RE = _rx(
     # "does anyone have / sell ..."
-    r"(?:کسی|کی|هرکی|هر\s?کس|یکی|کسایی)\b(?:\s+\S+){0,8}?\s+(?:داره|دارن|نداره|ندارن|داشته\s?باشه|سراغ\s?داره|میشناسه|بفروشه|بفروشن|میفروشه|میفروشن)\b",
+    r"\b(?:کسی|کی|هرکی|هر\s?کس|یکی|کسایی)\b(?:\s+\S+){0,8}?\s+(?:داره|دارن|نداره|ندارن|داشته\s?باشه|سراغ\s?داره|میشناسه|بفروشه|بفروشن|میفروشه|میفروشن)\b",
     r"سراغ\s?(?:دارین|دارید|داری|داره|دارن)\b", r"\b(?:ندارین|ندارید|نداری)\s*\?",
-    r"(?:کسی|کی)\s+(?:هست|هستش|اینجا\s+هست)\b(?:\s+\S+){0,5}?\s+(?:بفروشه|داشته\s?باشه|داره)",
+    r"\b(?:کسی|کی)\s+(?:هست|هستش|اینجا\s+هست)\b(?:\s+\S+){0,5}?\s+(?:بفروشه|داشته\s?باشه|داره)",
     r"(?:فروشنده|فروشنده\s?ی|فروشنده\s?ها)\b(?:\s+\S+){0,4}?\s*(?:کسی|هست|سراغ|معرفی|میشناس|خوب|معتبر\s+(?:معرفی|سراغ|کسی))",
-    r"(?:کسی|کی)\b(?:\s+\S+){0,3}?\s+فروشنده",
+    r"\b(?:کسی|کی)\b(?:\s+\S+){0,3}?\s+فروشنده",
     # first person: I want / need / am looking for
     r"\bمیخوام\b", r"\bمیخام\b", r"\bمیخواستم\b", r"\bمیخاستم\b", r"\bمیخواهم\b", r"\bلازم\s?دارم",
     r"\bنیاز\s?دارم", r"\bنیاز\s+به\b(?:\s+\S+){0,5}?\s+دارم", r"\bاحتیاج\s+به\b(?:\s+\S+){0,5}?\s+دارم", r"\bنیازمندم", r"\bاحتیاج\s?دارم", r"\bلازمم\s?(?:میشه|شده)", r"\bلازمه\s*\?", r"\bلازممه\b", r"\bلازمم\b",
@@ -222,7 +234,7 @@ BUY_STRONG_RE = _rx(
     r"\b(?:چنده|چقدره|چقده)\s*\?", r"\bچند\s*\?", r"\bچند\s+(?:در\s?میاد|میشه|میفته|حساب\s?میکنید)",
     # give me one / do you have one
     r"(?:یه|یک|یکی)\b(?:\s+\S+){0,5}?\s+(?:بده|بدید|بدین|بفرسته|بفرستید|بفرستین|بدن)\b",
-    r"(?:یکی|کسی|یه\s+نفر)\b(?:\s+\S+){0,6}?\s+(?:بگه|بگید|بگین|راهنمایی\s?کنه|کمک\s?کنه)\b", r"\bبدید\s+تست\s+کنم",
+    r"\b(?:یکی|کسی|یه\s+نفر)\b(?:\s+\S+){0,6}?\s+(?:بگه|بگید|بگین|راهنمایی\s?کنه|کمک\s?کنه)\b", r"\bبدید\s+تست\s+کنم",
     r"(?:میشه|میتونی|میتونید|میتونین)\b(?:\s+\S+){0,6}?\s+(?:بدی|بدید|بدین|بفرستی|بفرستید)",
     r"\b(?:داری|دارید|دارین)\s*\?", r"\b(?:داره|دارن)\s*\?",
     # Finglish
@@ -237,7 +249,7 @@ BUY_STRONG_RE = _rx(
 )
 # "what works right now?" - the most common way people ask in these groups
 WORKS_Q_RE = _rx(
-    r"(?:چی|چه|کدوم|کدام)\b(?:\s+\S+){0,5}?\s+(?:وصله|وصل\s?میشه|وصل\s?هست|کار\s?میکنه|جواب\s?میده)\b",
+    r"\b(?:چی|چه چیزی|کدوم|کدام)\b(?:\s+\S+){0,5}?\s+(?:وصله|وصل\s?میشه|وصل\s?هست|کار\s?میکنه|جواب\s?میده)\b",
     r"با\s+(?:چی|چه|کدوم|کدام)\b(?:\s+\S+){0,4}?\s*(?:وصل|میاید|میاین|اومدید|اومدین|وصلید|وصلین|وصلی|انلاینید|انلاین)",
     r"\bwhat\s+(?:vpn\s+)?(?:works|is\s+working)",
     r"\b(?:chi|kodom)\b(?:\s+\S+){0,2}?\s+(?:vasle|vasl\s?mishe|kar\s?mikone)\b", r"\bba\s+(?:chi|kodom)\s+(?:vasl|vasli|vaslid|vaslin|miayd|miain)\b",
@@ -259,188 +271,184 @@ BUY_FIRST_RE = _rx(
 )
 # a budget ("up to 200 toman") is a buyer talking about price
 BUDGET_RE = _rx(r"(?:تا|زیر|حداکثر|نهایتا|بودجه\w*|بودجم)\s+\d[\d,.]*\s*(?:تومان|تومن|هزار|ت\b|k\b|دلار)")
-# phrases removed before the opposite side is scored, so that "I need" is not
-# read as a seller's "I have" and "do you need?" is not read as "do you have?"
-SELLERISH_NEED_RE = _rx(r"(?:نیاز|لازم|احتیاج)(?:\s+به\b(?:\s+\S+){0,5}?)?\s+(?:دارید|دارین|داری|دارن|داره)\b")
-BUYERISH_RE = _rx(
-    r"(?:نیاز|لازم|احتیاج)(?:\s+به\b(?:\s+\S+){0,5}?)?\s+دارم\b", r"\bمشکل\s+دارم", r"\bسوال\s+دارم", r"\bقصد\b(?:\s+\S+){0,3}?\s+دارم",
-    r"فروشنده\b(?:\s+\S+){0,4}?\s*(?:کسی|هست|سراغ|معرفی|میشناس)", r"(?:کسی|کی)\b(?:\s+\S+){0,3}?\s+فروشنده",
-)
 FREE_RE = _rx(r"رایگان", r"مجانی", r"\bفری\b", r"\bfree\b")
 QUESTION_RE = _rx(r"\?", r"\bایا\b", r"\bکسی\b", r"\bچطور", r"\bچجوری", r"\bکجا\b", r"\bچی\b", r"\bکدوم")
 
-# -- someone selling ----------------------------------------------------------
-
-SELL_STRONG_RE = _rx(
-    r"\bمیفروشم", r"\bمیفروشیم", r"\bبه\s+فروش\s+(?:میرسد|میرسه)", r"\bفروش\b(?!\s?نده)", r"\bفروشی\b", r"\bفروشگاه",
-    r"\bداریم\b", r"\bموجوده\b", r"\bموجود\s+(?:است|هست|شد)", r"\bارائه\b", r"\bعرضه\b",
-    r"تست\s+رایگان", r"تست\s+(?:بگیرید|بگیرین|داریم|میدیم)", r"\bنمایندگی", r"\bعمده\b", r"همکار\s?(?:فروش|عزیز|گرامی)",
-    r"(?:جهت|برای)\s+(?:خرید|سفارش|تهیه|دریافت|تست)", r"ثبت\s+سفارش", r"\bسفارش\s+(?:بدید|بدین|دهید)", r"\bسفارشات",
-    r"خرید\s+(?:اسان|سریع|امن|مطمئن|از\s+(?:ربات|طریق|ما|کانال|ایدی))", r"از\s+ما\s+(?:بخرید|بگیرید|تهیه)", r"\bبخرید\b",
-    r"تحویل\s+(?:فوری|اتوماتیک|انی|سریع|انلاین)", r"\bضمانت", r"\bتضمین", r"\bگارانتی", r"بازگشت\s+وجه",
-    r"پشتیبانی\s+(?:24|۲۴|شبانه|دائمی|کامل)", r"\bتخفیف", r"\bجشنواره", r"\bحراج", r"فروش\s+ویژه",
-    r"(?:نیاز|احتیاج|لازم)\s+(?:دارید|دارین|داری)\s*\??", r"\bمیخوای\b", r"\bمیخواید\b", r"\bمیخواین\b", r"\bمیخاین\b", r"\bمیخاید\b",
-    r"\bخواستی\b", r"\bخواستید\b", r"\bخواستین\b",
-    r"(?:کسی|هرکی|هر\s?کس|هر\s?کسی|کیا|کسایی|کسانی)\b(?:\s+\S+){0,6}?\s+(?:میخواد|میخاد|میخوان|لازم\s?(?:داره|دارن)|نیاز\s?(?:داره|دارن)|خواست|خواستن|میخواست)\b",
-    r"(?:نیاز|لازم|احتیاج)(?:\s+به\b(?:\s+\S+){0,5}?)?\s+(?:دارید|دارین|داری)\b",
-    r"(?:بیاید|بیاین|بیان|بیا|تشریف\s+بیارید|مراجعه\s+کنید)\s+(?:پیوی|پی\s?وی|دایرکت|خصوصی|کانال)", r"(?:پیوی|پی\s?وی)\s+(?:بیاید|بیاین|بیان|بیا)",
-    r"\bما\s+(?:اینجاییم|هستیم|در\s+خدمتیم)", r"در\s+خدمت(?:یم|تون|تونیم)",
-    r"\b(?:mifrosham|mifroshim|darim|forosh|foroosh)\b", r"\b(?:mikhay|mikhaid|mikhayn|niaz\s?dari|lazem\s?dari)\b", r"\bsell(?:ing)?\b", r"\bfor\s+sale\b", r"\bdm\s+(?:me|to|for)\b", r"\bcheap\b", r"\bbest\s+price", r"\bdiscount",
-    r"(?:کانال|گروه)\s+ما\b", r"(?:عضو|جوین)\s+(?:شید|بشید|شوید)", r"\bسرویس\s?(?:های|ها)?\s+ما\b", r"با\s+ما\s+(?:همراه|متصل|وصل)",
-    r"\bدارم\b(?!\s*(?:مشکل|میگردم|میخرم))",
-)
-SELL_WEAK_RE = _rx(
-    r"پر\s?سرعت", r"بدون\s+قطعی", r"قطعی\s+(?:نداره|ندارد|نداریم)", r"نامحدود", r"\bحجمی\b", r"کاربره\b", r"\bاختصاصی",
-    r"مناسب\s?ترین", r"بهترین\s+قیمت", r"قیمت\s+(?:مناسب|عالی|استثنایی|باورنکردنی)", r"\bارزان", r"\bارزون", r"\bاقتصادی",
-    r"\bکیفیت\s+(?:عالی|بالا)", r"همه\s+(?:اپراتورها|اپراتور)", r"تمامی\s+(?:اپراتورها|اپراتور)", r"\bپشتیبانی",
-    r"\bپیوی\b", r"\bپی\s?وی\b", r"\bدایرکت", r"\bpv\b", r"\bdm\b", r"\bتماس\b", r"\bایدی\b",
-)
 PRICE_RE = _rx(
     r"\d[\d,.]*\s*(?:تومان|تومن|تومنی|هزار|هزارتومان|ت\b|k\b|کا\b|دلار|\$|usdt|تتر|ترون)",
     r"(?:تومان|تومن)\s*\d",
 )
-PLAN_RE = _rx(r"\d+\s*(?:گیگ|گیگابایت|gb\b|ماهه|روزه|کاربره|کاربر\b|user)", r"(?:یک|دو|سه|شش)\s+(?:ماهه|کاربره)")
-LINK_RE = _rx(r"t\.me/", r"telegram\.me/", r"https?://", r"www\.")
-MENTION_RE = re.compile(r"@[a-z][a-z0-9_]{3,}", re.I)
-BOT_HANDLE_RE = re.compile(r"@[a-z0-9_]+bot\b|ربات\s+(?:خرید|فروش|ما)", re.I)
+PLAN_RE = _rx(r"\d+\s*(?:گیگ|گیگابایت|gb\b|ترابایت|ماهه|روزه|کاربره|کاربر\b|user)", r"(?:یک|دو|سه|شش)\s+(?:ماهه|کاربره)", r"هر\s+ترابایت")
+SELLER_NEEDED_RE = _rx(
+    r"\b(?:کسی|کی|دنبال)\b.{0,30}فروشنده", r"فروشنده.{0,75}(?:سراغ|معرفی|میشناس\w*|دارین|دارید|هست)\b",
+    r"\b(?:any|find)\b.{0,24}\b(?:seller|vendor)s?\b",
+)
+BUY_REQUEST_MORE_RE = _rx(
+    r"\b(?:دارید|دارین|داری|ندارید|ندارین|نداری)\b",
+    r"\b(?:لطفا|لطفن|لطف|بده|بدین|بدید|بدن|بفرست|بفرس|بفرسته|بفرستین|بفرستید|بفرستن)\b",
+    r"\b(?:معرفی|پیشنهاد)\s+(?:میکنید|میکنین|کنین|کنید|کن|بده|میدین|بدین)",
+    r"\b(?:چنده|چقدره|چقده|چقدر|چند در میاد|چند درمیاد|چند میشه|قیمتش رو بگو|how much|price please)\b",
+    r"\b(?:میشه|درسته|میصرفه|میارزه|ارزش داره)\s*\?",
+    r"\b(?:کسی|کی|یکی)\b.{0,55}\b(?:هست|هستش|داره|دارع|بدونه|بلده|سراغ داره|میفروشه|میفروشع)\b",
+    r"\b(?:داره|دارع|دارن)\s+(?:کسی|کی|یکی)\b",
+    r"\b(?:از کجا|چطور|چطوری|چجوری)\b.{0,35}\b(?:بگیر(?:م|یم)?|بخر(?:م|یم)?|تهیه|خرید)\b",
+    r"\b(?:پیام|دایرکت|پی\s?وی)\s+بدم\s*\?",
+    r"\b(?:میخوام|میخام|احتیاج دارم)\b", r"\b(?:need|looking for|anyone have|recommend|can i buy)\b",
+    r"\b(?:پیدا نکردم|پیدا نمیکنم|گیرم نیومد|دنبال یه گزینه)\b",
+)
+OWN_CONNECTION_RE = _rx(
+    r"(?:فیلتر\s?شکنم|کانفیگم|کانفیکم|پروکسیم|وی\s?پی\s?انم|سرویسم).{0,65}(?:نمیشه|نمیشم|نمیده|نمیکنه|نشد|خرابه|قطع|کند|ارور)",
+    r"(?:vpn|وی\s?پی\s?ان|کانفیگ|فیلتر\s?شکن).{0,65}(?:وصل نمیشم|وصل نشدم|نمیتونم وصل شم|کانکت نمیشم|برام کار نمیکنه)",
+    r"(?:vpn|وی\s?پی\s?ان|کانفیگ|فیلتر\s?شکن|پروکسی).{0,15}\bدارم\b.{0,50}(?:کار نمیکنه|وصل نمیشه|قطعه)",
+)
+PERSONAL_SERVICE_RE = _rx(r"(?:فیلتر\s?شکن|کانفیگ|پروکسی|وی\s?پی\s?ان)(?:ت|تون)\s+(?:مشکل داره|خرابه|کار نمیکنه|چشه)")
+BARE_PRODUCT_RE = _rx(r"^(?:فیلتر\s?شکن|کانفیگ|پروکسی|وی\s?پی\s?ان|vpn)(?:\s+(?:رایگان|مجانی))?[ ?!.]*$")
+CAPABILITY_QUESTION_RE = _rx(
+    r"(?:با|روی).{0,50}(?:میشه|نمیشه|کار میکنه|جواب میده|داره|وصل شد).{0,45}\?",
+    r"(?:فیلتر\s?شکن|پروکسی|کانفیگ).{0,50}(?:چی|چیه|چطور|چجوری|چطوری|چرا).{0,40}\?",
+)
+SELL_CONTACT_RE = _rx(
+    r"(?:بیا(?:ید|ین|ن)?|بیاد|بیان|تشریف بیارید)\s+(?:پی\s?وی\w*|پی\b|دایرکت|خصوصی|کانال)",
+    r"(?:پی\s?وی\w*|پی\b|دایرکت|خصوصی)\s+(?:بیا(?:د|ن|ین)?|پیام بد(?:ه|ید|ین|ن)|در خدمتم|درخدمتم)",
+    r"(?:جهت|برای)\s+(?:خرید|سفارش)\s+(?:پی\s?وی|پی|دایرکت|پیام|ایدی|به|pv\b|pm\b|dm\b)",
+    r"(?:بزن(?:ید|ین)?\s+(?:روی?|به)|برو\s+تو)\s+(?:پروفایل(?:م|مون)|بایو(?:م|مون)|پی\s?ویم)",
+    r"(?:بایو|پروفایل)(?:م|مون)?\s+(?:چک|ببین)|پیام\s+بد(?:ه|ین|ید)\s+(?:تا|برای)\s+(?:بدم|خرید|سفارش)",
+    r"\bdm\s+me\b",
+)
+SELL_AUDIENCE_RE = _rx(
+    r"\b(?:هرکی|کسی|هر\s?کس|کسایی|دوستان(?:ی)?)\b.{0,65}\b(?:میخواد|میخاد|میخوان|نمیخر[هع]|بخره|بخرع|خریدار[هع])\b",
+    r"\b(?:میخوای[ی]?|میخای[ی]?|میخواین|میخواید|خواستی|خواستین|خواستید|هرکی خاس|هرکی خواس)\b",
+    r"(?:میفروشم|میفروشیم|مِیفروشم|به فروش میرسه|for sale|mifrosham)",
+    r"\bفروشنده\s+(?:vpn|وی\s?پی\s?ان|کانفیگ|فیلتر\s?شکن)\s+(?:ام|هستم)\b",
+    r"\b(?:بیاید|بیاین)\s+.{0,45}\bبخرید\b",
+    r"\bاز ما\s+(?:(?:خرید|سفارش|تهیه)\s+(?:کنن|کنین|کنید|کنی)|بخرید|بگیرید)\b",
+)
+SELL_STOCK_RE = _rx(
+    r"\b(?:تست موجود|تست (?:داریم|میدیم|میدم|هم میدم)|پنل نمایندگی موجود|موجود شد|تحویل فوری|ثبت سفارش|حراج|فروش ویژه|قیمت فقط امشب|گیگی فقط|در خدمتم|درخدمتم)\b",
+    r"^(?:سلام\s+)?(?:فروش|ارائه|عرضه)\s+(?:vpn|وی\s?پی\s?ان|کانفیگ|فیلتر\s?شکن|پنل|اکانت vpn)",
+)
+SELL_CHANNEL_RE = _rx(r"(?:کانال|ربات|سرویس\s?های)\s+(?:ما|خودم)\b", r"پروکسی\s?های جدید دریافت شد")
+SELL_OWN_PRODUCT_RE = _rx(r"(?:سرویس|کانفیگ|فیلتر\s?شکن|vpn).{0,28}\b(?:ما|خودمون)\s+(?:رو|را)\s+(?:تست|امتحان|بخر|بگیر)")
+SELL_SHARE_RE = _rx(
+    r"(?:گذاشتم|گذاشتیم|گذاشتَم)\s+(?:تو\s+|داخل\s+)?(?:بیو|بایو|پروفایل|کانالم)",
+    r"(?:اگه|اگر)\s+.{0,20}(?:لازم|نیاز)\s+(?:دارید|دارین|داری)\b.{0,25}(?:بردار|بگیر|بزن|بیاد|بیاید|بیاین|پیام)",
+)
+CONTACT_COMMAND_RE = _rx(r"(?:پیام|سفارش)\s+(?:بده|بدین|بدید|بدن|بفرست|بفرستین|بفرستید)\b")
+MESSAGE_URL_RE = _rx(r"(?:[a-z][a-z0-9+.-]*://|(?<!\w)(?:t\.me|telegram\.me)/)\S+")
+REPLY_REQUEST_RE = _rx(r"^(?:قیمت(?:ش|تون)?|هزینه|چند|چنده|موجود(?:ه)?|لینک(?:ش)?|تست|دارید|دارین|price|how much)[ ?!.]*$")
+
+LEAD_TOPIC_CATEGORIES = {
+    "proxy": "proxy", "proxy_only": "proxy", "free": "free", "trial": "trial",
+    "support": "connectivity", "support_check": "connectivity",
+    "device": "connectivity", "devices": "connectivity", "ping": "connectivity",
+}
+
+
+def vpn_subject(normalized: str) -> bool:
+    return bool(VPN_RE.search(NOT_VPN_CONFIG_RE.sub(" ", normalized)) or PROXY_RE.search(normalized)
+                or herald_sales.RAVEN.search(normalized) or herald_sales.JARVIS.search(normalized))
+
+
+def asks_to_buy(normalized: str) -> bool:
+    text = CONTACT_COMMAND_RE.sub(" ", normalized)
+    return bool(BUY_FIRST_RE.search(text) or BUY_STRONG_RE.search(text)
+                or BUY_REQUEST_MORE_RE.search(text) or SELLER_NEEDED_RE.search(text) or BUDGET_RE.search(text))
+
+
+def is_seller_offer(normalized: str) -> bool:
+    priced_stock = bool(PLAN_RE.search(normalized) and PRICE_RE.search(normalized))
+    if not (vpn_subject(normalized) or priced_stock):
+        return False
+    if re.match(r"(?:فک کن|فکر کن|فرض کن)\b", normalized):
+        return False
+    if (herald_sales.OFFERING.search(normalized) or SELL_OWN_PRODUCT_RE.search(normalized) or SELL_SHARE_RE.search(normalized)) and not BUY_FIRST_RE.search(normalized):
+        return True
+    if asks_to_buy(normalized):
+        return False
+    return bool(SELL_CONTACT_RE.search(normalized) or SELL_AUDIENCE_RE.search(normalized)
+                or SELL_STOCK_RE.search(normalized) or SELL_CHANNEL_RE.search(normalized)
+                or herald_sales.OFFERING.search(normalized)
+                or priced_stock and "?" not in normalized and not herald_sales.OWN_SERVICE.search(normalized))
 
 
 @dataclass
 class LeadVerdict:
     score: int
-    category: str          # purchase / connectivity / free / proxy / ad_reply / business / reseller / seller / irrelevant
+    category: str
     reasons: list[str]
     normalized: str
+    topic: str | None = None
 
     @property
     def report(self) -> bool:
-        return self.category in ("purchase", "connectivity", "trial", "free", "proxy", "ad_reply", "business", "reseller") and self.score >= LEAD_REPORT_MIN
+        return self.category not in ("seller", "irrelevant") and self.score >= LEAD_REPORT_MIN
 
 
-def classify_lead(text: str, meta: dict[str, Any] | None = None) -> LeadVerdict:
-    """meta: forwarded, buttons, via_bot, from_channel, links (entity count), media."""
+def classify_lead(text: str, meta: dict[str, Any] | None = None, *, vpn_context: bool = False) -> LeadVerdict:
+    """Classify the sender’s current request. Reply context must be a known VPN message."""
     meta = meta or {}
-    raw = (text or "")[:1500]  # buyers write short messages; this caps the work on huge ads
-    norm = normalize_lead_text(raw)
-    why: list[str] = []
+    norm = normalize_lead_text(MESSAGE_URL_RE.sub(" ", (text or "")[:1500]))
+    vpn = vpn_subject(norm)
+    if is_seller_offer(norm):
+        return LeadVerdict(0, "seller", ["عرضهٔ سرویس یا دعوت به خرید"], norm)
+    if any(meta.get(key) for key in ("from_channel", "forwarded_channel", "via_bot", "buttons", "forwarded")):
+        return LeadVerdict(0, "irrelevant", ["درخواست مستقیم از فرستنده نیست"], norm)
+    if not norm or herald_sales.NO_LEAD.search(norm) or herald_sales.DECLINE.search(norm):
+        return LeadVerdict(0, "irrelevant", ["درخواست خرید نیست"], norm)
+    if herald_sales.addressed_elsewhere(norm) and not vpn_context:
+        return LeadVerdict(0, "irrelevant", ["خطاب به شخص مشخص"], norm)
+    if PERSONAL_SERVICE_RE.search(norm) and not BUY_FIRST_RE.search(norm):
+        return LeadVerdict(0, "irrelevant", ["دربارهٔ سرویس طرف گفتگو"], norm)
+    if not vpn and (OTHER_PRODUCT_RE.search(norm) or NOT_VPN_CONFIG_RE.search(norm)):
+        return LeadVerdict(0, "irrelevant", ["محصول دیگر"], norm)
 
-    vpn = bool(VPN_RE.search(norm)) and not (NOT_VPN_CONFIG_RE.search(norm) and len(VPN_RE.findall(norm)) <= 1)
-    # only a proxy is asked for, no VPN / config / v2ray
-    proxy_only = vpn and bool(PROXY_RE.search(norm)) and not VPN_RE.search(PROXY_RE.sub(" ", norm))
-    other = bool(OTHER_PRODUCT_RE.search(norm))
-    works_q = bool(WORKS_Q_RE.search(norm))
-    app_blocked = bool(APP_BLOCKED_RE.search(norm))
-    pain = bool(PAIN_RE.search(norm))
-    free = bool(FREE_RE.search(norm))
-    question = bool(QUESTION_RE.search(norm))
-    buy_view = SELLERISH_NEED_RE.sub(" ", norm)
-    sell_view = BUYERISH_RE.sub(" ", norm)
-    buy_hits = len(BUY_STRONG_RE.findall(buy_view))
-    first_person = bool(BUY_FIRST_RE.search(buy_view))
-    budget = bool(BUDGET_RE.search(norm))
+    need = herald_sales.Need.from_text(norm)
+    purchase_shape = bool(
+        need.gb and (need.days or asks_to_buy(norm) or herald_sales.PRICE.search(norm))
+        or herald_sales.LOWEST.search(norm) and re.search(r"خرید|بخر|مبلغ|قیمت|پرداخت|چند", norm)
+        or herald_sales.PREBUY_TRIAL.search(norm) and re.match(r"^(?:قبل(?: از)? خرید|تست قبل(?: از)? خرید)", norm)
+        or herald_sales.IS_URGENT.search(norm) and "ماهانه" in norm and asks_to_buy(norm)
+        or need.budget and need.days and asks_to_buy(norm)
+        or herald_sales.PAYMENT_PROBLEM.search(norm) and "سرویس" in norm
+        or herald_sales.FREE.search(norm) and re.fullmatch(r"(?:رایگان|مجانی) (?:میخوام|میخام|میخواهم)[ ?.!]*", norm)
+    )
+    connectivity = bool(OWN_CONNECTION_RE.search(norm) or WORKS_Q_RE.search(norm)
+                        or vpn and CAPABILITY_QUESTION_RE.search(norm)
+                        or APP_BLOCKED_RE.search(norm) and asks_to_buy(norm)
+                        or herald_sales.QUALITY_TEST.search(norm) and asks_to_buy(norm)
+                        and re.search(r"کالاف|پابجی|گیم|وارزون|ایرانسل|همراه اول|رایتل", norm))
+    if not (vpn or vpn_context or purchase_shape or connectivity):
+        return LeadVerdict(0, "irrelevant", ["درخواست مشخص دربارهٔ VPN یا پروکسی نیست"], norm)
 
-    # ---- seller score
-    sell = 0
-    for key, points, label in (
-        ("from_channel", 8, "ارسال با نام کانال"),
-        ("forwarded_channel", 8, "فوروارد از کانال"),
-        ("forwarded", 3, "فوروارد"),
-        ("buttons", 6, "دکمه شیشه‌ای"),
-        ("via_bot", 6, "ارسال با ربات"),
+    ask = asks_to_buy(norm)
+    topic = vpn_sales_intent(norm, "خرید VPN" if vpn_context else "")
+    if vpn_context and not topic and REPLY_REQUEST_RE.fullmatch(norm):
+        topic = "buy" if herald_sales.LINK_REQUEST.search(norm) else "trial" if "تست" in norm else "price"
+    if topic in ("price", "value", "budget", "lowest", "buy", "trial", "ping") and not (
+        purchase_shape or vpn_context or ask or connectivity or "?" in norm or herald_sales.CHECKOUT.search(norm)
     ):
-        if meta.get(key):
-            sell += points
-            why.append(label)
-    strong = SELL_STRONG_RE.findall(sell_view)
-    if strong:
-        sell += 3 * min(len(strong), 3)
-        why.append("لحن فروشنده")
-    weak = SELL_WEAK_RE.findall(sell_view)
-    sell += min(len(weak), 4)
-    if PRICE_RE.search(norm) and not budget:
-        sell += 4
-        why.append("قیمت")
-    if PLAN_RE.search(norm):
-        sell += 2
-        why.append("پلن/حجم")
-    links = len(LINK_RE.findall(norm)) + int(meta.get("links") or 0)
-    if links:
-        sell += 3
-        why.append("لینک")
-    mentions = len(MENTION_RE.findall(raw))
-    if mentions:
-        sell += 2 if mentions == 1 else 3
-    if BOT_HANDLE_RE.search(raw):
-        sell += 3
-    lines = [ln for ln in raw.splitlines() if ln.strip()]
-    if len(lines) >= 4:
-        sell += 2
-        why.append("چندخطی")
-    if len(norm) > 220:
-        sell += 2
-    if len(text or "") > 600:
-        sell += 3
-    if len(_EMOJI_RE.findall(raw)) >= 4:
-        sell += 2
-        why.append("ایموجی زیاد")
-    if meta.get("media") and len(norm) > 60:
-        sell += 1
-
-    # ---- buyer score
-    buy = 0
-    if buy_hits:
-        buy += 4 + 2 * min(buy_hits - 1, 2)
-        why.append("درخواست")
-    if first_person:
-        buy += 3
-    if budget:
-        buy += 2
-        why.append("بودجه")
-    if works_q:
-        buy += 5
-        why.append("سؤال «چی وصله»")
-    if pain and (vpn or app_blocked):
-        buy += 3
-        why.append("مشکل اتصال")
-    if app_blocked:
-        buy += 2
-    if question:
-        buy += 1
-    if len(norm) <= 120:
-        buy += 1
-    if len(lines) <= 2:
-        buy += 1
-
-    target = vpn or works_q or app_blocked
-
-    # ---- decide
-    if not target:
-        cat, score = "irrelevant", 0
-        why.append("درباره VPN نیست")
-    elif other and not vpn:
-        cat, score = "irrelevant", 5
-        why.append("محصول دیگر")
-    elif any(meta.get(k) for k in ("from_channel", "forwarded_channel", "buttons", "via_bot")) or sell >= 9:
-        cat, score = "seller", 5
-    elif sell >= 5 and sell >= buy:
-        cat, score = "seller", 10
-    elif buy < 4:
-        cat, score = "irrelevant", 20 + buy * 5
-        why.append("بدون درخواست")
+        topic = None
+    if topic in ("free", "proxy") and not (ask or vpn_context or purchase_shape or BARE_PRODUCT_RE.fullmatch(norm)):
+        topic = None
+    if PROXY_RE.search(norm) and herald_sales.ONLY_PROXY.search(norm) and (ask or norm.startswith("فقط ")):
+        return LeadVerdict(80, "proxy", ["درخواست فقط پروکسی"], norm)
+    if not topic and (connectivity or vpn and CAPABILITY_QUESTION_RE.search(norm)):
+        topic = "interest"
+    if not topic:
+        return LeadVerdict(0, "irrelevant", ["نیاز یا پرسش مشخصی در پیام نیست"], norm)
+    if topic in (herald_sales.RESELLER_TOPICS | herald_sales.SUPPLIER_TOPICS):
+        if not (ask or vpn_context or "?" in norm):
+            return LeadVerdict(0, "irrelevant", ["درخواست تأمین یا نمایندگی مطرح نشده"], norm)
+        category = "reseller"
+    elif connectivity and topic == "interest":
+        category = "connectivity"
     else:
-        if free and not PRICE_RE.search(norm) and not re.search(r"\bبخرم|\bخرید|\bمیخرم|قیمت", norm):
-            cat = "free"
-        elif buy_hits == 0 and (works_q or pain or app_blocked):
-            cat = "connectivity"
-        else:
-            cat = "purchase"
-        if proxy_only:
-            cat = "proxy"
-            why.append("پروکسی")
-        score = max(0, min(100, 55 + buy * 5 - sell * 6))
-        if not vpn:  # "Instagram does not open" / "what works?" - a lead, but a weaker one
-            score = min(score, 75)
-    return LeadVerdict(score, cat, why, norm)
+        category = LEAD_TOPIC_CATEGORIES.get(topic, "purchase")
+    score = 90 if ask else 75
+    if category == "connectivity" and not vpn:
+        score = 70
+    why = ["درخواست خرید یا راهنمایی"] if ask else ["نشانهٔ نیاز به سرویس"]
+    return LeadVerdict(score, category, why, norm, topic)
 
 
 # Kept so older call sites keep working.
@@ -1090,15 +1098,13 @@ class Store:
                 tuple(fields[c] for c in cols) + (group_id, msg_id),
             )
 
-    def _claim_lead_slot(self, user_id: int, cooldown_h: int, allow_seller: bool = False) -> str:
-        """Atomically: 'seller', 'cooldown' or 'ok' (and then the slot is taken)."""
+    def _claim_lead_slot(self, user_id: int, cooldown_h: int) -> str:
+        """Apply the sender cooldown after classifying the current message."""
         now = datetime.now(timezone.utc)
         with self._lock:
             row = self._conn.execute(
-                "SELECT last_lead_at, seller FROM lead_senders WHERE user_id=?", (user_id,)
+                "SELECT last_lead_at FROM lead_senders WHERE user_id=?", (user_id,)
             ).fetchone()
-            if row is not None and row["seller"] and not allow_seller:
-                return "seller"
             if row is not None and row["last_lead_at"] and cooldown_h > 0:
                 try:
                     last = datetime.fromisoformat(row["last_lead_at"])
@@ -1114,8 +1120,8 @@ class Store:
             self._conn.commit()
             return "ok"
 
-    async def claim_lead_slot(self, user_id: int, cooldown_h: int, *, allow_seller: bool = False) -> str:
-        return self._claim_lead_slot(user_id, cooldown_h, allow_seller)
+    async def claim_lead_slot(self, user_id: int, cooldown_h: int) -> str:
+        return self._claim_lead_slot(user_id, cooldown_h)
 
     async def set_seller(self, user_id: int, on: bool, by: str = "team") -> None:
         if on:
@@ -2494,7 +2500,8 @@ def message_meta(msg: Any) -> dict[str, Any]:
 
 LEAD_CATEGORY = {
     "purchase": ("🛒", "درخواست خرید"),
-    "reseller": ("🤝", "فروشندهٔ VPN / پیشنهاد همکاری"),
+    "reseller": ("🤝", "درخواست خرید عمده یا نمایندگی"),
+    "seller": ("🏷", "فروشنده / تبلیغ"),
     "connectivity": ("📶", "مشکل اتصال"),
     "trial": ("🧪", "تست قبل از خرید"),
     "free": ("🆓", "درخواست رایگان"),
@@ -2589,8 +2596,6 @@ def render_lead(row: Any, replies: Any = (), account: str | None = None, extra: 
         line = f"📝 {FEEDBACK_LABELS.get(row['feedback'], row['feedback'])}"
         if row["feedback_by"]:
             line += f" — {_esc(row['feedback_by'])}"
-        if row["feedback"] == "seller" and row["category"] == "reseller":
-            line += "\n🤝 برای پیشنهاد همکاری علامت خورد"
         status.append(line)
     for r in replies[-3:]:
         where = "پیوی" if r["mode"] == "p" else "گروه"
@@ -2895,70 +2900,41 @@ class Poster:
             topic_header = getattr(reply, "forum_topic", False) and not getattr(reply, "reply_to_top_id", None)
             local_reply = reply_id and not topic_header and (reply_peer is None or tg_utils.get_peer_id(reply_peer) == chat_id)
             sales_auto = bool(os.getenv("HERALD_VPN_CATALOG") and self.st.get("lead_ai") and self.st.get("lead_ai_auto"))
-            if (local_reply and body.strip() and isinstance(sender_id, int) and sender_id > 0
-                    and not getattr(msg, "fwd_from", None) and sales_auto
+            meta = message_meta(msg)
+            direct = not any(meta.get(flag) for flag in ("from_channel", "via_bot", "forwarded", "forwarded_channel", "buttons"))
+            if (local_reply and body.strip() and isinstance(sender_id, int) and sender_id > 0 and direct and sales_auto
                     and await self.store.record_ai_group_followup(self.account_id, chat_id, sender_id, msg.id, reply_id, body)):
                 return
             if len(body.strip()) < 3:
                 return
-            meta = message_meta(msg)
             verdict = classify_lead(body, meta)
             ad_text_id = await self.store.ad_id_for_message(chat_id, reply_id) if local_reply else None
-            direct = not getattr(msg, "fwd_from", None) and not any(meta.get(k) for k in ("from_channel", "via_bot", "buttons"))
-            vpn_product = VPN_RE.search(PROXY_RE.sub(" ", verdict.normalized)) and not NOT_VPN_CONFIG_RE.search(verdict.normalized)
-            priority = 0
-            if sales_auto and direct:
-                norm = verdict.normalized
-                addressed = bool((reply_id and not topic_header and not ad_text_id) or herald_sales.addressed_elsewhere(norm))
-                topic = None if addressed else vpn_sales_intent(norm, "خرید VPN" if ad_text_id else "")
-                partner_topics = herald_sales.RESELLER_TOPICS | herald_sales.SUPPLIER_TOPICS
-                if verdict.category == "seller" and topic not in partner_topics:
-                    if (not addressed and vpn_product and not herald_sales.DECLINE.search(norm) and not herald_sales.NO_LEAD.search(norm)
-                            and not herald_sales.SELLER_SEARCH.search(norm)
-                            and (herald_sales.SELLER_AD.search(norm) or (PRICE_RE.search(norm) and PLAN_RE.search(norm)))):
-                        topic = "reseller"
-                    elif topic not in ("trial", "value", "price", "budget", "lowest", "buy") and not herald_sales.SELLER_SEARCH.search(norm):
-                        topic = None
-                if topic:
-                    category = {"proxy": "proxy", "free": "free", "trial": "trial",
-                                "support": "connectivity", "support_check": "connectivity"}.get(topic, "purchase")
-                    if topic in partner_topics:
-                        category = "reseller"
-                    priority = herald_sales.PRIORITIES.get(topic, 0)
-                    verdict = LeadVerdict(max(verdict.score, LEAD_REPORT_MIN), category, verdict.reasons, norm)
-                else:
-                    category = "seller" if verdict.category == "seller" else "irrelevant"
-                    verdict = LeadVerdict(verdict.score, category, [*verdict.reasons, "بدون درخواست قابل پاسخ"], norm)
-            elif sales_auto and verdict.report:
-                verdict = LeadVerdict(verdict.score, "irrelevant", verdict.reasons, verdict.normalized)
-            matches = self.store.matching_lead_businesses(verdict.normalized)
+            if direct and local_reply and verdict.category == "irrelevant" and REPLY_REQUEST_RE.fullmatch(verdict.normalized):
+                known_vpn = False
+                get_parent = getattr(msg, "get_reply_message", None)
+                if get_parent is not None:
+                    try:
+                        parent = await get_parent()
+                    except RPCError:
+                        parent = None
+                    known_vpn = vpn_subject(normalize_lead_text(getattr(parent, "message", "") or ""))
+                if known_vpn:
+                    verdict = classify_lead(body, meta, vpn_context=True)
+                    if verdict.report:
+                        verdict.category = "ad_reply"
+                elif ad_text_id:
+                    verdict = LeadVerdict(LEAD_REPORT_MIN, "ad_reply", ["پاسخ مستقیم به تبلیغ"], verdict.normalized)
             business_id = None
-            if (
-                matches and verdict.category not in ("seller", "reseller")
-                and not any(meta.get(flag) for flag in ("from_channel", "via_bot", "forwarded", "forwarded_channel", "buttons"))
-                and (
-                    verdict.report or QUESTION_RE.search(verdict.normalized)
-                    or BUY_STRONG_RE.search(verdict.normalized) or BUY_FIRST_RE.search(verdict.normalized)
-                )
-            ):
-                verdict = LeadVerdict(
-                    max(verdict.score, LEAD_REPORT_MIN), "business",
-                    [*verdict.reasons, "تطبیق عبارت لید"], verdict.normalized,
-                )
-                business_id = matches[0] if len(matches) == 1 else None
-            if (
-                ad_text_id and not sales_auto and not verdict.report and verdict.category != "seller"
-                and (
-                    QUESTION_RE.search(verdict.normalized)
-                    or BUY_STRONG_RE.search(verdict.normalized)
-                    or verdict.normalized in ("قیمت", "قیمتش", "هزینه", "موجودی", "price", "pricing", "how much")
-                )
-            ):
-                verdict = LeadVerdict(
-                    LEAD_REPORT_MIN, "ad_reply", [*verdict.reasons, "پاسخ مستقیم به تبلیغ"], verdict.normalized,
-                )
-            if verdict.category == "irrelevant" and not VPN_RE.search(verdict.normalized):
-                return  # not about VPNs at all: not even kept for analysis
+            if direct and verdict.category not in ("seller", "reseller") and not herald_sales.addressed_elsewhere(verdict.normalized):
+                matches = self.store.matching_lead_businesses(verdict.normalized)
+                if matches and (verdict.report or QUESTION_RE.search(verdict.normalized) or asks_to_buy(verdict.normalized)):
+                    verdict.category = "business"
+                    verdict.score = max(verdict.score, LEAD_REPORT_MIN)
+                    verdict.reasons.append("تطبیق عبارت لید")
+                    business_id = matches[0] if len(matches) == 1 else None
+            if verdict.category == "irrelevant" and not vpn_subject(verdict.normalized):
+                return
+            priority = herald_sales.PRIORITIES.get(verdict.topic, 0)
             msg_id = int(msg.id)
             if await self.store.lead_exists(chat_id, msg_id):
                 return
@@ -2988,8 +2964,7 @@ class Poster:
                 return
             if sender is None or getattr(sender, "bot", False):
                 return
-            slot = await self.store.claim_lead_slot(sender_id, self.st.get("lead_cooldown_h"),
-                                                    allow_seller=verdict.category == "reseller")
+            slot = await self.store.claim_lead_slot(sender_id, self.st.get("lead_cooldown_h"))
             if slot != "ok":
                 await self.store.bump_stat("lead_" + slot)
                 return
@@ -5283,7 +5258,7 @@ class Control:
         try:
             await self.bot.edit_message_text(
                 text=text, chat_id=chat_id, message_id=message_id, parse_mode=ParseMode.HTML,
-                reply_markup=kb or lead_main_kb(gid, mid, row["feedback"]),
+                reply_markup=kb or lead_main_kb(gid, mid, row["feedback"], reply=row["feedback"] != "seller" and row["category"] != "seller"),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
         except TelegramBadRequest as e:
@@ -5299,24 +5274,14 @@ class Control:
             gid, mid = int(group_raw), int(msg_raw)
             previous = await self.store.save_lead_feedback(gid, mid, feedback, int(cq.from_user.id))
             lead = await self.store.lead(gid, mid)
-            note = ""
             if lead is not None and (lead["fmt"] or 1) >= 2:
                 await self.store.update_lead(gid, mid, feedback=feedback, feedback_by=self._actor(cq.from_user))
+                if feedback in ("seller", "irrelevant"):
+                    await self.store.ex("UPDATE ai_reply_reviews SET state='obsolete' WHERE kind='lead' "
+                                        "AND peer_id=? AND message_id=? AND state IN ('queued','ready')", (gid, mid))
                 if lead["sender_id"]:
                     if feedback == "seller":
                         await self.store.set_seller(lead["sender_id"], True)
-                        normalized = normalize_lead_text(lead["body"] or "")
-                        if self.vpn_desk and VPN_RE.search(PROXY_RE.sub(" ", normalized)) and not NOT_VPN_CONFIG_RE.search(normalized):
-                            await self.store.update_lead(gid, mid, category="reseller")
-                            if self.ai_review_enabled():
-                                await self.store.mark_lead_reported(gid, mid, queue_ai=True)
-                                await self.store.ex(
-                                    "UPDATE ai_reply_reviews SET state='queued',admin_msg_id=NULL,manual_body=NULL,"
-                                    "manual_by=NULL,manual_input_id=NULL "
-                                    "WHERE kind='lead' AND peer_id=? AND message_id=? AND state IN ('ready','obsolete','failed') "
-                                    "AND COALESCE(sales_topic,'')<>'reseller'", (gid, mid),
-                                )
-                            note = " · برای همکاری بررسی می‌شود"
                     elif lead["feedback"] == "seller":
                         await self.store.set_seller(lead["sender_id"], False)
                 await self._redraw_lead(cq.message.chat.id, cq.message.message_id, gid, mid)
@@ -5330,7 +5295,7 @@ class Control:
                                                      reply_markup=lead_main_kb(gid, mid, feedback, reply=False))
                 except TelegramBadRequest:
                     pass
-            await cq.answer(("تغییر کرد: " if previous else "ثبت شد: ") + FEEDBACK_LABELS[feedback] + note)
+            await cq.answer(("تغییر کرد: " if previous else "ثبت شد: ") + FEEDBACK_LABELS[feedback])
         except Exception:
             log.exception("lead feedback failed")
             await cq.answer("ثبت بازخورد ناموفق بود؛ لاگ را بررسی کن.", show_alert=True)
@@ -5430,6 +5395,8 @@ class Control:
     async def _deliver(self, lead: Any, body: str, mode: str, actor: Any,
                        template_id: int | None, *, plain: bool = False,
                        delivery_ids: list[int] | None = None) -> str | None:
+        if self._lead_is_seller(lead):
+            return "این پیام آگهی فروشه و از لیدها کنار گذاشته شده."
         gid, mid = lead["group_id"], lead["msg_id"]
         key = (gid, mid)
         if key in self._lead_delivering:
@@ -5452,11 +5419,15 @@ class Control:
         finally:
             self._lead_delivering.discard(key)
 
+    @staticmethod
+    def _lead_is_seller(lead: Any) -> bool:
+        return (lead["feedback"] == "seller" or lead["category"] == "seller"
+                or is_seller_offer(normalize_lead_text(lead["body"] or "")))
+
     async def _ai_reply_unavailable(self, lead: Any) -> str:
         if not self.st.get("lead_ai"):
             return "پیشنهاد هوش مصنوعی خاموش است."
-        blocked_seller = lead["feedback"] == "seller" and lead["category"] != "reseller"
-        if lead["feedback"] == "irrelevant" or blocked_seller or not (lead["body"] or "").strip():
+        if lead["feedback"] == "irrelevant" or self._lead_is_seller(lead) or not (lead["body"] or "").strip():
             return "این سرنخ برای پیشنهاد پاسخ آماده نیست."
         lead_id = (lead["group_id"], lead["msg_id"])
         if (lead_id in self._ai_sending or lead_id in self._lead_delivering
@@ -5504,17 +5475,13 @@ class Control:
         anchor = ""
         if parent is not None and parent["sales_topic"] not in ("proxy", "free"):
             anchor = parent["draft"]
-        elif parent is None and lead and lead["ad_text_id"]:
+        elif parent is None and lead and (lead["ad_text_id"] or lead["category"] == "ad_reply"):
             anchor = "خرید VPN"
-        if row["kind"] == "lead" and parent is None and herald_sales.addressed_elsewhere(normalized):
-            return None
-        if herald_sales.NO_LEAD.search(normalized):
-            return None
-        topic = vpn_sales_intent(normalized, anchor or "", (parent["sales_topic"] or "") if parent else "",
-                                 direct=parent is not None or row["kind"] == "dm")
-        partner_topics = herald_sales.RESELLER_TOPICS | herald_sales.SUPPLIER_TOPICS
-        if lead is not None and lead["category"] == "reseller" and parent is None and topic not in partner_topics:
-            topic = "reseller"
+        if row["kind"] == "lead" and parent is None:
+            topic = classify_lead(row["incoming"], vpn_context=bool(anchor)).topic
+        else:
+            topic = vpn_sales_intent(normalized, anchor, (parent["sales_topic"] or "") if parent else "",
+                                     direct=parent is not None or row["kind"] == "dm")
         if topic is None:
             return None
         # A reply to an earlier turn only uses facts through that turn of this buyer's conversation.
