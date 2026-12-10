@@ -57,7 +57,6 @@ RESELLER_INTENT = re.compile(
     r"|(?:خرید|قیمت|سرویس|کانفیگ|فروش)\s+عمده|همکاری\s+با\s+(?:فروشنده|همکار|موبایل)"
     r"|تعرفه\s+همکاری|درخواست\s+نمایندگی|پنل\s+نمایندگی|برای\s+مشتری(?:ام|هام|های\s+من)|\breseller\b|\bi (?:sell|resell)\b"
 )
-SELLER_AD = re.compile(r"فروش\s+(?:vpn|وی\s?پی\s?ان|ویپیان|کانفیگ|فیلتر\s?شکن|پنل|اکانت\s+vpn)")
 RESELLER_FOLLOWUP = re.compile(r"عمده|نمایندگی|همکاری|تعرفه|پرداخت|قیمت|چند(?:ه|\s)|چطوری|چجوری|از کجا|چقدر")
 RESELLER_TOPICS = frozenset({"reseller", "reseller_active", "reseller_start", "reseller_growth"})
 RESELLER_NEW = re.compile(r"تازه|شروع نکردم|میخوام (?:فروش رو )?شروع|اولین فروش|تجربه ندارم|از صفر|سودش چقد")
@@ -149,9 +148,9 @@ DAILY_USAGE = re.compile(rf"(?:روزی|هر روز)\s+(?:حدود(?:ا)?\s+)?({
 BUDGET = re.compile(r"(?:بودج(?:ه|م)\s*(?:حدودا?\s*)?|\b(?:با|تا|زیر|حداکثر)\s+)(\d{1,9})(?:\s*(هزار))?\s*(?:تومن|تومان|ت\b)")
 LOWEST = re.compile(r"ارزو[ن]?ترین|ارزانترین|کمترین مبلغ|حداقل (?:مبلغ|قیمت|پرداخت|هزینه)|پایینترین قیمت")
 ONLY_PROXY = re.compile(r"فقط\s+(?:یه\s+)?(?:پروکسی|پراکسی|proxy)|کانفیگ\s+(?:نه|نمیخوام|نمیخام)|کانفیگ\s+نمیخوام")
-NO_LEAD = re.compile(r"^(?:فک\s+کن|فکر\s+کن|فرض\s+کن)\b|(?:^|\s)(?:بیاید|بیاین)\s+.{0,45}\bبخرید\b|تست\s+هم\s+میدم\b")
+NO_LEAD = re.compile(r"^(?:فک\s+کن|فکر\s+کن|فرض\s+کن)\b")
 TRIED = re.compile(r"(?:تست|امتحان)\s+(?:کردم|کردیم|گرفتم)|تستش\s+کردم")
-QUALITY_TEST = re.compile(r"پینگ(?:ش)?|مال شما (?:کار میکنه|وصل میشه)|روی خط.{0,20}(?:کار میکنه|وصل میشه)")
+QUALITY_TEST = re.compile(r"\bپینگ(?:ش|تون)?\b|مال شما (?:کار میکنه|وصل میشه)|روی خط.{0,20}(?:کار میکنه|وصل میشه)")
 MULTI_DEVICE = re.compile(r"همزمان|دوتایی.{0,25}استفاده|(?:چند|دو|سه)\s+کاربره")
 IS_URGENT = re.compile(r"(?:همین|واسه|برای|تا|فقط)\s+امشب")
 UNCLEAR_END = re.compile(r"تا\s+(?:اخر|پایان)\s+هفته")
@@ -263,7 +262,10 @@ def decision(text: str, *, vpn: bool, only_proxy: bool, previous_reply: str = ""
     if PREBUY_TRIAL.search(text) and not TRIED.search(text):
         return "trial"
     if QUALITY_TEST.search(text) and not TRIED.search(text):
-        return "ping" if "پینگ" in text else "trial"
+        if not re.search(r"\bپینگ(?:ش|تون)?\b", text):
+            return "trial"
+        if vpn or direct or re.search(r"چند|چقد|چطوره|چطور میشه", text):
+            return "ping"
     concrete_need = need.gb is not None or (need.days is not None and (vpn or direct or IS_URGENT.search(text) or PAID_REQUEST.search(text)))
     if (concrete_need or (direct and UNCLEAR_END.search(text))) and not re.search(r"بسته\s+اینترنت|اینترنت\s+سیمکارت", text):
         return "budget" if previous_topic == "budget" and need.gb is None else "price"
