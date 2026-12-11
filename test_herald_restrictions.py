@@ -6,7 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from telethon import utils
-from telethon.errors import FloodWaitError, PeerFloodError, SlowModeWaitError
+from telethon.errors import FloodWaitError, InviteRequestSentError, PeerFloodError, SlowModeWaitError
+from telethon.tl import functions
 from telethon.tl import types
 
 import herald
@@ -197,6 +198,162 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await self.poster.post_once(self.stale_group, self.text))[0])
         self.assertFalse((await self.poster.post_once(self.stale_group, self.text))[0])
         self.assertEqual(self.client.send_message.await_count, 3)
+
+
+class ChannelSourceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.store = herald.Store(":memory:")
+        self.addCleanup(self.store.close)
+        cfg = herald.Config()
+        settings = herald.Settings(self.store, cfg)
+        await settings.load()
+        self.account_id = await self.store.add_account("unused-session")
+        self.client = AsyncMock()
+        self.poster = herald.Poster(self.client, self.store, cfg, settings, self.account_id)
+        self.poster.online = True
+        self.manager = herald.Accounts(self.store, cfg, settings)
+        self.manager.posters[self.account_id] = self.poster
+        self.channel = types.Channel(
+            987654321, "Source", types.ChatPhotoEmpty(), datetime.now(timezone.utc), broadcast=True, left=True,
+        )
+        self.channel_id = utils.get_peer_id(self.channel)
+
+    async def add_source(self, link="https://t.me/source"):
+        await self.store.add_channel_sources([link])
+        return (await self.store.channel_sources())[-1]
+
+    def test_extracts_plain_hidden_caption_buttons_and_message_permalink(self):
+        post = SimpleNamespace(
+            message="telegram.dog/joinchat/Secret-A، @MyGroup https://t.me/c/987654321/7",
+            entities=[types.MessageEntityTextUrl(0, 3, "tg://join?invite=Upper_Case")],
+            reply_markup=types.ReplyInlineMarkup([
+                types.KeyboardButtonRow([
+                    types.KeyboardButtonUrl("Join", "https://t.me/s/AnotherGroup/51"),
+                    types.KeyboardButtonCallback("Press", b"https://t.me/must_not_execute"),
+                ]),
+            ]),
+        )
+        self.assertEqual(herald.source_post_links(post), {
+            "https://t.me/+Secret-A", "https://t.me/mygroup", "https://t.me/c/987654321",
+            "https://t.me/+Upper_Case", "https://t.me/anothergroup",
+        })
+        self.assertEqual(
+            herald.telegram_channel_links(
+                "CoolGroup.t.me tg://resolve?domain=OtherGroup&post=9 "
+                "https://evil.example/t.me/nope https://t.me/socks?server=bad "
+                "https://t.me/SomeBot?start=foo https://t.me/addlist/abc"
+            ),
+            {"https://t.me/coolgroup", "https://t.me/othergroup"},
+        )
+        self.assertEqual(
+            herald.telegram_channel_target(str(self.channel_id), bare_id=True),
+            "https://t.me/c/987654321",
+        )
+
+    async def test_source_only_joins_channels_and_counts_the_join_after_removal(self):
+        source = await self.add_source()
+        self.client.get_entity.return_value = self.channel
+        await self.poster._join_channel_source(source)
+        self.assertIsInstance(self.client.await_args.args[0], functions.channels.JoinChannelRequest)
+        active, = await self.store.channel_sources()
+        self.assertEqual((active["status"], active["chat_id"]), ("active", self.channel_id))
+        self.assertEqual(await self.store.joins_today(self.account_id), 1)
+        self.assertEqual((await self.store.account_overview())[self.account_id]["joins"], 1)
+        await self.store.remove_channel_source(source["id"])
+        self.assertEqual(await self.store.joins_today(self.account_id), 1)
+        source = await self.add_source()
+        self.channel.broadcast, self.channel.megagroup = False, True
+        self.client.reset_mock()
+        await self.poster._join_channel_source(source)
+        self.client.assert_not_awaited()
+        failed, = await self.store.channel_sources()
+        self.assertEqual(failed["status"], "failed")
+
+    async def test_private_source_waits_for_approval_without_resubmitting(self):
+        source = await self.add_source("https://t.me/+PrivateSource")
+        invite = types.ChatInvite("Source", types.PhotoEmpty(1), 1, color=0, channel=True, broadcast=True)
+        self.client.side_effect = [invite, InviteRequestSentError(None), invite, types.ChatInviteAlready(self.channel)]
+        await self.poster._join_channel_source(source)
+        waiting, = await self.store.channel_sources()
+        self.assertEqual(waiting["status"], "requested")
+        await self.poster._join_channel_source(waiting)
+        await self.poster._join_channel_source(waiting)
+        active, = await self.store.channel_sources()
+        self.assertEqual(active["status"], "active")
+        requests = [call.args[0] for call in self.client.await_args_list]
+        self.assertEqual(sum(isinstance(r, functions.messages.ImportChatInviteRequest) for r in requests), 1)
+
+    async def test_scan_deduplicates_and_resumes_after_the_saved_post(self):
+        source = await self.add_source()
+        await self.store.activate_channel_source(source, self.channel_id, "Source", self.account_id)
+        active, = await self.store.channel_sources()
+
+        async def messages(*ids):
+            for mid in ids:
+                body = "t.me/joinchat/SameHash https://t.me/+SameHash" if mid < 20 else "tg://resolve?domain=Another"
+                yield SimpleNamespace(id=mid, message=body)
+
+        self.client.iter_messages = MagicMock(side_effect=[messages(10, 8), messages(20)])
+        await self.manager.scan_channel_sources()
+        self.client.iter_messages.assert_called_once_with(self.channel_id, limit=100)
+        job = await self.store.next_join()
+        self.assertEqual((job["link"], job["groups_only"]), ("https://t.me/+SameHash", 1))
+        await self.store.finish_join(job["id"], "requested", account_id=self.account_id)
+        await self.manager.scan_channel_sources()
+        self.client.iter_messages.assert_called_with(self.channel_id, limit=100, min_id=10, reverse=True)
+        self.assertEqual((await self.store.next_join())["link"], "https://t.me/another")
+        self.assertEqual(await self.store.queue_summary(), {"pending": 1, "requested": 1})
+        await self.store.remove_channel_source(source["id"])
+        self.assertEqual(await self.store.enqueue_channel_posts(active, {"https://t.me/removed"}, 30), 0)
+        await self.manager.scan_channel_sources()
+        self.assertEqual(self.client.iter_messages.call_count, 2)
+
+    async def test_live_edit_adds_a_link_without_advancing_the_history_cursor(self):
+        source = await self.add_source()
+        await self.store.activate_channel_source(source, self.channel_id, "Source", self.account_id)
+        post = types.Message(
+            99, types.PeerChannel(self.channel.id), message="https://t.me/NewGroup", post=True,
+        )
+        await self.poster.on_raw(types.UpdateEditChannelMessage(post, pts=1, pts_count=1))
+        self.assertEqual((await self.store.next_join())["link"], "https://t.me/newgroup")
+        active, = await self.store.channel_sources()
+        self.assertEqual(active["last_post_id"], 0)
+
+    async def test_discovered_private_channel_is_filtered_and_private_group_is_joined(self):
+        source = await self.add_source()
+        await self.store.activate_channel_source(source, self.channel_id, "Source", self.account_id)
+        active, = await self.store.channel_sources()
+        await self.store.enqueue_channel_posts(active, {"https://t.me/+Channel", "https://t.me/+Group"}, 1)
+        invite = types.ChatInvite("Source", types.PhotoEmpty(1), 1, color=0, channel=True, broadcast=True)
+        group = types.Channel(
+            876543210, "Group", types.ChatPhotoEmpty(), datetime.now(timezone.utc), megagroup=True,
+        )
+        group_invite = types.ChatInvite("Group", types.PhotoEmpty(2), 1, color=0, channel=True, megagroup=True)
+        self.client.side_effect = [invite, group_invite, SimpleNamespace(chats=[group])]
+        self.client.get_entity.return_value = group
+        await self.poster._do_join(await self.store.next_join())
+        self.assertIsInstance(self.client.await_args.args[0], functions.messages.CheckChatInviteRequest)
+        await self.poster._do_join(await self.store.next_join())
+        self.assertIsInstance(self.client.await_args.args[0], functions.messages.ImportChatInviteRequest)
+        self.assertEqual(await self.store.queue_summary(), {"ignored": 1, "joined": 1})
+        self.assertTrue(await self.store.queue_join("https://t.me/+Channel"))
+        self.assertEqual((await self.store.next_join())["groups_only"], 0)
+
+    async def test_panel_adds_multiple_sources_and_removes_one(self):
+        control = SimpleNamespace(store=self.store, cfg=self.manager.cfg, st=self.manager.st, mgr=self.manager, bot=None)
+        panel = herald.Panel(control)
+        msg = SimpleNamespace(
+            text="@Channel_Name\nhttps://t.me/+PrivateSource", caption=None,
+            entities=[], caption_entities=[], reply_markup=None,
+        )
+        view, done = await panel._take_sources(msg)
+        self.assertTrue(done)
+        self.assertIn("کانال‌های منبع", view.text)
+        self.assertIn("افزودن کانال", view.kb.inline_keyboard[0][0].text)
+        sources = await self.store.channel_sources()
+        self.assertEqual(len(sources), 2)
+        await panel.r_source_remove(None, [str(sources[0]["id"]), "0"])
+        self.assertEqual(len(await self.store.channel_sources()), 1)
 
 
 if __name__ == "__main__":
