@@ -25,6 +25,11 @@ PRICE = re.compile(r"قیمت|چنده|چقدر(?:ه| است)|چند (?:تومن
 TRIAL = re.compile(r"تست|امتحان|آزمایش|ازمایشی|trial")
 PREBUY_TRIAL = re.compile(r"قبل(?:\s+از)?\s+خرید\b.{0,30}(?:تست|امتحان)|(?:تست|امتحان).{0,30}\bقبل(?:\s+از)?\s+خرید\b")
 FREE = re.compile(r"رایگان|مجانی|مفتی|\bfree\b")
+FREE_CHOICE = re.compile(
+    r"(?:(?:خب|من|البته|حتما|قطعا|مسلما|مسلمن|معلومه(?: که)?)\s+)*"
+    r"(?:(?:گزینه(?:ی| ی)?|همون|همان|فقط)\s+)?(?:رایگان|مجانی|مفتی|free)"
+    r"(?:\s+(?:لطفا|مرسی|ممنون|البته|حتما|قطعا|مسلما|مسلمن|معلومه))*"
+)
 SUPPORT = re.compile(r"وصل\s*(?:نمی|نشد)|قطع\s*(?:شده|میشه|میشم)|کار\s*نمی|پشتیبانی|خطا|ارور|کانفیگم|سرویسم|پرداخت کردم|برگشت پول|استرداد")
 OTHER_PROVIDER = re.compile(r"(?:یه|یک|سرویس|ربات|فروشنده|جای)\s+(?:جای\s+)?دیگه|از غیر ریون")
 REPLACEMENT = re.compile(r"جایگزین|یه\s+(?:فیلترشکن|کانفیگ|vpn)\s+(?:دیگه|جدید)|چی بخرم")
@@ -246,6 +251,11 @@ def decision(text: str, *, vpn: bool, only_proxy: bool, previous_reply: str = ""
     if RENEW.search(text) and (vpn or direct or "اشتراک" in text or "سرویس" in text):
         return "renew"
     if FREE.fullmatch(text.strip(" ?")) or (FREE.search(text) and re.search(r"میخوا|میخا", text) and not TRIAL.search(text)):
+        return "free"
+    if (
+        direct and previous_topic in ("interest", "choice") and FREE_CHOICE.fullmatch(text.strip(" ?!."))
+        and FREE.search(previous_reply) and " یا " in previous_reply and re.search(r"خرید|پولی", previous_reply)
+    ):
         return "free"
     if LOWEST.search(text):
         return "lowest"
