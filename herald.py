@@ -837,7 +837,11 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("ai_reply_reviews", "manual_input_id", "INTEGER"),
     ("ai_reply_reviews", "sent_body", "TEXT"),
     ("ai_reply_reviews", "purchase_priority", "INTEGER NOT NULL DEFAULT 0"),
+    ("ai_reply_reviews", "topic_id", "INTEGER"),
+    ("ai_reply_reviews", "group_title", "TEXT"),
     ("groups", "account_id", "INTEGER DEFAULT 1"),
+    ("groups", "cooperation_only", "INTEGER NOT NULL DEFAULT 0"),
+    ("channel_sources", "kind", "TEXT NOT NULL DEFAULT 'channel'"),
     # set when an account was muted, banned or kicked: no other account of
     # ours joins that group afterwards
     ("groups", "blocked", "INTEGER DEFAULT 0"),
@@ -1434,7 +1438,7 @@ class Store:
         return {r["group_id"] for r in rows}
 
     async def prune_list(self, account_id: int | None = None) -> list[sqlite3.Row]:
-        sql = "SELECT * FROM groups WHERE prune_at IS NOT NULL AND left_at IS NULL"
+        sql = "SELECT * FROM groups WHERE prune_at IS NOT NULL AND left_at IS NULL AND cooperation_only=0"
         params: tuple = ()
         if account_id is not None:
             sql += " AND COALESCE(account_id,1)=?"
@@ -1721,32 +1725,60 @@ class Store:
 
     # -- join queue ------------------------------------------------------
 
-    async def channel_sources(self, status: str | None = None) -> list[sqlite3.Row]:
+    async def channel_sources(self, status: str | None = None, *, kind: str | None = "channel") -> list[sqlite3.Row]:
+        conditions, args = [], []
         if status is not None:
-            return await self.q("SELECT * FROM channel_sources WHERE status=? ORDER BY id", (status,))
-        return await self.q("SELECT * FROM channel_sources ORDER BY id")
+            conditions.append("status=?")
+            args.append(status)
+        if kind is not None:
+            conditions.append("kind=?")
+            args.append(kind)
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        return await self.q("SELECT * FROM channel_sources" + where + " ORDER BY id", tuple(args))
 
-    async def add_channel_sources(self, links: list[str]) -> int:
+    async def add_channel_sources(self, links: list[str], *, kind: str = "channel") -> int:
         with self._lock, self._conn:
-            return self._conn.executemany(
-                "INSERT OR IGNORE INTO channel_sources(link) VALUES(?)", ((link,) for link in links)
+            added = self._conn.executemany(
+                "INSERT OR IGNORE INTO channel_sources(link,kind) VALUES(?,?)", ((link, kind) for link in links)
             ).rowcount
+            if kind == "cooperation":
+                for link in links:
+                    target = telegram_join_input(link)
+                    if isinstance(target, tl_types.PeerChannel):
+                        column, value = "chat_id", tg_utils.get_peer_id(target)
+                    else:
+                        column, value = "lower(username)", link.rsplit("/", 1)[-1]
+                    self._conn.execute(
+                        f"UPDATE groups SET cooperation_only=1,prune_at=NULL,prune_reason=NULL WHERE {column}=? "
+                        "AND EXISTS(SELECT 1 FROM channel_sources WHERE link=? AND kind='cooperation')",
+                        (value, link),
+                    )
+            return added
 
-    async def active_channel_source(self, chat_id: int, account_id: int | None = None) -> sqlite3.Row | None:
+    async def active_channel_source(
+        self, chat_id: int, account_id: int | None = None, *, kind: str = "channel",
+    ) -> sqlite3.Row | None:
         owner = " AND account_id=?" if account_id is not None else ""
         rows = await self.q(
-            "SELECT * FROM channel_sources WHERE chat_id=? AND status='active'" + owner,
-            (chat_id, account_id) if account_id is not None else (chat_id,),
+            "SELECT * FROM channel_sources WHERE chat_id=? AND kind=? AND status='active'" + owner,
+            (chat_id, kind, account_id) if account_id is not None else (chat_id, kind),
         )
         return rows[0] if rows else None
 
-    async def remove_channel_source(self, source_id: int) -> bool:
-        return bool((await self.ex("DELETE FROM channel_sources WHERE id=?", (source_id,))).rowcount)
+    async def remove_channel_source(self, source_id: int, *, kind: str = "channel") -> bool:
+        with self._lock, self._conn:
+            if kind == "cooperation":
+                self._conn.execute(
+                    "UPDATE ai_reply_reviews SET state='obsolete' WHERE scope='cooperation' AND state IN ('queued','ready') "
+                    "AND peer_id=(SELECT chat_id FROM channel_sources WHERE id=? AND kind=?)",
+                    (source_id, kind),
+                )
+            return bool(self._conn.execute("DELETE FROM channel_sources WHERE id=? AND kind=?", (source_id, kind)).rowcount)
 
-    async def retry_channel_source(self, source_id: int) -> bool:
+    async def retry_channel_source(self, source_id: int, *, kind: str = "channel") -> bool:
         return bool((await self.ex(
             "UPDATE channel_sources SET status='pending', account_id=NULL, error=NULL "
-            "WHERE id=? AND status='failed'", (source_id,)
+            "WHERE id=? AND kind=? AND status='failed'", (source_id, kind),
         )).rowcount)
 
     async def channel_source_status(
@@ -1759,7 +1791,8 @@ class Store:
 
     async def activate_channel_source(
         self, source: sqlite3.Row, chat_id: int, title: str, account_id: int, *, joined: bool = False,
-    ) -> None:
+        username: str | None = None,
+    ) -> bool:
         with self._lock, self._conn:
             if joined:
                 # The actual join counts even if the source was removed during the RPC.
@@ -1771,20 +1804,30 @@ class Store:
                     "UPDATE channel_sources SET status='failed', error=? WHERE id=? AND status=?",
                     ("این کانال با آدرس دیگری ثبت شده", source["id"], source["status"]),
                 )
-                return
-            self._conn.execute(
+                return False
+            updated = self._conn.execute(
                 "UPDATE channel_sources SET status='active', last_post_id=CASE WHEN chat_id=? THEN last_post_id ELSE 0 END, "
                 "chat_id=?, title=?, account_id=?, error=NULL "
                 "WHERE id=? AND status=?",
                 (chat_id, chat_id, title, account_id, source["id"], source["status"]),
             )
+            if source["kind"] == "cooperation":
+                # Even if the source was removed during the join, never make this group an ad target.
+                self._conn.execute(
+                    "INSERT INTO groups(chat_id,title,username,joined_at,account_id,cooperation_only) VALUES(?,?,?,?,?,1) "
+                    "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,username=excluded.username,"
+                    "cooperation_only=1,account_id=excluded.account_id,prune_at=NULL,prune_reason=NULL,"
+                    "enabled=1,left_at=NULL,left_reason=NULL WHERE groups.blocked=0",
+                    (chat_id, title, username, utcnow(), account_id),
+                )
+            return bool(updated.rowcount)
 
     async def enqueue_channel_posts(
         self, source: sqlite3.Row, links: set[str], last_post_id: int,
     ) -> int:
         with self._lock, self._conn:
             updated = self._conn.execute(
-                "UPDATE channel_sources SET last_post_id=? WHERE id=? AND status='active' "
+                "UPDATE channel_sources SET last_post_id=? WHERE id=? AND kind='channel' AND status='active' "
                 "AND account_id=? AND chat_id=? AND last_post_id=?",
                 (last_post_id, source["id"], source["account_id"], source["chat_id"], source["last_post_id"]),
             )
@@ -1898,6 +1941,19 @@ class Store:
                      incoming[:1500], utcnow(), herald_sales.PRIORITIES.get(vpn_sales_intent(normalize_lead_text(incoming), direct=True), 0),
                      account_id, sender.id, message_id),
                 )
+
+    async def record_cooperation_lead(
+        self, source: Any, message_id: int, sender_id: int, sender_name: str, sender_username: str | None,
+        incoming: str, source_url: str, topic_id: int | None,
+    ) -> None:
+        await self.ex(
+            "INSERT OR IGNORE INTO ai_reply_reviews(kind,account_id,peer_id,message_id,sender_id,sender_name,"
+            "sender_username,incoming,source_url,created_at,topic_id,group_title,purchase_priority,scope) "
+            "SELECT 'lead',account_id,chat_id,?,?,?,?,?,?,?,?,title,30,'cooperation' FROM channel_sources "
+            "WHERE id=? AND account_id=? AND chat_id=? AND status='active' AND kind='cooperation'",
+            (message_id, sender_id, sender_name, sender_username, incoming[:1500], source_url, utcnow(), topic_id,
+             source["id"], source["account_id"], source["chat_id"]),
+        )
 
     async def record_ai_group_followup(self, account_id: int, group_id: int, sender_id: int,
                                        message_id: int, reply_to: int, incoming: str) -> bool:
@@ -2343,6 +2399,8 @@ async def pick_group(
 
     now_iso = now.isoformat(timespec="seconds")
     for g in groups:
+        if g["cooperation_only"]:
+            continue
         if g["muted_until"] and g["muted_until"] > now_iso:
             continue  # restricted for now; tried again when it ends
         if not allow_nolink and not group_wants_link(g, st):
@@ -2746,6 +2804,8 @@ class Poster:
         self._free_next = 0.0     # monotonic; spacing of automatic free-config answers
         self.on_event: Any = None       # Accounts.refresh_speed(account_id)
         self._watched: set[int] = set()
+        self._cooperation_only: set[int] = set()
+        self._cooperation_join_pending = False
 
     async def _event(self, kind: str, chat_id: int | None = None) -> None:
         """Something that hurts the account. Recorded, and the brake reacts at once."""
@@ -2779,6 +2839,7 @@ class Poster:
     async def sync_dialogs(self) -> int:
         count = 0
         seen: set[int] = set()
+        requests_checked = await self._check_cooperation_requests()
         async for dialog in self.client.iter_dialogs():
             e = dialog.entity
             if not isinstance(e, (Channel, Chat)):
@@ -2786,6 +2847,9 @@ class Poster:
             if isinstance(e, Channel) and getattr(e, "broadcast", False):
                 continue
             chat_id = full_chat_id(e)
+            if not requests_checked and chat_id not in self._watched:
+                # An approved cooperation group may just have appeared in the dialogs.
+                continue
             if not await self.may_own(chat_id):
                 continue  # another of our accounts already covers this group
             await self.store.upsert_group(
@@ -2813,6 +2877,7 @@ class Poster:
     async def refresh(self) -> None:
         rows = await self.store.active_groups(self.account_id)
         self._watched = {r["chat_id"] for r in rows}
+        self._cooperation_only = {r["chat_id"] for r in rows if r["cooperation_only"]}
         self._ginfo = {r["chat_id"]: (r["title"], r["username"]) for r in rows}
 
     # -- activity tracking ----------------------------------------------
@@ -2866,7 +2931,7 @@ class Poster:
             if chat_id not in self._watched:
                 return
             self.store.bump_activity(chat_id)  # in memory, written in batches
-            if msg.out or chat_id not in self.store.vpn_ok:
+            if msg.out or chat_id not in self.store.vpn_ok and chat_id not in self._cooperation_only:
                 return
             await self._radar(chat_id, msg, None)
         except Exception:
@@ -2921,6 +2986,10 @@ class Poster:
     async def _group_kicked(self, chat_id: int, reason: str = "اخراج از گروه") -> None:
         if not await self.store.record_group_kick(chat_id, self.account_id, reason):
             return
+        if chat_id in self._cooperation_only:
+            source = await self.store.active_channel_source(chat_id, self.account_id, kind="cooperation")
+            if source is not None:
+                await self.store.channel_source_status(source, "failed", self.account_id, reason)
         self._watched.discard(chat_id)
         self._ginfo.pop(chat_id, None)
         await self._event("kick", chat_id)
@@ -2972,6 +3041,10 @@ class Poster:
         chat_id = full_chat_id(chat)
         if chat_id in self._watched or not await self.may_own(chat_id):
             return
+        if not await self._check_cooperation_requests():
+            return
+        if chat_id in self._watched:
+            return
         await self.store.upsert_group(
             chat_id,
             getattr(chat, "title", None),
@@ -2982,6 +3055,16 @@ class Poster:
         await self.refresh()
         log.info("new group registered: %s", getattr(chat, "title", chat_id))
 
+    async def _check_cooperation_requests(self) -> bool:
+        for source in await self.store.channel_sources("requested", kind="cooperation"):
+            if source["account_id"] != self.account_id:
+                continue
+            try:
+                await self._join_channel_source(source)
+            except FloodWaitError:
+                return False
+        return True
+
     async def on_message(self, event) -> None:
         """Telethon NewMessage adapter (kept for tools and tests)."""
         try:
@@ -2990,7 +3073,7 @@ class Poster:
             if chat_id not in self._watched:
                 return
             self.store.bump_activity(chat_id)
-            if chat_id not in self.store.vpn_ok:
+            if chat_id not in self.store.vpn_ok and chat_id not in self._cooperation_only:
                 return
             await self._radar(chat_id, event.message, event.get_sender)
         except Exception:
@@ -3002,6 +3085,9 @@ class Poster:
             body = getattr(msg, "message", "") or ""
             sender_id = getattr(msg, "sender_id", None)
             if sender_id in self.own_ids:
+                return
+            if chat_id in self._cooperation_only:
+                await self._radar_cooperation(chat_id, msg, sender_id, body, get_sender)
                 return
             reply = getattr(msg, "reply_to", None)
             reply_id = getattr(reply, "reply_to_msg_id", None)
@@ -3103,6 +3189,34 @@ class Poster:
         except Exception:
             log.exception("radar failed")
 
+    async def _radar_cooperation(
+        self, chat_id: int, msg: Any, sender_id: int | None, body: str, get_sender: Any,
+    ) -> None:
+        if not self.enabled or not sender_id or sender_id < 0 or not cooperation_lead(body):
+            return
+        meta = message_meta(msg)
+        if any(meta.get(flag) for flag in ("from_channel", "via_bot", "forwarded", "forwarded_channel")):
+            return
+        source = await self.store.active_channel_source(chat_id, self.account_id, kind="cooperation")
+        if source is None:
+            return
+        try:
+            sender = await (get_sender() if get_sender else self.client.get_entity(sender_id))
+        except (RPCError, ValueError):
+            sender = None
+        if getattr(sender, "bot", False):
+            return
+        name = " ".join(filter(None, [getattr(sender, "first_name", None), getattr(sender, "last_name", None)]))
+        topic_id = forum_topic_id(msg)
+        username = (self._ginfo.get(chat_id) or (None, None))[1]
+        base = f"https://t.me/{username}" if username else f"https://t.me/c/{tg_utils.resolve_id(chat_id)[0]}"
+        if topic_id and topic_id != msg.id:
+            base += f"/{topic_id}"
+        await self.store.record_cooperation_lead(
+            source, msg.id, sender_id, (name or "کاربر")[:80], getattr(sender, "username", None),
+            body, f"{base}/{msg.id}", topic_id,
+        )
+
     # -- automatic answer to "anyone have a free config?" ------------------
 
     FREE_GAP = 30          # seconds between two automatic answers of one account, at least
@@ -3152,11 +3266,13 @@ class Poster:
             return "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
         return ""
 
-    async def group_send_guard(self, chat_id: int) -> str:
+    async def group_send_guard(self, chat_id: int, *, cooperation: bool = False) -> str:
         group = await self.store.group(chat_id)
         if (group is None or group["account_id"] != self.account_id or not group["enabled"]
                 or group["blocked"] or group["left_at"]):
             return "ارسال به این گروه متوقف است."
+        if bool(group["cooperation_only"]) != cooperation or (self._cooperation_join_pending and not cooperation):
+            return "ارسال عادی به گروه همکاری متوقف است."
         if group["muted_until"] and group["muted_until"] > utcnow():
             return "دسترسی ارسال در این گروه بسته است."
         return self.account_send_guard()
@@ -3483,21 +3599,26 @@ class Poster:
         link = source["link"]
         account_id = self.account_id
         pending = source["status"] == "pending"
+        is_channel = source["kind"] == "channel"
         invite = link.removeprefix("https://t.me/+") if link.startswith("https://t.me/+") else None
         joined = False
         try:
             if invite is not None:
                 check = await self.client(functions.messages.CheckChatInviteRequest(invite))
                 entity = getattr(check, "chat", None)
-                if not telegram_membership_matches(entity or check, broadcast=True):
-                    raise ValueError("لینک متعلق به یک کانال قابل عضویت نیست.")
+                if not telegram_membership_matches(entity or check, broadcast=is_channel):
+                    raise ValueError("لینک متعلق به مقصد موردنظر نیست.")
+                if entity is not None and not is_channel:
+                    conflict = await self._join_conflict(full_chat_id(entity))
+                    if conflict:
+                        raise ValueError(conflict[1])
                 if not isinstance(check, tl_types.ChatInviteAlready):
                     if not pending:
                         return
                     result = await self.client(functions.messages.ImportChatInviteRequest(invite))
                     joined = True
                     entity = next(
-                        (c for c in getattr(result, "chats", ()) if telegram_membership_matches(c, broadcast=True)),
+                        (c for c in getattr(result, "chats", ()) if telegram_membership_matches(c, broadcast=is_channel)),
                         entity,
                     )
                     if entity is None:
@@ -3505,20 +3626,30 @@ class Poster:
                         entity = getattr(check, "chat", None)
             else:
                 entity = await self.client.get_entity(telegram_join_input(link))
-                if not telegram_membership_matches(entity, broadcast=True):
-                    raise ValueError("آدرس متعلق به یک کانال تلگرام نیست.")
-                if entity.left:
+                if not telegram_membership_matches(entity, broadcast=is_channel):
+                    raise ValueError("آدرس متعلق به مقصد موردنظر نیست.")
+                if not is_channel:
+                    conflict = await self._join_conflict(full_chat_id(entity))
+                    if conflict:
+                        raise ValueError(conflict[1])
+                if getattr(entity, "left", False):
                     if not pending:
                         return
-                    if await self.store.active_channel_source(tg_utils.get_peer_id(entity)) is not None:
-                        raise ValueError("این کانال با آدرس دیگری ثبت شده")
+                    if await self.store.active_channel_source(tg_utils.get_peer_id(entity), kind=source["kind"]) is not None:
+                        raise ValueError("این مقصد با آدرس دیگری ثبت شده")
                     try:
                         await self.client(functions.channels.JoinChannelRequest(entity))
                         joined = True
                     except UserAlreadyParticipantError:
                         pass
-            if not telegram_membership_matches(entity, broadcast=True):
-                raise ValueError("تلگرام مشخصات کانال را برنگرداند. دوباره تلاش کن.")
+            if not telegram_membership_matches(entity, broadcast=is_channel):
+                raise ValueError("تلگرام مشخصات مقصد را برنگرداند. دوباره تلاش کن.")
+            if not is_channel:
+                conflict = await self._join_conflict(full_chat_id(entity))
+                if conflict:
+                    if joined:
+                        await self.client.delete_dialog(entity)
+                    raise ValueError(conflict[1])
         except InviteRequestSentError:
             await self.store.channel_source_status(source, "requested", account_id)
         except FloodWaitError:
@@ -3530,8 +3661,11 @@ class Poster:
                 await self.store.channel_source_status(source, "failed", account_id, str(e)[:160])
         else:
             await self.store.activate_channel_source(
-                source, tg_utils.get_peer_id(entity), entity.title, account_id, joined=joined,
+                source, tg_utils.get_peer_id(entity) if is_channel else full_chat_id(entity), entity.title, account_id,
+                joined=joined, username=getattr(entity, "username", None),
             )
+            if not is_channel:
+                await self.refresh()
 
     async def _do_join(self, job: sqlite3.Row) -> None:
         if self.account_send_guard():
@@ -4222,13 +4356,19 @@ class Accounts:
 
     # -- joining: one queue, spread over the accounts -----------------------
 
-    async def pick_join_account(self, link: str = "") -> Poster | None:
+    async def pick_join_account(self, link: str = "", *, source: Any = None) -> Poster | None:
         """The account with the fewest groups that may still join today."""
         overview = await self.store.account_overview()
         per_day = self.st.get("joins_per_day")
         now = time.monotonic()
         target = telegram_join_input(link)
         candidates = [p for p in self.online() if p.enabled]
+        if source is not None and source["kind"] == "cooperation":
+            group = (await self.store.group(tg_utils.get_peer_id(target))
+                     if isinstance(target, tl_types.PeerChannel)
+                     else await self.store.group_by_username(link.rsplit("/", 1)[-1]))
+            if group is not None and not group["left_at"]:
+                candidates = [p for p in candidates if p.account_id == group["account_id"]]
         if isinstance(target, tl_types.PeerChannel):
             known = []
             for p in candidates:
@@ -4255,21 +4395,25 @@ class Accounts:
     async def join_loop(self) -> None:
         while True:
             try:
-                sources = await self.store.channel_sources("pending")
+                sources = await self.store.channel_sources("pending", kind=None)
                 job = await self.store.next_join()
                 if not sources and job is None:
                     await asyncio.sleep(120)
                     continue
-                poster = await self.pick_join_account(sources[0]["link"] if sources else job["link"])
+                source = sources[0] if sources else None
+                poster = await self.pick_join_account(source["link"] if source else job["link"], source=source)
                 if poster is None:  # every account is at today's cap, full or waiting
                     await asyncio.sleep(600)
                     continue
-                if sources:
+                if source is not None:
+                    poster._cooperation_join_pending = source["kind"] == "cooperation"
                     try:
-                        await poster._join_channel_source(sources[0])
+                        await poster._join_channel_source(source)
                     except FloodWaitError as e:
                         poster.join_blocked_until = time.monotonic() + e.seconds + 5
                         await poster._event("flood")
+                    finally:
+                        poster._cooperation_join_pending = False
                 else:
                     await poster._do_join(job)
                 await asyncio.sleep(self._join_delay())
@@ -4279,7 +4423,7 @@ class Accounts:
 
     async def scan_channel_sources(self) -> None:
         accounts = {row["id"] for row in await self.store.accounts()}
-        for source in await self.store.channel_sources():
+        for source in await self.store.channel_sources(kind=None):
             if source["status"] not in ("active", "requested"):
                 continue
             account_id = source["account_id"]
@@ -4294,6 +4438,8 @@ class Accounts:
             try:
                 if source["status"] == "requested":
                     await poster._join_channel_source(source)
+                    continue
+                if source["kind"] == "cooperation":
                     continue
                 cursor = source["last_post_id"]
                 options = {"min_id": max(cursor, 0), "reverse": True} if cursor else {}
@@ -4463,6 +4609,44 @@ class Accounts:
             if mode != "p" and (error := await poster.group_send_error(lead["group_id"], e)):
                 return error
             return reply_error_text(e)
+
+    async def send_cooperation_reply(self, row: Any, text: str) -> str | None:
+        chat_id, account_id = row["peer_id"], row["account_id"]
+        if AD_LINK_RE.search(text):
+            return "جواب گروه باید بدون لینک و @آیدی باشه."
+        poster = self.poster(account_id)
+        if poster is None or not poster.online or not poster.enabled:
+            return "اکانت این گروه به تلگرام وصل نیست."
+        if not await self.store.active_channel_source(chat_id, account_id, kind="cooperation"):
+            return "پایش این گروه متوقف شده."
+        if error := await poster.group_send_guard(chat_id, cooperation=True):
+            return error
+        try:
+            client = poster.client
+            peer = await client.get_input_entity(chat_id)
+            original = await client.get_messages(peer, ids=row["message_id"])
+            if getattr(original, "sender_id", None) != row["sender_id"] or forum_topic_id(original) != row["topic_id"]:
+                return "پیام یا تاپیک اصلی در دسترس نیست."
+            if not await self.store.active_channel_source(chat_id, account_id, kind="cooperation"):
+                return "پایش این گروه متوقف شده."
+            if error := await poster.group_send_guard(chat_id, cooperation=True):
+                return error
+            topic_id = row["topic_id"]
+            top = topic_id if topic_id not in (None, 1, original.id) else None
+            reply_to = tl_types.InputReplyToMessage(reply_to_msg_id=original.id, top_msg_id=top)
+            await client(functions.messages.SendMessageRequest(peer=peer, message=text, reply_to=reply_to, no_webpage=True))
+            return None
+        except (RPCError, ValueError) as e:
+            if isinstance(e, RPCError) and (e.code or 0) >= 500:
+                raise
+            if await poster._account_send_error(e):
+                return poster.account_send_guard() or reply_error_text(e)
+            if (getattr(e, "message", "") in ("TOPIC_CLOSED", "TOPIC_DELETED")
+                    or type(e).__name__ in ("TopicClosedError", "TopicDeletedError")):
+                return "تاپیک اصلی بسته یا حذف شده."
+            if await poster.group_send_error(chat_id, e):
+                return "تلگرام اجازهٔ ارسال در این گروه را نداد."
+            return "پاسخ به پیام اصلی ارسال نشد. دسترسی گروه و تاپیک رو بررسی کن."
 
 
 # ==========================================================================
@@ -4861,6 +5045,31 @@ def telegram_membership_matches(entity: Any, *, broadcast: bool) -> bool:
     return isinstance(entity, Chat) or (
         isinstance(entity, Channel) and not entity.broadcast and bool(entity.megagroup or entity.gigagroup)
     )
+
+
+def forum_topic_id(message: Any) -> int | None:
+    header = getattr(message, "reply_to", None)
+    if getattr(header, "forum_topic", False):
+        return getattr(header, "reply_to_top_id", None) or getattr(header, "reply_to_msg_id", None)
+    return None
+
+
+_COOP_TECH = re.compile(r"\b(?:پنل|تانل|تونل|tunnel|panel|سرور|تامین\s*کننده)\b")
+_COOP_INTENT = re.compile(
+    r"دنبال|نیاز|میخوا|میخا|دار(?:م|یم|ین|ید|ه|ن)|"
+    r"معرفی|سراغ|فروش|خرید|قیمت|تعرفه|ارائه|موجود|راه\s*اندازی|کسی|[?؟]"
+)
+_COOP_BUSINESS = re.compile(r"همکاری|نمایندگی|تامین\s*کننده|(?:خرید|فروش|کانفیگ|سرویس|تعرفه)\s+عمده")
+_COOP_UNRELATED = re.compile(r"پنل\s+(?:خورشیدی|پیامکی)|سرور\s+(?:ماینکرافت|دیسکورد)|تونل\s+(?:مترو|شهری)")
+
+
+def cooperation_lead(text: str) -> bool:
+    normalized = normalize_lead_text(MESSAGE_URL_RE.sub(" ", text))
+    if _COOP_UNRELATED.search(normalized):
+        return False
+    if _COOP_TECH.search(normalized) and (_COOP_INTENT.search(normalized) or _COOP_BUSINESS.search(normalized)):
+        return True
+    return bool(_COOP_BUSINESS.search(normalized) and (vpn_subject(normalized) or _COOP_INTENT.search(normalized)))
 
 
 def find_group_links(text: str) -> list[str]:
@@ -5954,8 +6163,14 @@ class Control:
         name = _esc(row["sender_name"] or "بدون نام")
         handle = f" · @{_esc(row['sender_username'])}" if row["sender_username"] else ""
         title = "لید گروه" if row["kind"] == "lead" else "پیام خصوصی"
+        context = ""
+        if row["scope"] == "cooperation":
+            title = "همکاری"
+            group = _esc(row["group_title"] or str(row["peer_id"]))
+            topic = f" · تاپیک <code>{row['topic_id']}</code>" if row["topic_id"] else ""
+            context = f"👥 {group}{topic}\n"
         link = f' · <a href="{_esc(row["source_url"])}">پیام اصلی</a>' if row["source_url"] else ""
-        return (f"🤖 <b>پیش‌نویس {title}</b>{link}\n"
+        return (f"🤖 <b>پیش‌نویس {title}</b>{link}\n{context}"
                 f"👤 {name}{handle} · <code>{row['sender_id']}</code> · حساب #{row['account_id']}\n"
                 f"<blockquote>{_esc(row['incoming'][:850])}</blockquote>")
 
@@ -5973,7 +6188,12 @@ class Control:
     async def make_queued_ai_review(self, row: Any) -> None:
         revision = self._ai_settings_revision
         lead = None
-        if row["kind"] == "lead":
+        cooperation = row["scope"] == "cooperation"
+        if cooperation:
+            if not await self.store.active_channel_source(row["peer_id"], row["account_id"], kind="cooperation"):
+                await self.store.ex("UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state='queued'", (row["id"],))
+                return
+        elif row["kind"] == "lead":
             lead = await self.ai_review_lead(row)
             if lead is None or await self._ai_reply_unavailable(lead):
                 await self.store.ex("UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state='queued'", (row["id"],))
@@ -5982,7 +6202,22 @@ class Control:
         root = None
         prior = []
         history_lines = []
-        if self.vpn_desk:
+        if cooperation:
+            scope = "cooperation"
+            guidance, examples = await self.ai_review_context(row, scope)
+            campaign = (
+                "این پیام از گروه همکاری فروشندگان VPN آمده. در یک یا دو جمله فارسی خودمونی و محترمانه "
+                "به همان درخواست یا پیشنهاد همکاری جواب بده و اگر لازم است فقط یک سؤال مشخص دربارهٔ نوع پنل، "
+                "تانل، حجم یا شرایط همکاری بپرس. قیمت، موجودی، تعهد فنی و مشخصات محصول را حدس نزن. "
+                "برای خرید تکی، تست یا کانفیگ رایگان تبلیغ نکن و لینک و آیدی ننویس."
+            )
+            try:
+                model, draft = await self.lead_ai.suggest(
+                    row["incoming"], campaign=campaign, guidance=guidance, history=examples, for_review=True,
+                )
+            except LeadAIError:
+                model, draft = "cooperation-fallback", "برای همکاری دقیقاً چه سرویسی مدنظرته؟ اگه شرایط خاصی داری بگو تا بررسی کنیم."
+        elif self.vpn_desk:
             root, prior = await self.store.ai_conversation(row)
             normalized = normalize_lead_text(row["incoming"])
             declining = bool(herald_sales.DECLINE.search(normalized) or "صرف نظر" in normalized)
@@ -6274,6 +6509,19 @@ class Control:
         try:
             if row["kind"] == "dm":
                 error = await self.send_ai_review_dm(dict(row, draft=sent_body), delivery_ids)
+            elif row["scope"] == "cooperation":
+                error = await self.mgr.send_cooperation_reply(row, sent_body)
+                if error:
+                    reopened = await self.store.ex(
+                        "UPDATE ai_reply_reviews SET state='ready',reviewer_id=NULL WHERE id=? AND state='sending' "
+                        "AND EXISTS(SELECT 1 FROM channel_sources WHERE kind='cooperation' AND status='active' "
+                        "AND chat_id=? AND account_id=?)", (row["id"], row["peer_id"], row["account_id"]),
+                    )
+                    if reopened.rowcount:
+                        await self.bot.send_message(
+                            self.cfg.control_chat_id, f"⚠️ {error}", reply_to=row["admin_msg_id"],
+                        )
+                        return
             else:
                 lead = await self.ai_review_lead(row)
                 error = await self._ai_reply_unavailable(lead) if lead is not None else "لید دیگر موجود نیست."
@@ -7220,6 +7468,9 @@ class Panel:
             "sources": self.r_sources,
             "sdel": self.r_source_remove,
             "sretry": self.r_source_retry,
+            "cgroups": lambda cq, args: self.r_sources(cq, args, kind="cooperation"),
+            "cgdel": lambda cq, args: self.r_source_remove(cq, args, kind="cooperation"),
+            "cgretry": lambda cq, args: self.r_source_retry(cq, args, kind="cooperation"),
             "voices": self.r_voices,
             "voice": self.r_voice,
             "vplay": self.r_vplay,
@@ -7431,7 +7682,7 @@ class Panel:
             [_b(*toggle), _b("🔄 بروزرسانی", "h:home")],
             [_b("📝 متن‌ها", "h:texts:0"), _b("👥 گروه‌ها", "h:groups:0")],
             [_b("📥 صف عضویت", "h:queue"), _b("🎤 ویس‌ها", "h:voices")],
-            [_b("📡 کانال‌های منبع", "h:sources:0")],
+            [_b("📡 کانال‌های منبع", "h:sources:0"), _b("🤝 گروه‌های همکاری", "h:cgroups:0")],
             [_b("🔎 سرنخ‌ها", "h:leads"), _b("🕐 ساعات پیک", "h:peak")],
             [_b("📊 آمار", "h:stats"), _b("⚙️ تنظیمات", "h:set")],
             [_b("👤 اکانت‌ها", "h:accs"), _b("❓ راهنما", "h:help")],
@@ -8217,15 +8468,24 @@ class Panel:
         view.toast = f"🔁 {fa(n)} لینک دوباره به صف رفت"
         return view
 
-    async def v_sources(self, page: int = 0, header: str = "") -> View:
-        sources = await self.store.channel_sources()
+    async def v_sources(self, page: int = 0, header: str = "", *, kind: str = "channel") -> View:
+        cooperation = kind == "cooperation"
+        noun = "گروه" if cooperation else "کانال"
+        heading = "🤝 <b>گروه‌های همکاری</b>" if cooperation else "📡 <b>کانال‌های منبع</b>"
+        route, remove, retry, prompt = (
+            ("cgroups", "cgdel", "cgretry", "coopgroup") if cooperation
+            else ("sources", "sdel", "sretry", "source")
+        )
+        sources = await self.store.channel_sources(kind=kind)
         per_page = 6
         pages = max(1, (len(sources) + per_page - 1) // per_page)
         page = max(0, min(page, pages - 1))
-        lines = [header, "📡 <b>کانال‌های منبع</b>", _SEP] if header else ["📡 <b>کانال‌های منبع</b>", _SEP]
-        rows = [[_b("➕ افزودن کانال", "h:in:source")]]
+        lines = [header, heading, _SEP] if header else [heading, _SEP]
+        rows = [[_b(f"➕ افزودن {noun}", f"h:in:{prompt}")]]
+        if cooperation:
+            lines.append("پیام‌های همکاری برای تأیید می‌آیند. ارسال تبلیغ در این گروه‌ها غیرفعال است.")
         if not sources:
-            lines.append("هنوز کانالی ثبت نشده.")
+            lines.append(f"هنوز {noun}ی ثبت نشده.")
         for source in sources[page * per_page:(page + 1) * per_page]:
             sid = source["id"]
             status = {
@@ -8242,27 +8502,27 @@ class Panel:
                 lines.append(f"<code>{_esc(_short(source['link'], 100))}</code>")
             if source["error"]:
                 lines.append(_esc(source["error"]))
-            buttons = [_b(f"🗑 حذف #{fa(sid)}", f"h:sdel:{sid}:{page}")]
+            buttons = [_b(f"🗑 حذف #{fa(sid)}", f"h:{remove}:{sid}:{page}")]
             if source["status"] == "failed":
-                buttons.append(_b(f"🔁 تلاش دوباره #{fa(sid)}", f"h:sretry:{sid}:{page}"))
+                buttons.append(_b(f"🔁 تلاش دوباره #{fa(sid)}", f"h:{retry}:{sid}:{page}"))
             rows.append(buttons)
-        rows.append(self._pager("sources", page, pages))
-        rows.append([_b("🔄 بروزرسانی", f"h:sources:{page}"), _b(*HOME_BTN)])
+        rows.append(self._pager(route, page, pages))
+        rows.append([_b("🔄 بروزرسانی", f"h:{route}:{page}"), _b(*HOME_BTN)])
         return View("\n".join(lines), _kb(*rows))
 
-    async def r_sources(self, cq, args) -> View:
-        return await self.v_sources(_arg(args, 0))
+    async def r_sources(self, cq, args, *, kind: str = "channel") -> View:
+        return await self.v_sources(_arg(args, 0), kind=kind)
 
-    async def r_source_remove(self, cq, args) -> View:
-        removed = await self.store.remove_channel_source(_arg(args, 0))
-        view = await self.v_sources(_arg(args, 1))
-        view.toast = "پایش کانال متوقف شد" if removed else "کانال قبلاً حذف شده"
+    async def r_source_remove(self, cq, args, *, kind: str = "channel") -> View:
+        removed = await self.store.remove_channel_source(_arg(args, 0), kind=kind)
+        view = await self.v_sources(_arg(args, 1), kind=kind)
+        view.toast = "پایش متوقف شد" if removed else "قبلاً حذف شده"
         return view
 
-    async def r_source_retry(self, cq, args) -> View:
-        queued = await self.store.retry_channel_source(_arg(args, 0))
-        view = await self.v_sources(_arg(args, 1))
-        view.toast = "کانال دوباره به صف رفت" if queued else "وضعیت کانال تغییر کرده"
+    async def r_source_retry(self, cq, args, *, kind: str = "channel") -> View:
+        queued = await self.store.retry_channel_source(_arg(args, 0), kind=kind)
+        view = await self.v_sources(_arg(args, 1), kind=kind)
+        view.toast = "دوباره به صف رفت" if queued else "وضعیت تغییر کرده"
         return view
 
     # -- voices ---------------------------------------------------------
@@ -8711,6 +8971,9 @@ class Panel:
     # -- typed input: "send me a text / link / voice" --------------------
 
     PROMPTS = {
+        "coopgroup": ("🤝 <b>افزودن گروه همکاری</b>",
+                      "آیدی، لینک دعوت یا شناسهٔ عددی گروه را بفرست. می‌توانی چند گروه را در یک پیام، "
+                      "هرکدام در یک خط بفرستی."),
         "source": ("📡 <b>افزودن کانال منبع</b>",
                    "آیدی، لینک دعوت یا شناسهٔ عددی کانال را بفرست. می‌توانی چند کانال را در یک پیام، "
                    "هرکدام در یک خط بفرستی.\n"
@@ -8768,7 +9031,10 @@ class Panel:
                       "اگر تأیید دومرحله‌ای داشته باشد رمزش را هم می‌پرسم. "
                       "پیام‌های حاوی کد و رمز بلافاصله پاک می‌شوند."),
     }
-    BACK_OF = {"text": "h:texts:0", "join": "h:queue", "source": "h:sources:0", "voice": "h:voices"}
+    BACK_OF = {
+        "text": "h:texts:0", "join": "h:queue", "source": "h:sources:0",
+        "coopgroup": "h:cgroups:0", "voice": "h:voices",
+    }
     STEP_LABEL = {"tnl": "⏭ بعداً اضافه می‌کنم", "radar": "✔️ پایان"}
 
     def is_awaited(self, m: Message) -> bool:
@@ -8839,6 +9105,8 @@ class Panel:
             view = await self.v_queue()
         elif mode == "source":
             view = await self.v_sources()
+        elif mode == "coopgroup":
+            view = await self.v_sources(kind="cooperation")
         elif mode == "voice":
             view = self.v_voices()
         elif mode.startswith("acc_"):
@@ -8872,6 +9140,7 @@ class Panel:
             "adfacts": self._take_lead_ai_context,
             "join": lambda m, a: self._take_links(m),
             "source": lambda m, a: self._take_sources(m),
+            "coopgroup": lambda m, a: self._take_sources(m, kind="cooperation"),
             "voice": lambda m, a: self._take_voice(m),
             "tpl": lambda m, a: self._take_template(m),
             "freetxt": lambda m, a: self._take_free_text(m),
@@ -9055,18 +9324,22 @@ class Panel:
             header += f"  <i>({fa(len(links) - added)} تکراری)</i>"
         return await self.v_queue(header=header + "\n"), True
 
-    async def _take_sources(self, m: Message) -> tuple[View, bool]:
+    async def _take_sources(self, m: Message, *, kind: str = "channel") -> tuple[View, bool]:
+        noun = "گروه" if kind == "cooperation" else "کانال"
         targets = telegram_channel_links(Control._all_links(m))
         for token in re.split(r"[\s,،]+", m.text or m.caption or ""):
             if target := telegram_channel_target(token, bare_id=True):
                 targets.add(target)
         if not targets:
-            return View("آدرس کانال پیدا نشد. آیدی مثل @ChannelName یا لینک دعوتش رو بفرست."), False
-        added = await self.store.add_channel_sources(sorted(targets))
-        header = f"✅ <b>{fa(added)} کانال به صف عضویت رفت.</b>"
+            return View(f"آدرس {noun} پیدا نشد. آیدی یا لینک دعوتش رو بفرست."), False
+        added = await self.store.add_channel_sources(sorted(targets), kind=kind)
+        if kind == "cooperation":
+            for poster in self.mgr.online():
+                await poster.refresh()
+        header = f"✅ <b>{fa(added)} {noun} به صف عضویت رفت.</b>"
         if len(targets) > added:
             header += f"  <i>({fa(len(targets) - added)} آدرس تکراری)</i>"
-        return await self.v_sources(header=header), True
+        return await self.v_sources(header=header, kind=kind), True
 
     async def _take_template(self, m: Message) -> tuple[View, bool]:
         body = (m.text or m.caption or "").strip()
