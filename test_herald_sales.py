@@ -7,6 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from telethon.errors import RPCError
+from telethon.tl import functions, types
+
 import herald
 import herald_sales as sales
 import herald_sales_sync as sync
@@ -182,6 +185,80 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         await self.control.make_queued_ai_review(row)
         row, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (row["id"],))
         return row
+
+    async def test_cooperation_groups_only_draft_matching_leads_and_reply_in_topic(self):
+        account = await self.store.add_account("coop-test")
+        group_id = -1001234567890
+        client = AsyncMock()
+        client.get_entity.return_value = SimpleNamespace(first_name="Test", username="buyer", bot=False)
+        poster = herald.Poster(client, self.store, self.control.cfg, self.control.st, account_id=account)
+        poster.online = True
+        self.mgr.posters[account] = poster
+        await self.store.add_channel_sources(["https://t.me/coopgroup"], kind="cooperation")
+        source, = await self.store.channel_sources(kind="cooperation")
+        await self.store.activate_channel_source(source, group_id, "Forum", account, username="coopgroup")
+        await poster.refresh()
+        self.assertTrue(await poster.group_send_guard(group_id))
+        self.assertIsNone(await herald.pick_group(self.store, self.control.cfg, self.control.st))
+        self.assertFalse(herald.cooperation_lead("فروش کانفیگ تکی گیگی ۱۰ تومان پیوی"))
+        self.assertTrue(herald.cooperation_lead("تانل دارم، برای همکاری پیام بدید"))
+        self.assertFalse(herald.cooperation_lead("پنل خورشیدی دارین؟"))
+
+        message = SimpleNamespace(
+            id=90, sender_id=201, message="کسی پنل و تانل برای همکاری داره؟",
+            reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=30, reply_to_top_id=12),
+        )
+        await poster._radar(group_id, message, None)
+        review, = await self.store.q("SELECT * FROM ai_reply_reviews")
+        self.assertEqual((review["scope"], review["topic_id"]), ("cooperation", 12))
+        self.assertEqual(review["source_url"], "https://t.me/coopgroup/12/90")
+        self.control.lead_ai.suggest = AsyncMock(return_value=("test", "چه نوع پنل و تانلی مدنظرته؟"))
+        await self.control.make_queued_ai_review(review)
+        self.control.lead_ai.suggest.assert_awaited_once()
+        review, = await self.store.q("SELECT * FROM ai_reply_reviews")
+        self.assertEqual(review["state"], "ready")
+        client.assert_not_awaited()
+        client.get_input_entity.return_value = types.InputPeerChannel(1234567890, 1)
+        client.get_messages.return_value = message
+        client.side_effect = [RPCError(None, "TOPIC_CLOSED", 406), SimpleNamespace()]
+        self.assertEqual((await self.approve(review))["state"], "ready")
+        self.assertEqual((await self.approve(review))["state"], "sent")
+        request = client.await_args.args[0]
+        self.assertIsInstance(request, functions.messages.SendMessageRequest)
+        self.assertEqual((request.reply_to.reply_to_msg_id, request.reply_to.top_msg_id), (90, 12))
+        await self.store.remove_channel_source(source["id"], kind="cooperation")
+        self.assertTrue(await poster.group_send_guard(group_id))
+        self.assertIn("متوقف شده", await self.mgr.send_cooperation_reply(review, "جواب"))
+        self.assertEqual(client.await_count, 2)
+
+    async def test_cooperation_panel_enrolls_groups_separately_from_channels(self):
+        panel = herald.Panel(self.control)
+        home = await panel.v_home()
+        self.assertIn(
+            "h:cgroups:0", [button.callback_data for row in home.kb.inline_keyboard for button in row],
+        )
+        incoming = SimpleNamespace(
+            text="@PublicGroup\nhttps://t.me/+PrivateGroup", caption=None,
+            entities=[], caption_entities=[], reply_markup=None,
+        )
+        view, done = await panel._take_sources(incoming, kind="cooperation")
+        self.assertTrue(done)
+        self.assertEqual(view.kb.inline_keyboard[0][0].callback_data, "h:in:coopgroup")
+        self.assertEqual(await self.store.channel_sources(), [])
+        private, public = await self.store.channel_sources(kind="cooperation")
+        account = await self.store.add_account("join-test")
+        client = AsyncMock()
+        poster = herald.Poster(client, self.store, self.control.cfg, self.control.st, account_id=account)
+        client.get_entity.return_value = types.Channel(
+            1234567890, "Group", types.ChatPhotoEmpty(), datetime.now(timezone.utc), megagroup=True, left=True,
+        )
+        await poster._join_channel_source(public)
+        self.assertIsInstance(client.await_args.args[0], functions.channels.JoinChannelRequest)
+        active = await self.store.active_channel_source(-1001234567890, account, kind="cooperation")
+        self.assertEqual(active["id"], public["id"])
+        self.assertTrue((await self.store.group(-1001234567890))["cooperation_only"])
+        self.assertFalse(await self.store.remove_channel_source(private["id"]))
+        self.assertTrue(await self.store.remove_channel_source(private["id"], kind="cooperation"))
 
     def mock_chat_completion(self, result):
         ai = self.control.lead_ai
