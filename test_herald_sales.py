@@ -144,6 +144,32 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         root, = await self.store.q("SELECT conversation_closed FROM ai_reply_reviews WHERE id=?", (first["id"],))
         self.assertTrue(root["conversation_closed"])
 
+    async def test_group_free_choice_with_emojis_creates_jarvis_draft(self):
+        self.store.vpn_ok.add(-1000)
+        poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
+
+        async def send(lead, body, mode, *, plain, delivery_ids):
+            delivery_ids.append(1000 + lead["msg_id"])
+
+        self.mgr.send_reply.side_effect = send
+        parent = await self.approve(await self.group_review("تلگرامم اصلا باز نمیکنه فیلتر شکنمم کار نمیکنه"))
+        incoming = "گزینه رایگان مسلمن 😂😂😂"
+        self.assertIsNone(herald.vpn_sales_intent(herald.normalize_lead_text(incoming)))
+        self.assertIsNone(herald.vpn_sales_intent(
+            herald.normalize_lead_text("گزینه رایگان نیست"), parent["sent_body"], "interest", direct=True,
+        ))
+        await poster._radar(-1000, SimpleNamespace(
+            id=2, sender_id=201, message=incoming,
+            reply_to=SimpleNamespace(reply_to_msg_id=parent["outgoing_msg_id"]),
+        ), None)
+        row, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE message_id=2")
+        await self.control.make_queued_ai_review(row)
+        review, = await self.store.q("SELECT state,scope,draft FROM ai_reply_reviews WHERE id=?", (row["id"],))
+        self.assertEqual((review["state"], review["scope"]), ("ready", "vpn:free"))
+        self.assertIn("JarvisVPN_Robot", review["draft"])
+        self.assertFalse(herald.AD_LINK_RE.search(review["draft"]))
+        self.mgr.send_reply.assert_awaited_once()
+
     async def group_review(self, incoming, message_id=1):
         await self.store.queue_lead_v2(
             group_id=-1000, msg_id=message_id, account_id=1, sender_id=200 + message_id,
