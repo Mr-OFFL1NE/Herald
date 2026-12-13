@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from telethon import utils
-from telethon.errors import FloodWaitError, InviteRequestSentError, PeerFloodError, SlowModeWaitError
+from telethon.errors import CodeInvalidError, FloodWaitError, InviteRequestSentError, PeerFloodError, SessionPasswordNeededError, SlowModeWaitError
 from telethon.tl import functions
 from telethon.tl import types
 
@@ -354,6 +354,94 @@ class ChannelSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sources), 2)
         await panel.r_source_remove(None, [str(sources[0]["id"]), "0"])
         self.assertEqual(len(await self.store.channel_sources()), 1)
+
+
+class AccountLoginTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.store = herald.Store(":memory:")
+        self.addCleanup(self.store.close)
+        cfg = herald.Config()
+        cfg.admin_ids = [10]
+        cfg.control_chat_id = 10
+        st = herald.Settings(self.store, cfg)
+        await st.load()
+        self.client = AsyncMock()
+        self.manager = herald.Accounts(self.store, cfg, st, client_factory=lambda path: self.client)
+        self.manager._new_session = lambda: "never-created-test-session"
+        self.manager._login_finish = AsyncMock(return_value=4)
+        self.panel = herald.Control(AsyncMock(), self.store, cfg, self.manager).panel
+        self.panel._account_added = AsyncMock(return_value=herald.View("Account added"))
+
+    @staticmethod
+    def message(text):
+        return SimpleNamespace(
+            text=text, contact=None, from_user=SimpleNamespace(id=10), delete=AsyncMock(),
+        )
+
+    async def test_login_with_existing_email_uses_email_verification(self):
+        delivery = types.auth.SentCodeTypeEmailCode("u***@example.test", 6)
+        self.client.send_code_request.return_value = types.auth.SentCode(delivery, "email-hash")
+        notice, stage = await self.panel._take_phone(self.message("+12025550123"))
+        self.assertEqual(stage, "acc_code")
+        self.assertIn("u***@example.test", notice.text)
+        self.client.return_value = types.auth.Authorization(types.User(42))
+        code = self.message("۱ ۲ ۳ ۴ ۵ ۶")
+        _, done = await self.panel._take_code(code)
+        self.assertTrue(done)
+        code.delete.assert_awaited_once()
+        self.client.sign_in.assert_not_awaited()
+        request = self.client.await_args.args[0]
+        self.assertIsInstance(request, functions.auth.SignInRequest)
+        self.assertIsNone(request.phone_code)
+        self.assertEqual((request.email_verification.code, request.phone_code_hash), ("123456", "email-hash"))
+        self.client._on_login.assert_awaited_once()
+        self.manager._login_finish.assert_awaited_once_with(10)
+
+    async def test_email_setup_verifies_address_then_uses_fresh_login_challenge(self):
+        setup = types.auth.SentCodeTypeSetUpEmailRequired()
+        self.client.send_code_request.return_value = types.auth.SentCode(setup, "setup-hash")
+        _, stage = await self.panel._take_phone(self.message("+12025550123"))
+        self.assertEqual(stage, "acc_email")
+        self.client.assert_not_awaited()
+        email = self.message("user@example.test")
+        self.client.return_value = types.account.SentEmailCode("u***@example.test", 6)
+        _, stage = await self.panel._take_login_email(email)
+        self.assertEqual(stage, "acc_email_code")
+        email.delete.assert_awaited_once()
+        request = self.client.await_args.args[0]
+        self.assertIsInstance(request, functions.account.SendVerifyEmailCodeRequest)
+        self.assertEqual((request.purpose.phone_number, request.purpose.phone_code_hash), ("12025550123", "setup-hash"))
+        self.client.side_effect = [
+            CodeInvalidError(None),
+            types.account.EmailVerifiedLogin("user@example.test", types.auth.SentCode(
+                types.auth.SentCodeTypeEmailCode("u***@example.test", 6), "fresh-hash",
+            )),
+            SessionPasswordNeededError(None),
+        ]
+        _, done = await self.panel._take_login_email_code(self.message("9 9 9 9 9 9"))
+        self.assertFalse(done)
+        _, stage = await self.panel._take_login_email_code(self.message("1 2 3 4 5 6"))
+        self.assertEqual(stage, "acc_code")
+        request = self.client.await_args.args[0]
+        self.assertIsInstance(request, functions.account.VerifyEmailRequest)
+        self.assertEqual(request.purpose.phone_code_hash, "setup-hash")
+        _, stage = await self.panel._take_code(self.message("6 5 4 3 2 1"))
+        self.assertEqual(stage, "acc_pass")
+        request = self.client.await_args.args[0]
+        self.assertEqual(request.phone_code_hash, "fresh-hash")
+        _, done = await self.panel._take_password(self.message("test password"))
+        self.assertTrue(done)
+        self.client.sign_in.assert_awaited_once_with(password="test password")
+
+    async def test_existing_app_code_still_uses_normal_sign_in(self):
+        self.client.send_code_request.return_value = types.auth.SentCode(types.auth.SentCodeTypeApp(5), "app-hash")
+        notice, stage = await self.panel._take_phone(self.message("+12025550123"))
+        self.assertEqual(stage, "acc_code")
+        self.assertIn("چت رسمی Telegram", notice.text)
+        _, done = await self.panel._take_code(self.message("1 2 3 4 5"))
+        self.assertTrue(done)
+        self.client.sign_in.assert_awaited_once_with(phone="+12025550123", code="12345", phone_code_hash="app-hash")
+        self.client.assert_not_awaited()
 
 
 if __name__ == "__main__":
