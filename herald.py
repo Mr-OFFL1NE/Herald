@@ -73,14 +73,21 @@ try:
     from telethon.errors import (
         ChannelPrivateError,
         ChannelsTooMuchError,
+        CodeInvalidError,
+        EmailInvalidError,
+        EmailVerifyExpiredError,
         MessageNotModifiedError,
         PasswordHashInvalidError,
         PhoneCodeExpiredError,
         PhoneCodeInvalidError,
+        PhoneHashExpiredError,
+        PhoneNumberAppSignupForbiddenError,
         PhoneNumberBannedError,
         PhoneNumberFloodError,
         PhoneNumberInvalidError,
+        PhoneNumberUnoccupiedError,
         SessionPasswordNeededError,
+        SmsCodeCreateFailedError,
         ChatAdminRequiredError,
         ChatWriteForbiddenError,
         FloodWaitError,
@@ -107,6 +114,8 @@ except ImportError:  # pragma: no cover
     SlowModeWaitError = UserAlreadyParticipantError = UserBannedInChannelError = _Missing
     ChannelsTooMuchError = PasswordHashInvalidError = PhoneCodeExpiredError = _Missing
     PhoneCodeInvalidError = PhoneNumberBannedError = PhoneNumberFloodError = _Missing
+    CodeInvalidError = EmailInvalidError = EmailVerifyExpiredError = PhoneHashExpiredError = _Missing
+    PhoneNumberAppSignupForbiddenError = PhoneNumberUnoccupiedError = SmsCodeCreateFailedError = _Missing
     PhoneNumberInvalidError = SessionPasswordNeededError = _Missing
 
 HERE = Path(__file__).resolve().parent
@@ -3970,7 +3979,12 @@ class LoginFlow:
     client: Any
     phone: str
     session: str
-    code_hash: str = ""
+    sent: Any
+    email_code_sent: bool = False
+
+    @property
+    def email_purpose(self) -> Any:
+        return tl_types.EmailVerifyPurposeLoginSetup(self.phone.removeprefix("+"), self.sent.phone_code_hash)
 
 
 def _session_file(session: str) -> Path:
@@ -4285,7 +4299,7 @@ class Accounts:
             pass
         return str(folder / f"acc_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{random.randint(100, 999)}")
 
-    async def login_start(self, admin_id: int, phone: str) -> None:
+    async def login_start(self, admin_id: int, phone: str) -> Any:
         await self.login_cancel(admin_id)
         digits = re.sub(r"\D", "", phone)
         for row in await self.store.accounts():
@@ -4296,29 +4310,73 @@ class Accounts:
         try:
             await client.connect()
             sent = await client.send_code_request("+" + digits)
+            if not isinstance(sent, tl_types.auth.SentCode) or not sent.phone_code_hash:
+                raise LoginError("تلگرام مرحلهٔ ورود قابل استفاده‌ای برنگرداند. ورود این شماره را در اپ تلگرام بررسی کن.")
         except Exception:
             await self._discard(client, session)
             raise
-        self.logins[admin_id] = LoginFlow(client, "+" + digits, session, sent.phone_code_hash)
+        self.logins[admin_id] = LoginFlow(client, "+" + digits, session, sent)
+        return sent.type
+
+    def login_flow(self, admin_id: int) -> LoginFlow:
+        flow = self.logins.get(admin_id)
+        if flow is None:
+            raise LoginError("ورود منقضی شده. از «افزودن اکانت» دوباره شروع کن.")
+        return flow
+
+    async def login_send_email(self, admin_id: int, email: str) -> Any:
+        flow = self.login_flow(admin_id)
+        if not isinstance(flow.sent.type, tl_types.auth.SentCodeTypeSetUpEmailRequired):
+            raise LoginError("تلگرام برای این ورود درخواست تنظیم ایمیل نداده.")
+        sent = await flow.client(functions.account.SendVerifyEmailCodeRequest(flow.email_purpose, email))
+        flow.email_code_sent = True
+        return sent
+
+    async def login_verify_email(self, admin_id: int, code: str) -> Any:
+        flow = self.login_flow(admin_id)
+        if not flow.email_code_sent:
+            raise LoginError("اول باید کد تأیید ایمیل درخواست شود.")
+        try:
+            result = await flow.client(functions.account.VerifyEmailRequest(
+                flow.email_purpose, tl_types.EmailVerificationCode(code),
+            ))
+        except EmailVerifyExpiredError:
+            flow.email_code_sent = False
+            raise
+        if not isinstance(result, tl_types.account.EmailVerifiedLogin) or not isinstance(result.sent_code, tl_types.auth.SentCode):
+            raise LoginError("تلگرام مرحلهٔ بعدی ورود را برنگرداند. دوباره از افزودن اکانت شروع کن.")
+        flow.sent = result.sent_code
+        flow.email_code_sent = False
+        return flow.sent.type
 
     async def login_code(self, admin_id: int, code: str) -> int | None:
         """Account id when logged in, None when a 2FA password is needed."""
-        flow = self.logins.get(admin_id)
-        if flow is None:
-            raise LoginError("ورود منقضی شده؛ از اول شروع کن.")
+        flow = self.login_flow(admin_id)
+        if isinstance(flow.sent.type, tl_types.auth.SentCodeTypeSetUpEmailRequired):
+            raise LoginError("اول باید ایمیل ورود تأیید شود.")
         try:
-            await flow.client.sign_in(phone=flow.phone, code=code, phone_code_hash=flow.code_hash)
+            if isinstance(flow.sent.type, tl_types.auth.SentCodeTypeEmailCode):
+                request = functions.auth.SignInRequest(
+                    flow.phone.removeprefix("+"), flow.sent.phone_code_hash,
+                    email_verification=tl_types.EmailVerificationCode(code),
+                )
+                result = await flow.client(request)
+                if isinstance(result, tl_types.auth.AuthorizationSignUpRequired):
+                    raise PhoneNumberUnoccupiedError(request)
+                # Telethon 1.x only exposes phone_code through sign_in(). Initialize the
+                # same account and update state after submitting email_verification.
+                await flow.client._on_login(result.user)
+            else:
+                await flow.client.sign_in(phone=flow.phone, code=code, phone_code_hash=flow.sent.phone_code_hash)
         except SessionPasswordNeededError:
             return None
-        except PhoneCodeExpiredError:
+        except (PhoneCodeExpiredError, PhoneNumberUnoccupiedError):
             await self.login_cancel(admin_id)
             raise
         return await self._login_finish(admin_id)
 
     async def login_password(self, admin_id: int, password: str) -> int:
-        flow = self.logins.get(admin_id)
-        if flow is None:
-            raise LoginError("ورود منقضی شده؛ از اول شروع کن.")
+        flow = self.login_flow(admin_id)
         await flow.client.sign_in(password=password)
         return await self._login_finish(admin_id)
 
@@ -9027,9 +9085,8 @@ class Panel:
                   "می‌توانی پشت سر هم چند پیام بفرستی."),
         "acc_phone": ("👤 <b>افزودن اکانت</b>",
                       "شماره تلفن اکانت را با کد کشور بفرست، مثلاً <code>+989121234567</code>.\n\n"
-                      "بعد تلگرام یک کد ورود به همان اکانت می‌فرستد و این‌جا از تو می‌پرسم؛ "
-                      "اگر تأیید دومرحله‌ای داشته باشد رمزش را هم می‌پرسم. "
-                      "پیام‌های حاوی کد و رمز بلافاصله پاک می‌شوند."),
+                      "پنل مرحلهٔ بعد و محل دریافت کد را طبق پاسخ تلگرام نشان می‌دهد. "
+                      "پیام‌های حاوی ایمیل، کد و رمز در همین چت خصوصی پاک می‌شوند."),
     }
     BACK_OF = {
         "text": "h:texts:0", "join": "h:queue", "source": "h:sources:0",
@@ -9152,6 +9209,8 @@ class Panel:
             "aibiztone": lambda m, a: self._take_lead_rule_field(m, a, "tone"),
             "radar": lambda m, a: self._take_radar(m),
             "acc_phone": lambda m, a: self._take_phone(m),
+            "acc_email": lambda m, a: self._take_login_email(m),
+            "acc_email_code": lambda m, a: self._take_login_email_code(m),
             "acc_code": lambda m, a: self._take_code(m),
             "acc_pass": lambda m, a: self._take_password(m),
         }
@@ -9607,10 +9666,10 @@ class Panel:
             view.toast = f"🗑 «{name}» حذف شد ({fa(released)} گروه آزاد شد)"
         return view
 
-    # -- adding an account: phone -> code -> (2FA password) ----------------
+    # -- adding an account by phone ---------------------------------------
 
     async def _take_phone(self, m: Message) -> tuple[View, bool | str]:
-        raw = m.contact.phone_number if m.contact else (m.text or "")
+        raw = (m.contact.phone_number if m.contact else (m.text or "")).translate(PERSIAN_TRANSLATION)
         digits = re.sub(r"\D", "", raw)
         if raw.strip().startswith("00"):
             digits = digits[2:]
@@ -9620,42 +9679,130 @@ class Panel:
             return View("⚠️ این شماره معتبر نیست. با کد کشور بفرست، مثل <code>+989121234567</code>"), False
         back = _kb([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
         try:
-            await self.mgr.login_start(m.from_user.id, digits)
+            delivery = await self.mgr.login_start(m.from_user.id, digits)
         except LoginError as e:
             return View(f"⚠️ {_esc(str(e))}", back), True
         except PhoneNumberInvalidError:
             return View("⚠️ تلگرام این شماره را نامعتبر می‌داند. دوباره بفرست."), False
         except PhoneNumberBannedError:
             return View("⛔️ این شماره در تلگرام مسدود است.", back), True
+        except PhoneNumberAppSignupForbiddenError:
+            return View("تلگرام ساخت اکانت برای این شماره را در هرالد نمی‌پذیرد. ثبت‌نام را در اپ تلگرام کامل کن.", back), True
+        except SmsCodeCreateFailedError:
+            return View("تلگرام نتوانست پیامک کد را بسازد. وضعیت ورود این شماره را در اپ تلگرام بررسی کن.", back), True
         except (PhoneNumberFloodError, FloodWaitError) as e:
             wait = getattr(e, "seconds", 0)
             more = f" (حدود {fa(wait // 60 + 1)} دقیقه دیگر)" if wait else ""
             return View(f"⏳ تلگرام فعلاً اجازه ورود به این شماره را نمی‌دهد{more}.", back), True
-        text = (
-            "🔑 <b>کد ورود</b>\n"
-            f"{_SEP}\n"
-            f"تلگرام یک کد برای <code>{mask_phone(digits)}</code> فرستاد "
-            "(در اپ تلگرامِ همان اکانت، یا پیامک).\n\n"
-            "<b>کد را با فاصله بین رقم‌ها بفرست</b>، مثلاً <code>1 2 3 4 5</code>.\n"
-            "<i>اگر کد چسبیده فرستاده شود، تلگرام ممکن است برای امنیت باطلش کند.</i>"
-        )
-        return View(text), "acc_code"
+        return await self._login_code_prompt(m.from_user.id, delivery)
 
-    async def _take_code(self, m: Message) -> tuple[View, bool | str]:
-        code = re.sub(r"\D", "", m.text or "")
+    async def _login_code_prompt(self, admin_id: int, delivery: Any) -> tuple[View, bool | str]:
+        auth = tl_types.auth
+        if isinstance(delivery, auth.SentCodeTypeSetUpEmailRequired):
+            return View(
+                "📧 <b>تنظیم ایمیل ورود</b>\n"
+                "تلگرام خواسته اول ایمیل ورود این اکانت تأیید شود. آدرس ایمیلی را بفرست که به آن دسترسی داری."
+            ), "acc_email"
+        if isinstance(delivery, auth.SentCodeTypeEmailCode):
+            where = f"تلگرام کد ورود را به ایمیل <code>{_esc(delivery.email_pattern)}</code> فرستاده."
+        elif isinstance(delivery, auth.SentCodeTypeApp):
+            where = "تلگرام کد ورود را در چت رسمی Telegram داخل یکی از نشست‌های فعال همین اکانت فرستاده."
+        elif isinstance(delivery, (auth.SentCodeTypeSms, auth.SentCodeTypeSmsWord, auth.SentCodeTypeSmsPhrase)):
+            where = "تلگرام کد ورود را از طریق پیامک فرستاده."
+        elif isinstance(delivery, auth.SentCodeTypeCall):
+            where = "کد ورود را تلگرام از طریق تماس تلفنی اعلام می‌کند."
+        elif isinstance(delivery, auth.SentCodeTypeMissedCall):
+            where = f"{fa(delivery.length)} رقم آخر شماره‌ای را که تماس گرفت وارد کن."
+        else:
+            await self.mgr.login_cancel(admin_id)
+            back = _kb([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
+            return View("تلگرام برای این درخواست یک روش دیگر تعیین کرده. وضعیت ورود را در اپ تلگرام بررسی کن.", back), True
+        if isinstance(delivery, (auth.SentCodeTypeSmsWord, auth.SentCodeTypeSmsPhrase)):
+            instruction = "کلمه یا عبارت پیامک را همین‌جا بفرست."
+        else:
+            instruction = "<b>رقم‌های کد را با فاصله بفرست</b>، مثل <code>1 2 3 4 5</code>."
+        phone = mask_phone(self.mgr.login_flow(admin_id).phone)
+        return View(f"🔑 <b>کد ورود</b> · <code>{phone}</code>\n{_SEP}\n{where}\n\n{instruction}"), "acc_code"
+
+    @staticmethod
+    async def _login_input_text(m: Message) -> str:
+        body = m.text or ""
         try:
             await m.delete()
         except Exception:
             pass
-        if not 4 <= len(code) <= 8:
-            return View("⚠️ کد باید ۵ رقم باشد. دوباره بفرست، مثلاً <code>1 2 3 4 5</code>."), False
+        return body
+
+    async def _take_login_email(self, m: Message) -> tuple[View, bool | str]:
+        email = (await self._login_input_text(m)).strip()
+        if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            return View("آدرس ایمیل رو کامل و در یک خط بفرست."), False
+        admin_id = m.from_user.id
         back = _kb([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
         try:
-            account_id = await self.mgr.login_code(m.from_user.id, code)
-        except PhoneCodeInvalidError:
+            sent = await self.mgr.login_send_email(admin_id, email)
+        except EmailInvalidError:
+            return View("تلگرام این ایمیل را معتبر نمی‌داند. آدرس رو بررسی کن و دوباره بفرست."), False
+        except (PhoneHashExpiredError, PhoneCodeExpiredError):
+            await self.mgr.login_cancel(admin_id)
+            return View("مهلت ورود تموم شد. از «افزودن اکانت» دوباره شروع کن.", back), True
+        except LoginError as e:
+            await self.mgr.login_cancel(admin_id)
+            return View(f"⚠️ {_esc(str(e))}", back), True
+        except RPCError as e:
+            if e.message == "EMAIL_NOT_ALLOWED":
+                return View("تلگرام این ایمیل را برای ورود نمی‌پذیرد. ایمیل دیگری وارد کن."), False
+            raise
+        return View(
+            "📧 <b>تأیید ایمیل</b>\n"
+            f"تلگرام برای <code>{_esc(sent.email_pattern)}</code> کد {fa(sent.length)} رقمی فرستاده. "
+            "رقم‌ها رو با فاصله بفرست."
+        ), "acc_email_code"
+
+    async def _take_login_email_code(self, m: Message) -> tuple[View, bool | str]:
+        body = await self._login_input_text(m)
+        code = re.sub(r"\s+", "", body.translate(PERSIAN_TRANSLATION))
+        if not re.fullmatch(r"[0-9]{4,8}", code):
+            return View("کد عددی تأیید ایمیل رو با فاصله بین رقم‌ها بفرست."), False
+        admin_id = m.from_user.id
+        back = _kb([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
+        try:
+            delivery = await self.mgr.login_verify_email(admin_id, code)
+        except (CodeInvalidError, PhoneCodeInvalidError):
+            return View("کد تأیید ایمیل اشتباهه. دوباره بفرست."), False
+        except EmailVerifyExpiredError:
+            return View("کد تأیید ایمیل منقضی شد. ایمیل رو دوباره بفرست تا کد جدید درخواست بشه."), "acc_email"
+        except (PhoneHashExpiredError, PhoneCodeExpiredError):
+            await self.mgr.login_cancel(admin_id)
+            return View("مهلت ورود تموم شد. از «افزودن اکانت» دوباره شروع کن.", back), True
+        except LoginError as e:
+            await self.mgr.login_cancel(admin_id)
+            return View(f"⚠️ {_esc(str(e))}", back), True
+        return await self._login_code_prompt(admin_id, delivery)
+
+    async def _take_code(self, m: Message) -> tuple[View, bool | str]:
+        body = (await self._login_input_text(m)).strip()
+        admin_id = m.from_user.id
+        back = _kb([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
+        try:
+            delivery = self.mgr.login_flow(admin_id).sent.type
+            if isinstance(delivery, (tl_types.auth.SentCodeTypeSmsWord, tl_types.auth.SentCodeTypeSmsPhrase)):
+                code = body
+                if not code:
+                    return View("کلمه یا عبارت پیامک رو به‌صورت متن بفرست."), False
+            else:
+                code = re.sub(r"\s+", "", body.translate(PERSIAN_TRANSLATION))
+                length = getattr(delivery, "length", 0)
+                if not re.fullmatch(r"[0-9]{4,12}", code) or (length and len(code) != length):
+                    hint = f"{fa(length)} رقم" if length else "رقم‌های کد"
+                    return View(f"⚠️ {hint} رو با فاصله بفرست."), False
+            account_id = await self.mgr.login_code(admin_id, code)
+        except (PhoneCodeInvalidError, CodeInvalidError):
             return View("⚠️ کد اشتباه است. دوباره بفرست."), False
         except PhoneCodeExpiredError:
             return View("⌛️ کد منقضی شد. از «➕ افزودن اکانت» دوباره شروع کن.", back), True
+        except PhoneNumberUnoccupiedError:
+            return View("برای این شماره هنوز اکانت تلگرام ساخته نشده. ثبت‌نام را در اپ تلگرام کامل کن.", back), True
         except LoginError as e:
             return View(f"⚠️ {_esc(str(e))}", back), True
         if account_id is None:
@@ -9668,11 +9815,7 @@ class Panel:
         return await self._account_added(account_id), True
 
     async def _take_password(self, m: Message) -> tuple[View, bool | str]:
-        password = m.text or ""
-        try:
-            await m.delete()
-        except Exception:
-            pass
+        password = await self._login_input_text(m)
         if not password:
             return View("⚠️ رمز را به‌صورت متن بفرست."), False
         back = _kb([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
