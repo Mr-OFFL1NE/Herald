@@ -40,7 +40,10 @@ class ModelEndpoint(BaseHTTPRequestHandler):
             self.respond(200, {"choices": [{"message": {"content": self.server.routing_choice}}]})
             return
         status, text = self.server.completion
-        self.respond(status, {"choices": [{"message": {"content": text}}]})
+        self.respond(status, {"choices": [{
+            "finish_reason": getattr(self.server, "finish_reason", "stop"),
+            "message": {"content": text, "reasoning_content": getattr(self.server, "reasoning_content", None)},
+        }]})
 
 
 class LeadAITests(unittest.IsolatedAsyncioTestCase):
@@ -113,6 +116,27 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["model"], "local-qwen")
         self.assertEqual(payload["messages"][1], {"role": "user", "content": "سرویس رایگان دارید؟"})
         self.assertFalse(payload["stream"])
+
+    async def test_final_reply_isolated_when_opening_reasoning_tag_is_implicit(self):
+        await self.store.set("lead_ai_url", self.model_url())
+        self.endpoint.reasoning_content = "separate model reasoning"
+        self.endpoint.completion = (200, f"prior deliberation</think>\n\n{self.reply}")
+        _, body = await self.control.lead_ai.suggest("کنترل کیفیت")
+        self.assertEqual(body, self.reply)
+
+    async def test_reasoning_only_and_truncated_completion_cannot_be_reviewed(self):
+        await self.store.set("lead_ai_url", self.model_url())
+        for finish, body in (
+            ("stop", "Okay, so the user provided a VPN offer."),
+            ("stop", "<think>deliberation without a final response"),
+            ("stop", "تحلیل: باید به کاربر جواب بدهم."),
+            ("length", f"</think>{self.reply}"),
+        ):
+            with self.subTest(finish=finish, body=body):
+                self.endpoint.finish_reason = finish
+                self.endpoint.completion = (200, body)
+                with self.assertRaises(herald.LeadAIError):
+                    await self.control.lead_ai.suggest("کنترل کیفیت", for_review=True)
 
     async def test_panel_requires_endpoint_and_off_prevents_model_calls(self):
         panel = self.control.panel
