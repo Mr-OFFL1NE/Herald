@@ -212,11 +212,12 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         review, = await self.store.q("SELECT * FROM ai_reply_reviews")
         self.assertEqual((review["scope"], review["topic_id"]), ("cooperation", 12))
         self.assertEqual(review["source_url"], "https://t.me/coopgroup/12/90")
-        self.control.lead_ai.suggest = AsyncMock(return_value=("test", "چه نوع پنل و تانلی مدنظرته؟"))
-        await self.control.make_queued_ai_review(review)
-        self.control.lead_ai.suggest.assert_awaited_once()
+        with self.mock_chat_completion('{"choice": 2}') as complete:
+            await self.control.make_queued_ai_review(review)
+        complete.assert_called_once()
         review, = await self.store.q("SELECT * FROM ai_reply_reviews")
         self.assertEqual(review["state"], "ready")
+        self.assertEqual(review["draft"], herald.cooperation_replies(message.message)[1])
         client.assert_not_awaited()
         client.get_input_entity.return_value = types.InputPeerChannel(1234567890, 1)
         client.get_messages.return_value = message
@@ -230,6 +231,33 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await poster.group_send_guard(group_id))
         self.assertIn("متوقف شده", await self.mgr.send_cooperation_reply(review, "جواب"))
         self.assertEqual(client.await_count, 2)
+
+    async def test_cooperation_filters_general_ads_and_keeps_real_requests_and_offers(self):
+        for incoming in (
+            "دنبال یه ربات حرفه‌ای برای فروش VPN هستی؟ ربات فروش با پنل GUI حرفه‌ای و قیمت مناسب",
+            "خبر فوری\nپنل DNS موجود بدون سرور واسطه، اولین بار در ایران",
+            "یه سؤال: واسه کانفیگ موبایل اول DNS رو چک می‌کنید یا حالت تونل رو؟ من خودم اول DNS رو چک می‌کنم",
+            "یه انتخاب حرفه‌ای برای فروشندگانی که دنبال پنل با کیفیت هستن. معرفی سرویس با پشتیبانی عالی.",
+            "سرور میخوای؟",
+            "دوستان چرا کپ کات با تانل بالا نمیاد؟",
+        ):
+            with self.subTest(incoming=incoming):
+                self.assertEqual(herald.cooperation_replies(incoming), ())
+        for incoming, hint in (
+            ("پنل نمایندگی گیگی چند میدید", "پنل نمایندگی"),
+            ("تانل دارم، برای همکاری پیام بدید", "شرایط همکاری"),
+            ("دوستان هرکس مشتری فروش کانفیگ داره پنل از من فروش از تو سود نصف نصف", "شرایط همکاری"),
+            ("دنبال تانل ایران برای فروش هستم", "حجم"),
+            ("پنل نمایندگی میدید تو سایت میشه مدیریت کرد یا فقط داخل ربات؟", "مدیریت داخل ربات"),
+        ):
+            with self.subTest(incoming=incoming):
+                self.assertIn(hint, herald.cooperation_replies(incoming)[0])
+        options = herald.cooperation_replies("برای همکاری دنبال پنل هستم")
+        with self.mock_chat_completion('{"choice": "Okay, so the user ..."}'):
+            model, body = await self.control.lead_ai.choose_reply_option(
+                "برای همکاری دنبال پنل هستم", options, "همکاری فروش VPN", "cooperation-catalog",
+            )
+        self.assertEqual((model, body), ("cooperation-catalog", options[0]))
 
     async def test_cooperation_panel_enrolls_groups_separately_from_channels(self):
         panel = herald.Panel(self.control)
