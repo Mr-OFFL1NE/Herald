@@ -46,6 +46,7 @@ import asyncio
 import gc
 import pathlib
 import html
+import io
 import json
 import logging
 import math
@@ -3979,8 +3980,11 @@ class LoginFlow:
     client: Any
     phone: str
     session: str
-    sent: Any
+    sent: Any = None
     email_code_sent: bool = False
+    qr_wait: asyncio.Task | None = None
+    qr_message_id: int | None = None
+    qr_needs_password: bool = False
 
     @property
     def email_purpose(self) -> Any:
@@ -4299,7 +4303,7 @@ class Accounts:
             pass
         return str(folder / f"acc_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{random.randint(100, 999)}")
 
-    async def login_start(self, admin_id: int, phone: str) -> Any:
+    async def _open_login(self, admin_id: int, phone: str) -> LoginFlow:
         await self.login_cancel(admin_id)
         digits = re.sub(r"\D", "", phone)
         for row in await self.store.accounts():
@@ -4309,14 +4313,44 @@ class Accounts:
         client = self.client_factory(session)
         try:
             await client.connect()
-            sent = await client.send_code_request("+" + digits)
-            if not isinstance(sent, tl_types.auth.SentCode) or not sent.phone_code_hash:
-                raise LoginError("تلگرام مرحلهٔ ورود قابل استفاده‌ای برنگرداند. ورود این شماره را در اپ تلگرام بررسی کن.")
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self._discard(client, session)
             raise
-        self.logins[admin_id] = LoginFlow(client, "+" + digits, session, sent)
+        flow = self.logins[admin_id] = LoginFlow(client, "+" + digits, session)
+        return flow
+
+    async def login_start(self, admin_id: int, phone: str) -> Any:
+        flow = await self._open_login(admin_id, phone)
+        try:
+            sent = await flow.client.send_code_request(flow.phone)
+            if not isinstance(sent, tl_types.auth.SentCode) or not sent.phone_code_hash:
+                raise LoginError("تلگرام مرحلهٔ ورود قابل استفاده‌ای برنگرداند. ورود این شماره را در اپ تلگرام بررسی کن.")
+        except (Exception, asyncio.CancelledError):
+            await self.login_cancel(admin_id, expected=flow)
+            raise
+        flow.sent = sent
         return sent.type
+
+    async def login_qr_start(self, admin_id: int, phone: str) -> tuple[LoginFlow, Any]:
+        flow = await self._open_login(admin_id, phone)
+        try:
+            ignored = [row["user_id"] for row in await self.store.accounts() if row["user_id"]]
+            qr = await flow.client.qr_login(ignored_ids=ignored)
+            flow.qr_wait = asyncio.create_task(qr.wait())
+        except (Exception, asyncio.CancelledError):
+            await self.login_cancel(admin_id, expected=flow)
+            raise
+        return flow, qr
+
+    async def login_qr_complete(self, admin_id: int, flow: LoginFlow) -> int | None:
+        if self.logins.get(admin_id) is not flow or flow.qr_wait is None:
+            raise asyncio.CancelledError
+        try:
+            await flow.qr_wait
+        except SessionPasswordNeededError:
+            flow.qr_needs_password = True
+            return None
+        return await self._login_finish(admin_id, expected=flow)
 
     def login_flow(self, admin_id: int) -> LoginFlow:
         flow = self.logins.get(admin_id)
@@ -4377,28 +4411,55 @@ class Accounts:
 
     async def login_password(self, admin_id: int, password: str) -> int:
         flow = self.login_flow(admin_id)
+        if flow.qr_wait is not None and not flow.qr_needs_password:
+            raise LoginError("اول باید ورود QR را روی گوشی تأیید کنی.")
         await flow.client.sign_in(password=password)
-        return await self._login_finish(admin_id)
+        return await self._login_finish(admin_id, expected=flow)
 
-    async def _login_finish(self, admin_id: int) -> int:
-        flow = self.logins.pop(admin_id)
+    async def _login_finish(self, admin_id: int, *, expected: LoginFlow | None = None) -> int:
+        flow = self.login_flow(admin_id)
+        if expected is not None and flow is not expected:
+            raise asyncio.CancelledError
         me = await flow.client.get_me()
-        for row in await self.store.accounts():
+        existing = await self.store.accounts()
+        if self.logins.get(admin_id) is not flow:
+            raise asyncio.CancelledError
+        self.logins.pop(admin_id)
+        if flow.qr_wait is not None and tg_utils.parse_phone(getattr(me, "phone", None)) != flow.phone.removeprefix("+"):
+            await self._reject_new_session(flow)
+            raise LoginError("QR با حساب دیگری اسکن شد. در گوشی وارد اکانت همان شماره شو و دوباره امتحان کن.")
+        for row in existing:
             if row["user_id"] == me.id:
                 # a second session of an account we already run: drop it
-                try:
-                    await flow.client.log_out()
-                except Exception:
-                    await self._discard(flow.client, flow.session)
+                await self._reject_new_session(flow)
                 raise LoginError(f"این اکانت قبلاً به‌عنوان «{row['label']}» اضافه شده.")
         account_id = await self.store.add_account(flow.session, phone=flow.phone, user_id=me.id)
         row = await self.store.account(account_id)
         await self.start(row, client=flow.client)
         return account_id
 
-    async def login_cancel(self, admin_id: int) -> None:
-        flow = self.logins.pop(admin_id, None)
-        if flow is not None:
+    async def _reject_new_session(self, flow: LoginFlow) -> None:
+        try:
+            await flow.client.log_out()
+        except Exception:
+            log.debug("could not revoke discarded login session")
+        finally:
+            await self._discard(flow.client, flow.session)
+
+    async def login_cancel(self, admin_id: int, *, expected: LoginFlow | None = None) -> None:
+        flow = self.logins.get(admin_id)
+        if flow is None or (expected is not None and flow is not expected):
+            return
+        self.logins.pop(admin_id)
+        if flow.qr_wait is None:
+            await self._discard(flow.client, flow.session)
+            return
+        qr_wait = flow.qr_wait
+        if qr_wait.done() and not qr_wait.cancelled() and qr_wait.exception() is None:
+            await self._reject_new_session(flow)
+        else:
+            qr_wait.cancel()
+            await asyncio.gather(qr_wait, return_exceptions=True)
             await self._discard(flow.client, flow.session)
 
     @staticmethod
@@ -4944,6 +5005,14 @@ class Bot:
 
     async def delete_message(self, chat_id: int, message_id: int) -> None:
         await self.client.delete_messages(chat_id, [message_id])
+
+    async def send_login_qr(self, chat_id: int, png: io.BytesIO, caption: str, markup: Any) -> int:
+        png.name = "herald-login.png"
+        png.seek(0)
+        sent = await self._call(self.client.send_file(
+            chat_id, png, caption=caption, parse_mode=None, buttons=self._buttons(markup),
+        ))
+        return sent.id
 
     async def send_document(self, chat_id: int, document: Any, caption: str | None = None) -> None:
         if isinstance(document, FSInputFile):  # streamed from disk, never loaded whole into RAM
@@ -7490,6 +7559,7 @@ class Panel:
         self.mgr = control.mgr
         # (chat_id, user_id) -> (mode, expires_at, prompt_message_id)
         self._waiting: dict[tuple[int, int], tuple[str, float, int]] = {}
+        self._qr_tasks: set[asyncio.Task] = set()
         self._routes = {
             "home": self.r_home,
             "toggle": self.r_toggle,
@@ -7550,6 +7620,7 @@ class Panel:
             "tpl": self.r_template,
             "tpldel": self.r_template_delete,
             "accs": self.r_accounts,
+            "qrcancel": self.r_qr_cancel,
             "acc": self.r_account,
             "aen": self.r_acc_enable,
             "aspd": self.r_acc_speed_mode,
@@ -7666,9 +7737,12 @@ class Panel:
         await self._send(m, await self.v_leads(), "leads")
 
     async def cmd_cancel(self, m: Message) -> None:
+        cancelled_login = False
         if m.from_user:
+            cancelled_login = m.from_user.id in self.mgr.logins
             await self.mgr.login_cancel(m.from_user.id)
-        if m.from_user and self._waiting.pop((m.chat.id, m.from_user.id), None):
+        waiting = self._waiting.pop((m.chat.id, m.from_user.id), None) if m.from_user else None
+        if cancelled_login or waiting:
             await m.answer("✖️ لغو شد.", reply_markup=_kb([_b(*HOME_BTN)]))
         else:
             await m.answer("چیزی در انتظار نبود.", reply_markup=_kb([_b(*HOME_BTN)]))
@@ -9087,6 +9161,9 @@ class Panel:
                       "شماره تلفن اکانت را با کد کشور بفرست، مثلاً <code>+989121234567</code>.\n\n"
                       "پنل مرحلهٔ بعد و محل دریافت کد را طبق پاسخ تلگرام نشان می‌دهد. "
                       "پیام‌های حاوی ایمیل، کد و رمز در همین چت خصوصی پاک می‌شوند."),
+        "acc_qr_phone": ("📷 <b>ورود با QR</b>",
+                         "شمارهٔ اکانتی رو که الان در تلگرام گوشی فعاله با کد کشور بفرست. "
+                         "برای اسکن، تصویر QR رو روی یک دستگاه دیگه باز کن."),
     }
     BACK_OF = {
         "text": "h:texts:0", "join": "h:queue", "source": "h:sources:0",
@@ -9186,7 +9263,8 @@ class Panel:
 
     async def on_input(self, m: Message) -> None:
         key = (m.chat.id, m.from_user.id)
-        full_mode, _, prompt_id = self._waiting.get(key, ("", 0.0, 0))
+        waiting = self._waiting.get(key, ("", 0.0, 0))
+        full_mode, _, prompt_id = waiting
         mode, _, arg = full_mode.partition(":")
         takers = {
             "text": lambda m, a: self._take_text(m),
@@ -9209,6 +9287,7 @@ class Panel:
             "aibiztone": lambda m, a: self._take_lead_rule_field(m, a, "tone"),
             "radar": lambda m, a: self._take_radar(m),
             "acc_phone": lambda m, a: self._take_phone(m),
+            "acc_qr_phone": lambda m, a: self._take_phone(m, qr=True),
             "acc_email": lambda m, a: self._take_login_email(m),
             "acc_email_code": lambda m, a: self._take_login_email_code(m),
             "acc_code": lambda m, a: self._take_code(m),
@@ -9239,13 +9318,15 @@ class Panel:
             self._waiting[key] = (done, time.monotonic() + self.INPUT_TTL, sent.message_id)
             return
         if done:
-            self._waiting.pop(key, None)
+            if self._waiting.get(key) == waiting:
+                self._waiting.pop(key, None)
             await drop_prompt()
         else:
             label = self.STEP_LABEL.get(mode, "✖️ لغو")
             view.kb = _kb([_b(label, f"h:cancel:{full_mode}")])
             self._waiting[key] = (full_mode, time.monotonic() + self.INPUT_TTL, prompt_id)
-        await m.answer(view.text, parse_mode=ParseMode.HTML, reply_markup=view.kb)
+        if view.text:
+            await m.answer(view.text, parse_mode=ParseMode.HTML, reply_markup=view.kb)
 
     async def _take_text(self, m: Message) -> tuple[View, bool | str]:
         body = (m.text or m.caption or "").strip()
@@ -9496,7 +9577,7 @@ class Panel:
                 f"{icon} {_short(r['label'], 16)}  ·  {fa(o.get('groups', 0))}  ·  {fa(o.get('posts', 0))}{speed}",
                 f"h:acc:{r['id']}",
             )])
-        kb = _kb(*buttons, [_b("➕ افزودن اکانت", "h:in:acc_phone")],
+        kb = _kb(*buttons, [_b("➕ افزودن اکانت", "h:in:acc_phone"), _b("📷 ورود با QR", "h:in:acc_qr_phone")],
                  [_b("🔄 بروزرسانی", "h:accs"), _b(*HOME_BTN)])
         return View("\n".join(lines), kb)
 
@@ -9668,7 +9749,7 @@ class Panel:
 
     # -- adding an account by phone ---------------------------------------
 
-    async def _take_phone(self, m: Message) -> tuple[View, bool | str]:
+    async def _take_phone(self, m: Message, *, qr: bool = False) -> tuple[View, bool | str]:
         raw = (m.contact.phone_number if m.contact else (m.text or "")).translate(PERSIAN_TRANSLATION)
         digits = re.sub(r"\D", "", raw)
         if raw.strip().startswith("00"):
@@ -9679,6 +9760,9 @@ class Panel:
             return View("⚠️ این شماره معتبر نیست. با کد کشور بفرست، مثل <code>+989121234567</code>"), False
         back = _kb([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
         try:
+            if qr:
+                await self._send_login_qr(m.chat.id, m.from_user.id, digits)
+                return View(), True
             delivery = await self.mgr.login_start(m.from_user.id, digits)
         except LoginError as e:
             return View(f"⚠️ {_esc(str(e))}", back), True
@@ -9695,6 +9779,79 @@ class Panel:
             more = f" (حدود {fa(wait // 60 + 1)} دقیقه دیگر)" if wait else ""
             return View(f"⏳ تلگرام فعلاً اجازه ورود به این شماره را نمی‌دهد{more}.", back), True
         return await self._login_code_prompt(m.from_user.id, delivery)
+
+    async def _send_login_qr(self, chat_id: int, admin_id: int, phone: str) -> None:
+        try:
+            import segno
+        except ImportError:
+            raise LoginError("مولد QR روی سرور در دسترس نیست.") from None
+        flow, qr = await self.mgr.login_qr_start(admin_id, phone)
+        try:
+            image = io.BytesIO()
+            segno.make_qr(qr.url, error="m").save(image, kind="png", scale=8)
+            seconds = max(1, int((qr.expires - datetime.now(timezone.utc)).total_seconds()))
+            caption = (
+                f"ورود هرالد · {mask_phone(phone)}\n"
+                "در تلگرام گوشی، از تنظیمات ← دستگاه‌ها ← اتصال دستگاه این QR رو اسکن و ورود رو تأیید کن.\n"
+                f"این تصویر تا حدود {fa(seconds)} ثانیه اعتبار داره."
+            )
+            flow.qr_message_id = await self.bot.send_login_qr(
+                chat_id, image, caption, _kb([_b("✖️ لغو", "h:qrcancel")]),
+            )
+        except (Exception, asyncio.CancelledError):
+            await self.mgr.login_cancel(admin_id, expected=flow)
+            raise
+        task = asyncio.create_task(self._finish_qr_login(chat_id, admin_id, flow))
+        self._qr_tasks.add(task)
+        task.add_done_callback(self._qr_tasks.discard)
+
+    async def _finish_qr_login(self, chat_id: int, admin_id: int, flow: LoginFlow) -> None:
+        try:
+            account_id = await self.mgr.login_qr_complete(admin_id, flow)
+            if account_id is None:
+                if self.mgr.logins.get(admin_id) is not flow:
+                    return
+                sent = await self.bot.send_message(
+                    chat_id, self._login_password_view().text, parse_mode=ParseMode.HTML,
+                    reply_markup=_kb([_b("✖️ لغو", "h:cancel:acc_pass")]),
+                )
+                if self.mgr.logins.get(admin_id) is flow:
+                    self._waiting[(chat_id, admin_id)] = ("acc_pass", time.monotonic() + self.INPUT_TTL, sent.message_id)
+                return
+            view = await self._account_added(account_id)
+        except asyncio.CancelledError:
+            return
+        except TimeoutError:
+            await self.mgr.login_cancel(admin_id, expected=flow)
+            view = View("مهلت اسکن QR تموم شد. برای ساخت تصویر تازه دوباره «ورود با QR» رو بزن.")
+        except LoginError as e:
+            await self.mgr.login_cancel(admin_id, expected=flow)
+            view = View(_esc(str(e)))
+        except Exception as e:
+            await self.mgr.login_cancel(admin_id, expected=flow)
+            log.warning("QR account login failed: %s", type(e).__name__)
+            view = View("ورود با QR کامل نشد. وضعیت اتصال حساب در تلگرام رو بررسی کن و دوباره امتحان کن.")
+        finally:
+            if flow.qr_message_id is not None:
+                try:
+                    await self.bot.delete_message(chat_id, flow.qr_message_id)
+                except Exception:
+                    log.debug("could not remove spent login QR")
+        try:
+            await self.bot.send_message(
+                chat_id, view.text, parse_mode=ParseMode.HTML,
+                reply_markup=view.kb or _kb([_b("📷 ورود با QR", "h:in:acc_qr_phone")]),
+            )
+        except Exception:
+            log.warning("could not send QR login result")
+
+    async def r_qr_cancel(self, cq, args) -> View:
+        admin_id = cq.from_user.id
+        flow = self.mgr.logins.get(admin_id)
+        if flow is None or flow.qr_message_id != cq.message.message_id:
+            return View(toast="این QR دیگه فعال نیست.")
+        await self.mgr.login_cancel(admin_id, expected=flow)
+        return View(toast="ورود QR لغو شد.")
 
     async def _login_code_prompt(self, admin_id: int, delivery: Any) -> tuple[View, bool | str]:
         auth = tl_types.auth
@@ -9806,13 +9963,16 @@ class Panel:
         except LoginError as e:
             return View(f"⚠️ {_esc(str(e))}", back), True
         if account_id is None:
-            text = (
-                "🔐 <b>رمز تأیید دومرحله‌ای</b>\n"
-                f"{_SEP}\n"
-                "این اکانت رمز دومرحله‌ای دارد. رمز را بفرست؛ پیامت بلافاصله پاک می‌شود."
-            )
-            return View(text), "acc_pass"
+            return self._login_password_view(), "acc_pass"
         return await self._account_added(account_id), True
+
+    @staticmethod
+    def _login_password_view() -> View:
+        return View(
+            "🔐 <b>رمز تأیید دومرحله‌ای</b>\n"
+            f"{_SEP}\n"
+            "این اکانت رمز دومرحله‌ای داره. رمز رو در همین پنل خصوصی وارد کن."
+        )
 
     async def _take_password(self, m: Message) -> tuple[View, bool | str]:
         password = await self._login_input_text(m)
