@@ -375,7 +375,8 @@ class AccountLoginTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def message(text):
         return SimpleNamespace(
-            text=text, contact=None, from_user=SimpleNamespace(id=10), delete=AsyncMock(),
+            text=text, contact=None, chat=SimpleNamespace(id=10, type="private"),
+            from_user=SimpleNamespace(id=10), delete=AsyncMock(),
         )
 
     async def test_login_with_existing_email_uses_email_verification(self):
@@ -442,6 +443,75 @@ class AccountLoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(done)
         self.client.sign_in.assert_awaited_once_with(phone="+12025550123", code="12345", phone_code_hash="app-hash")
         self.client.assert_not_awaited()
+
+    def prepare_qr_login(self, phone="12025550123"):
+        self.manager._login_finish = herald.Accounts._login_finish.__get__(self.manager)
+        self.manager.start = AsyncMock(return_value=True)
+        self.client.get_me.return_value = SimpleNamespace(id=42, phone=phone)
+        qr = SimpleNamespace(
+            url="tg://login?token=testing", expires=datetime.now(timezone.utc) + timedelta(seconds=30),
+            wait=AsyncMock(),
+        )
+        self.client.qr_login.return_value = qr
+        self.panel.bot.send_login_qr.return_value = 120
+        return qr
+
+    async def test_qr_waits_before_display_and_registers_only_after_scanning(self):
+        qr = self.prepare_qr_login()
+        scan = asyncio.Event()
+        qr.wait.side_effect = scan.wait
+
+        async def send_image(chat_id, image, caption, keyboard):
+            await asyncio.sleep(0)
+            qr.wait.assert_awaited_once()
+            self.assertEqual((chat_id, image.getvalue()[:8]), (10, b"\x89PNG\r\n\x1a\n"))
+            self.assertIn("…", caption)
+            self.assertEqual(keyboard.inline_keyboard[0][0].callback_data, "h:qrcancel")
+            return 120
+
+        self.panel.bot.send_login_qr.side_effect = send_image
+        _, done = await self.panel._take_phone(self.message("+12025550123"), qr=True)
+        self.assertTrue(done)
+        self.assertEqual(await self.store.accounts(), [])
+        self.client.send_code_request.assert_not_awaited()
+        scan.set()
+        await asyncio.gather(*self.panel._qr_tasks)
+        account, = await self.store.accounts()
+        self.assertEqual((account["phone"], account["user_id"]), ("+12025550123", 42))
+        self.manager.start.assert_awaited_once()
+        self.panel.bot.delete_message.assert_awaited_once_with(10, 120)
+
+    async def test_qr_scanned_with_other_number_does_not_add_account(self):
+        self.prepare_qr_login(phone="12025550124")
+        flow, _ = await self.manager.login_qr_start(10, "+12025550123")
+        with self.assertRaises(herald.LoginError):
+            await self.manager.login_qr_complete(10, flow)
+        self.client.log_out.assert_awaited_once()
+        self.assertFalse(await self.store.accounts())
+        self.assertNotIn(10, self.manager.logins)
+
+    async def test_qr_expiry_discards_session_and_removes_image(self):
+        qr = self.prepare_qr_login()
+        qr.wait.side_effect = TimeoutError
+        await self.panel._send_login_qr(10, 10, "12025550123")
+        await asyncio.gather(*self.panel._qr_tasks)
+        self.assertNotIn(10, self.manager.logins)
+        self.assertFalse(await self.store.accounts())
+        self.panel.bot.delete_message.assert_awaited_once_with(10, 120)
+        self.assertIn("مهلت اسکن", self.panel.bot.send_message.await_args.args[1])
+
+    async def test_qr_two_factor_uses_private_password_prompt_then_registers(self):
+        qr = self.prepare_qr_login()
+        qr.wait.side_effect = SessionPasswordNeededError(None)
+        self.panel.bot.send_message.return_value = SimpleNamespace(message_id=300)
+        await self.panel._send_login_qr(10, 10, "12025550123")
+        await asyncio.gather(*self.panel._qr_tasks)
+        self.assertEqual(self.panel._waiting[(10, 10)][0], "acc_pass")
+        self.assertFalse(await self.store.accounts())
+        _, done = await self.panel._take_password(self.message("test password"))
+        self.assertTrue(done)
+        self.client.sign_in.assert_awaited_once_with(password="test password")
+        self.assertEqual(len(await self.store.accounts()), 1)
 
 
 if __name__ == "__main__":
