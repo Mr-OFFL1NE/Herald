@@ -345,6 +345,13 @@ SELL_SHARE_RE = _rx(
 )
 CONTACT_COMMAND_RE = _rx(r"(?:پیام|سفارش)\s+(?:بده|بدین|بدید|بدن|بفرست|بفرستین|بفرستید)\b")
 MESSAGE_URL_RE = _rx(r"(?:[a-z][a-z0-9+.-]*://|(?<!\w)(?:t\.me|telegram\.me)/)\S+")
+PRIVATE_REPLY_REQUEST_RE = _rx(
+    r"^(?:لطفا\s+)?(?:(?:قیمت(?:ش)?|لینک(?:ش)?|مشخصات|جزئیات)(?:\s+(?:رو|را))?\s+)?"
+    r"(?:تو\s+|در\s+)?(?:پی\s?وی|خصوصی|دایرکت)\s+"
+    r"(?:بیا(?:ین|یید)?|(?:پیام\s+)?بده|(?:پیام\s+)?بد(?:ین|ید|هید)|(?:برام\s+)?بفرست(?:ین|ید)?)"
+    r"(?:\s+لطفا)?[.!? ]*$",
+    r"^(?:please\s+)?(?:dm|pm|message)\s+me(?:\s+please)?[.!? ]*$",
+)
 REPLY_REQUEST_RE = _rx(r"^(?:قیمت(?:ش|تون)?|هزینه|چند|چنده|موجود(?:ه)?|لینک(?:ش)?|تست|دارید|دارین|price|how much)[ ?!.]*$")
 
 LEAD_TOPIC_CATEGORIES = {
@@ -886,6 +893,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("accounts", "speed_pct", "INTEGER DEFAULT 100"),
     ("accounts", "health_level", "INTEGER DEFAULT 0"),
     ("accounts", "send_blocked_until", "REAL DEFAULT 0"),
+    ("account_events", "restriction_until", "TEXT"),
     # every ad has a with-link version (body) and optionally a no-link one
     ("ad_texts", "body_nolink", "TEXT"),
     ("ad_texts", "sent_nolink", "INTEGER DEFAULT 0"),
@@ -902,6 +910,9 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("post_log", "deleted", "INTEGER"),
     # cannot write: wait (temporary) or give a second chance before leaving
     ("groups", "muted_until", "TEXT"),
+    ("groups", "confirmed_mute_started_at", "TEXT"),
+    ("groups", "confirmed_mute_until", "TEXT"),
+    ("groups", "confirmed_mute_kind", "TEXT"),
     ("groups", "write_strikes", "INTEGER DEFAULT 0"),
     ("groups", "no_voice", "INTEGER DEFAULT 0"),
     # low-activity clean-up: never touch (keep) / scheduled to leave (prune_at)
@@ -1270,19 +1281,43 @@ class Store:
 
     async def upsert_group(
         self, chat_id: int, title: str | None, username: str | None, members: int,
-        account_id: int = 1,
+        account_id: int = 1, *, new_membership: bool = False, member_since: datetime | None = None,
     ) -> None:
-        # enabled/left_reason are reset too: a group we rejoin must be posted
-        # to again (before, a rejoined group stayed disabled forever).
-        await self.ex(
-            "INSERT INTO groups(chat_id,title,username,members,joined_at,account_id) "
-            "VALUES(?,?,?,?,?,?) "
-            "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, "
-            "username=excluded.username, members=excluded.members, left_at=NULL, "
-            "left_reason=NULL, enabled=1, account_id=excluded.account_id "
-            "WHERE COALESCE(groups.blocked,0)=0",
-            (chat_id, title, username, members, utcnow(), account_id),
-        )
+        now = utcnow()
+        observed_join = member_since.astimezone(timezone.utc).isoformat(timespec="seconds") if member_since else None
+        with self._lock, self._conn:
+            previous = self._conn.execute(
+                "SELECT joined_at, account_id, left_at, blocked FROM groups WHERE chat_id=?", (chat_id,),
+            ).fetchone()
+            if previous is not None and previous["blocked"]:
+                return
+            recorded_join = previous["joined_at"] if previous is not None else None
+            try:
+                if recorded_join:
+                    joined = datetime.fromisoformat(recorded_join)
+                    joined = joined if joined.tzinfo else joined.replace(tzinfo=timezone.utc)
+                    recorded_join = joined.astimezone(timezone.utc).isoformat(timespec="seconds")
+            except ValueError:
+                recorded_join = None
+            newer_membership = observed_join and recorded_join and observed_join > recorded_join
+            rejoined = previous is not None and (
+                new_membership or newer_membership or previous["left_at"] is not None or previous["account_id"] != account_id
+            )
+            if rejoined:
+                recorded_join = now if new_membership else observed_join or now
+            self._conn.execute(
+                "INSERT INTO groups(chat_id,title,username,members,joined_at,account_id) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, username=excluded.username, "
+                "members=excluded.members, joined_at=excluded.joined_at, left_at=NULL, "
+                "left_reason=NULL, enabled=1, account_id=excluded.account_id",
+                (chat_id, title, username, members, recorded_join or observed_join or now, account_id),
+            )
+            if rejoined:
+                self._conn.execute(
+                    "UPDATE groups SET muted_until=NULL, confirmed_mute_started_at=NULL, "
+                    "confirmed_mute_until=NULL, confirmed_mute_kind=NULL, prune_at=NULL, prune_reason=NULL "
+                    "WHERE chat_id=?", (chat_id,),
+                )
 
     async def active_groups(self, account_id: int | None = None) -> list[sqlite3.Row]:
         if account_id is None:
@@ -1344,11 +1379,87 @@ class Store:
         )
         return bool(cur.rowcount)
 
-    async def clear_permanent_mute(self, chat_id: int, account_id: int) -> None:
-        await self.ex(
-            "UPDATE groups SET muted_until=NULL WHERE chat_id=? AND account_id=? AND muted_until=?",
-            (chat_id, account_id, PERMANENT_MUTE.isoformat(timespec="seconds")),
+    async def record_confirmed_mute(self, chat_id: int, account_id: int, until: datetime, kind: str) -> bool:
+        """Track an uninterrupted, verified write restriction separately from precautionary holds."""
+        now = utcnow()
+        until_iso = until.isoformat(timespec="seconds")
+        hold = mute_hold_until(until).isoformat(timespec="seconds")
+        with self._lock, self._conn:
+            group = self._conn.execute(
+                "SELECT muted_until, confirmed_mute_started_at, confirmed_mute_until, confirmed_mute_kind "
+                "FROM groups WHERE chat_id=? AND account_id=? AND left_at IS NULL", (chat_id, account_id),
+            ).fetchone()
+            if group is None or until_iso <= now:
+                return False
+            previous_until = group["confirmed_mute_until"]
+            previous_hold = group["muted_until"]
+            if previous_until == until_iso and group["confirmed_mute_kind"] == kind:
+                return False
+            started = group["confirmed_mute_started_at"] if previous_until and previous_until > now else now
+            if previous_until and previous_hold == mute_hold_until(datetime.fromisoformat(previous_until)).isoformat(timespec="seconds"):
+                updated_hold = hold
+            else:
+                updated_hold = max(hold, previous_hold or "")
+            self._conn.execute(
+                "UPDATE groups SET muted_until=?, confirmed_mute_started_at=?, confirmed_mute_until=?, "
+                "confirmed_mute_kind=? WHERE chat_id=? AND account_id=?",
+                (updated_hold, started or now, until_iso, kind, chat_id, account_id),
+            )
+            if kind == "everyone" and group["confirmed_mute_kind"] != "everyone":
+                self._conn.execute(
+                    "UPDATE account_events SET restriction_until=? WHERE chat_id=? AND account_id=? "
+                    "AND kind='mute' AND (restriction_until IS NULL OR restriction_until>?)",
+                    (now, chat_id, account_id, now),
+                )
+            # Existing holds that match the fresh check gain a timer without a second
+            # notification or a new account health event.
+            return previous_until is not None or previous_hold != hold
+
+    async def groups_for_mute_review(self, account_id: int) -> list[sqlite3.Row]:
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat(timespec="seconds")
+        deadline = (now - MUTE_EXIT_AGE).isoformat(timespec="seconds")
+        return await self.q(
+            "SELECT * FROM groups WHERE account_id=? AND enabled=1 AND left_at IS NULL AND muted_until>? "
+            "AND (confirmed_mute_started_at IS NULL OR "
+            "(confirmed_mute_started_at<=? AND confirmed_mute_until>?)) "
+            "ORDER BY confirmed_mute_started_at IS NULL, confirmed_mute_started_at LIMIT 12",
+            (account_id, now_iso, deadline, now_iso),
         )
+
+    async def clear_confirmed_mute(self, chat_id: int, account_id: int, expected_until: str,
+                                   expected_confirmed: str | None = None) -> bool:
+        """Expire mute evidence after a fresh permission check, preserving independent group holds."""
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat(timespec="seconds")
+        with self._lock, self._conn:
+            group = self._conn.execute(
+                "SELECT 1 FROM groups WHERE chat_id=? AND account_id=? AND left_at IS NULL "
+                "AND muted_until=? AND confirmed_mute_until IS ?",
+                (chat_id, account_id, expected_until, expected_confirmed),
+            ).fetchone()
+            if group is None:
+                return False
+            matches_mute = expected_confirmed and (
+                mute_hold_until(datetime.fromisoformat(expected_confirmed)).isoformat(timespec="seconds") == expected_until
+            )
+            if not matches_mute:
+                matches_mute = self._conn.execute(
+                    "SELECT 1 FROM account_events WHERE chat_id=? AND account_id=? AND kind='mute' "
+                    "AND restriction_until=? LIMIT 1", (chat_id, account_id, expected_until),
+                ).fetchone()
+            indefinite = expected_until > (now + timedelta(days=366)).isoformat(timespec="seconds")
+            self._conn.execute(
+                "UPDATE groups SET muted_until=?, confirmed_mute_started_at=NULL, confirmed_mute_until=NULL, "
+                "confirmed_mute_kind=NULL WHERE chat_id=? AND account_id=?",
+                (None if matches_mute or indefinite else expected_until, chat_id, account_id),
+            )
+            expired = self._conn.execute(
+                "UPDATE account_events SET restriction_until=? WHERE chat_id=? AND account_id=? "
+                "AND kind IN ('mute','group_mute') AND at>=? AND (restriction_until IS NULL OR restriction_until>?)",
+                (now_iso, chat_id, account_id, (now - timedelta(hours=24)).isoformat(timespec="seconds"), now_iso),
+            )
+            return bool(expected_confirmed or matches_mute or indefinite or expired.rowcount)
 
     async def log_post(self, group_id: int, text_id: int, ok: bool, error: str = "",
                        with_link: bool = True, msg_id: int | None = None) -> None:
@@ -1933,6 +2044,12 @@ class Store:
         )
         return (rows[0]["user_id"], rows[0]["account_id"] or 1) if rows else None
 
+    async def has_incoming_dm(self, account_id: int, user_id: int) -> bool:
+        rows = await self.q(
+            "SELECT 1 FROM dm_map WHERE account_id=? AND user_id=? LIMIT 1", (account_id, user_id),
+        )
+        return bool(rows)
+
     async def record_ai_dm(self, account_id: int, message_id: int, sender: Any, name: str,
                            incoming: str, *, queue_ai: bool) -> None:
         with self._lock, self._conn:
@@ -2130,23 +2247,31 @@ class Store:
         ), "joins")
         return out
 
-    async def add_event(self, account_id: int, kind: str, chat_id: int | None = None) -> None:
+    async def add_event(self, account_id: int, kind: str, chat_id: int | None = None,
+                        restriction_until: datetime | None = None) -> None:
         await self.ex(
-            "INSERT INTO account_events(account_id,kind,chat_id,at) VALUES(?,?,?,?)",
-            (account_id, kind, chat_id, utcnow()),
+            "INSERT INTO account_events(account_id,kind,chat_id,at,restriction_until) VALUES(?,?,?,?,?)",
+            (account_id, kind, chat_id, utcnow(),
+             restriction_until.isoformat(timespec="seconds") if restriction_until else None),
         )
 
     async def account_health_inputs(self, account_id: int, hours: int = 24) -> tuple[int, dict[str, int]]:
-        """(successful posts, {event kind: count}) for the last N hours."""
-        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+        """Recent health signals. Count currently active mutes once per group."""
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat(timespec="seconds")
+        since = (now - timedelta(hours=hours)).isoformat(timespec="seconds")
         posts = await self.q(
             "SELECT COUNT(*) c FROM post_log p JOIN groups g ON g.chat_id=p.group_id "
             "WHERE p.ok=1 AND p.sent_at>=? AND COALESCE(g.account_id,1)=?",
             (since, account_id),
         )
         events = await self.q(
-            "SELECT kind, COUNT(*) c FROM account_events WHERE account_id=? AND at>=? GROUP BY kind",
-            (account_id, since),
+            "SELECT e.kind, CASE WHEN e.kind='mute' THEN COUNT(DISTINCT e.chat_id) ELSE COUNT(*) END c "
+            "FROM account_events e LEFT JOIN groups g ON e.chat_id=g.chat_id "
+            "WHERE e.account_id=? AND e.at>=? AND (e.kind<>'mute' OR (g.account_id=e.account_id "
+            "AND g.left_at IS NULL AND g.muted_until>? AND COALESCE(e.restriction_until,g.muted_until)>?)) "
+            "GROUP BY e.kind",
+            (account_id, since, now_iso, now_iso),
         )
         return (posts[0]["c"] if posts else 0), {r["kind"]: r["c"] for r in events}
 
@@ -2389,6 +2514,27 @@ def full_chat_id(chat: Any) -> int:
     return cid
 
 
+AD_MEMBERSHIP_MIN_AGE = timedelta(hours=12)
+MUTE_EXIT_AGE = timedelta(days=2)
+MUTE_EXIT_REASON = "سکوت تأییدشده برای دو روز"
+
+
+def channel_member_since(chat: Any) -> datetime | None:
+    # Channel.date is the membership date for a current member of a supergroup.
+    if isinstance(chat, Channel) and not chat.left and not chat.min and isinstance(chat.date, datetime):
+        return chat.date if chat.date.tzinfo else chat.date.replace(tzinfo=timezone.utc)
+    return None
+
+
+def ad_eligible_from(group: Any) -> datetime | None:
+    try:
+        joined = datetime.fromisoformat(group["joined_at"] or "")
+    except (TypeError, ValueError):
+        return None
+    joined = joined if joined.tzinfo else joined.replace(tzinfo=timezone.utc)
+    return joined + AD_MEMBERSHIP_MIN_AGE
+
+
 async def pick_group(
     store: Store, cfg: Config, st: "Settings", account_id: int | None = None,
     allow_nolink: bool = True,
@@ -2410,6 +2556,9 @@ async def pick_group(
     now_iso = now.isoformat(timespec="seconds")
     for g in groups:
         if g["cooperation_only"]:
+            continue
+        eligible_from = ad_eligible_from(g)
+        if eligible_from is None or eligible_from > now:
             continue
         if g["muted_until"] and g["muted_until"] > now_iso:
             continue  # restricted for now; tried again when it ends
@@ -2561,6 +2710,12 @@ async def pace_factor(store: Store, cfg: Config, st: "Settings") -> tuple[float,
 # A group that closed only voice messages: send the text, keep the group.
 VOICE_BLOCKED = {"ChatSendVoicesForbiddenError", "ChatSendMediaForbiddenError", "VoiceMessagesForbiddenError"}
 PERMANENT_MUTE = datetime.max.replace(tzinfo=timezone.utc)
+ACCOUNT_REPLY_PAUSED = "ارسال پاسخ از این اکانت متوقف است."
+PRIVATE_REPLY_PERMISSION_REQUIRED = "برای پاسخ در پیوی، کاربر باید خودش درخواست بدهد یا قبلاً به همین اکانت پیام داده باشد."
+
+
+def mute_hold_until(until: datetime) -> datetime:
+    return until if until == PERMANENT_MUTE else until + timedelta(minutes=2)
 
 # What a removal costs in the health score. A flood wait is a softer warning,
 # PeerFlood (Telegram flagged the account for spam) a harder one.
@@ -2615,11 +2770,16 @@ def compute_speed(account: Any, posts: int, events: dict[str, int], st: "Setting
         except ValueError:
             pass
 
-    sp.removals = sum(EVENT_WEIGHT.get(k, 0) * n for k, n in events.items())
+    # Group permissions can change while ads are paused. Without a post sample,
+    # a group mute alone should not change account-wide pacing.
+    group_mutes = events.get("mute", 0) if posts else 0
+    sp.removals = EVENT_WEIGHT["mute"] * group_mutes + sum(
+        EVENT_WEIGHT.get(k, 0) * n for k, n in events.items() if k != "mute"
+    )
     # at least 40 posts in the denominator: 1 kick out of 2 posts is not "50%"
     sp.rate = 100 * sp.removals / max(posts, 40)
     share = sp.rate / max(1, st.get("kick_limit"))
-    if events.get("kick") or events.get("mute"):
+    if events.get("kick") or group_mutes:
         share = max(share, HEALTH_LEVELS[0][0])
     for i, (limit, factor, _) in enumerate(HEALTH_LEVELS):
         if share < limit:
@@ -2817,9 +2977,10 @@ class Poster:
         self._cooperation_only: set[int] = set()
         self._cooperation_join_pending = False
 
-    async def _event(self, kind: str, chat_id: int | None = None) -> None:
-        """Something that hurts the account. Recorded, and the brake reacts at once."""
-        await self.store.add_event(self.account_id, kind, chat_id)
+    async def _event(self, kind: str, chat_id: int | None = None,
+                     restriction_until: datetime | None = None) -> None:
+        """Record a confirmed restriction and recompute account health."""
+        await self.store.add_event(self.account_id, kind, chat_id, restriction_until)
         if chat_id is not None and kind in ("kick", "mute"):
             await self.store.blame_last_post(chat_id)  # shows up in the text's numbers
         if self.on_event:
@@ -2867,7 +3028,7 @@ class Poster:
                 getattr(e, "title", None),
                 getattr(e, "username", None),
                 int(getattr(e, "participants_count", 0) or 0),
-                account_id=self.account_id,
+                account_id=self.account_id, member_since=channel_member_since(e),
             )
             seen.add(chat_id)
             if isinstance(e, Channel) and not e.min:
@@ -2949,41 +3110,56 @@ class Poster:
 
     async def _on_channel_update(self, update: Any) -> None:
         chat_id = tg_utils.get_peer_id(tl_types.PeerChannel(update.channel_id))
-        if chat_id not in self._watched:
-            return
+        entity = getattr(update, "_entities", {}).get(chat_id)
         if isinstance(update, tl_types.UpdateChannelParticipant):
-            if update.user_id != self.me_id or update.actor_id == self.me_id:
+            if update.user_id != self.me_id:
                 return
             participant = update.new_participant
             if participant is None or isinstance(participant, tl_types.ChannelParticipantLeft):
-                await self._group_kicked(chat_id)
-            else:
+                if chat_id in self._watched:
+                    if update.actor_id == self.me_id:
+                        await self.store.mark_left(chat_id, "اکانت از گروه خارج شد")
+                        await self.refresh()
+                    else:
+                        await self._group_kicked(chat_id)
+                return
+            old = update.prev_participant
+            rejoined = isinstance(old, tl_types.ChannelParticipantLeft) or bool(getattr(old, "left", False))
+            if rejoined or chat_id not in self._watched:
+                if getattr(participant, "left", False):
+                    return
+                chat = entity if isinstance(entity, Channel) and not entity.min else await self.client.get_entity(chat_id)
+                await self._register_chat(chat, new_membership=rejoined)
+            if chat_id in self._watched:
                 await self._apply_group_rights(
                     chat_id, getattr(participant, "banned_rights", None),
                     left=bool(getattr(participant, "left", False)),
                 )
             return
+        if chat_id not in self._watched:
+            return
         # Telethon attaches the channel entity bundled with UpdateChannel.
-        # Use that snapshot so a permissions update needs no extra API call.
-        entity = getattr(update, "_entities", {}).get(chat_id)
         if isinstance(entity, tl_types.ChannelForbidden):
             await self._group_kicked(chat_id)
         elif isinstance(entity, Channel) and not entity.min:
             await self._apply_group_rights(chat_id, entity.banned_rights, left=bool(entity.left))
 
     async def _apply_group_rights(self, chat_id: int, rights: Any, left: bool = False) -> None:
+        now = datetime.now(timezone.utc)
+        until = self._mute_expiry(rights)
+        if until is not None and until <= now:
+            rights = None
         if left or getattr(rights, "view_messages", False):
             await self._group_kicked(chat_id)
         elif getattr(rights, "send_messages", False) or getattr(rights, "send_plain", False):
-            until = self._mute_expiry(rights)
-            if until is None:
-                await self._group_muted(chat_id, PERMANENT_MUTE)
-            elif until > datetime.now(timezone.utc):
-                await self._group_muted(chat_id, until + timedelta(minutes=2))
+            await self._group_muted(chat_id, PERMANENT_MUTE if until is None else until)
         else:
             group = await self.store.group(chat_id)
-            if group and group["muted_until"] == PERMANENT_MUTE.isoformat(timespec="seconds"):
-                await self.store.clear_permanent_mute(chat_id, self.account_id)
+            held_until = group["muted_until"] if group else None
+            if held_until and held_until > now.isoformat(timespec="seconds"):
+                permission, _ = await self._write_block(chat_id)
+                if permission == "open":
+                    await self._clear_group_mute(group)
 
     @staticmethod
     def _mute_expiry(rights: Any) -> datetime | None:
@@ -3006,12 +3182,65 @@ class Poster:
         group = await self.store.group(chat_id)
         await self._say(f"🚪 «{group['title'] or chat_id}» — {reason}؛ ارسال به این گروه متوقف شد.")
 
-    async def _group_muted(self, chat_id: int, until: datetime) -> None:
-        if not await self.store.defer_group(chat_id, self.account_id, until):
+    async def _clear_group_mute(self, group: Any) -> None:
+        if group["muted_until"] and await self.store.clear_confirmed_mute(
+            group["chat_id"], self.account_id, group["muted_until"], group["confirmed_mute_until"],
+        ):
+            await self._event("unmute", group["chat_id"])
+
+    async def _group_muted(self, chat_id: int, until: datetime, kind: str = "personal") -> None:
+        if not await self.store.record_confirmed_mute(chat_id, self.account_id, until, kind):
             return
-        await self._event("mute", chat_id)
+        await self._event("mute" if kind == "personal" else "group_mute", chat_id, restriction_until=until)
         group = await self.store.group(chat_id)
-        await self._say(f"🔇 دسترسی ارسال در «{group['title'] or chat_id}» محدود شد؛ ارسال متوقف شد.")
+        title = group["title"] or chat_id
+        if until - datetime.now(timezone.utc) <= timedelta(days=366):
+            local_until = until + timedelta(hours=self.cfg.tz_offset)
+            expiry = local_until.strftime("%Y-%m-%d %H:%M")
+            await self._say(f"🔇 ارسال این اکانت در «{title}» تا {expiry} به وقت هرالد متوقف است.")
+        else:
+            await self._say(f"🔇 ارسال در «{title}» محدود است. اگر سکوت دو روز ادامه داشته باشد دوباره بررسی می‌شود.")
+
+    async def review_muted_groups(self) -> None:
+        if not self.enabled or self.account_send_guard():
+            return
+        for group in await self.store.groups_for_mute_review(self.account_id):
+            if self.account_send_guard():
+                return
+            chat_id = group["chat_id"]
+            permission, until = await self._write_block(chat_id)
+            latest = await self.store.group(chat_id)
+            if (latest is None or latest["left_at"] or latest["account_id"] != self.account_id
+                    or any(latest[field] != group[field] for field in (
+                        "muted_until", "confirmed_mute_started_at", "confirmed_mute_until", "confirmed_mute_kind",
+                    ))):
+                continue
+            if permission == "open":
+                await self._clear_group_mute(group)
+                continue
+            if permission == "kick":
+                await self._group_kicked(chat_id, "عضویت یا دسترسی به گروه از دست رفت")
+                continue
+            if permission not in ("perm", "temp", "everyone"):
+                continue
+            until = until or PERMANENT_MUTE
+            await self._group_muted(chat_id, until, "everyone" if permission == "everyone" else "personal")
+            current = await self.store.group(chat_id)
+            now = datetime.now(timezone.utc)
+            if (current and current["account_id"] == self.account_id and current["left_at"] is None
+                    and current["confirmed_mute_started_at"]
+                    and current["confirmed_mute_started_at"] <= (now - MUTE_EXIT_AGE).isoformat(timespec="seconds")
+                    and current["confirmed_mute_until"] == until.isoformat(timespec="seconds")
+                    and until > now and self.st.get("auto_leave") and not self.account_send_guard()):
+                await self.leave(chat_id, MUTE_EXIT_REASON, blocked=True, require_confirmation=True)
+
+    async def mute_review_loop(self) -> None:
+        while True:
+            try:
+                await self.review_muted_groups()
+            except Exception:
+                log.exception("group mute review failed for account %s", self.account_id)
+            await asyncio.sleep(300)
 
     async def _on_service(self, msg: Any) -> None:
         """We were added to / joined / removed from a group."""
@@ -3026,11 +3255,14 @@ class Poster:
         )
         if joined:
             try:
-                await self._register_chat(await self.client.get_entity(chat_id))
+                await self._register_chat(await self.client.get_entity(chat_id), new_membership=True)
             except Exception:
                 log.debug("could not register new group", exc_info=True)
-        elif name == "MessageActionChatDeleteUser" and action.user_id == me and msg.sender_id != me:
-            if chat_id in self._watched:  # kicked
+        elif name == "MessageActionChatDeleteUser" and action.user_id == me and chat_id in self._watched:
+            if msg.sender_id == me:
+                await self.store.mark_left(chat_id, "اکانت از گروه خارج شد")
+                await self.refresh()
+            else:
                 await self._group_kicked(chat_id)
 
     async def on_new_chat(self, event) -> None:
@@ -3041,7 +3273,7 @@ class Poster:
             return
         await self._register_chat(chat)
 
-    async def _register_chat(self, chat: Any) -> None:
+    async def _register_chat(self, chat: Any, *, new_membership: bool = False) -> None:
         """Register a group the moment we are added, instead of waiting for
         someone to run sync by hand."""
         if not isinstance(chat, (Channel, Chat)):
@@ -3049,18 +3281,18 @@ class Poster:
         if isinstance(chat, Channel) and getattr(chat, "broadcast", False):
             return
         chat_id = full_chat_id(chat)
-        if chat_id in self._watched or not await self.may_own(chat_id):
+        if (chat_id in self._watched and not new_membership) or not await self.may_own(chat_id):
             return
         if not await self._check_cooperation_requests():
             return
-        if chat_id in self._watched:
+        if chat_id in self._watched and not new_membership:
             return
         await self.store.upsert_group(
             chat_id,
             getattr(chat, "title", None),
             getattr(chat, "username", None),
             int(getattr(chat, "participants_count", 0) or 0),
-            account_id=self.account_id,
+            account_id=self.account_id, new_membership=new_membership, member_since=channel_member_since(chat),
         )
         await self.refresh()
         log.info("new group registered: %s", getattr(chat, "title", chat_id))
@@ -3276,7 +3508,11 @@ class Poster:
             return "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
         return ""
 
-    async def group_send_guard(self, chat_id: int, *, cooperation: bool = False) -> str:
+    def reply_send_guard(self) -> str:
+        return ACCOUNT_REPLY_PAUSED if not self.enabled else self.account_send_guard()
+
+    async def group_send_guard(self, chat_id: int, *, cooperation: bool = False,
+                               advertisement: bool = False) -> str:
         group = await self.store.group(chat_id)
         if (group is None or group["account_id"] != self.account_id or not group["enabled"]
                 or group["blocked"] or group["left_at"]):
@@ -3285,6 +3521,10 @@ class Poster:
             return "ارسال عادی به گروه همکاری متوقف است."
         if group["muted_until"] and group["muted_until"] > utcnow():
             return "دسترسی ارسال در این گروه بسته است."
+        if advertisement:
+            eligible_from = ad_eligible_from(group)
+            if eligible_from is None or eligible_from > datetime.now(timezone.utc):
+                return "ارسال تبلیغ پس از گذشت ۱۲ ساعت از عضویت در گروه ممکن است."
         return self.account_send_guard()
 
     async def post_once(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool = True) -> tuple[bool, str]:
@@ -3302,7 +3542,7 @@ class Poster:
 
     async def _post_ad(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool) -> tuple[bool, str]:
         chat_id = group["chat_id"]
-        if error := await self.group_send_guard(chat_id):
+        if error := await self.group_send_guard(chat_id, advertisement=True):
             return False, error
         group = await self.store.group(chat_id) or group
         limit = group["daily_limit"] or self.st.get("posts_per_group")
@@ -3319,6 +3559,8 @@ class Poster:
         try:
             sent, link_used = None, False
             if voice:
+                if error := await self.group_send_guard(chat_id, advertisement=True):
+                    return False, error
                 try:
                     sent = await self.client.send_file(chat_id, str(voice), voice_note=True)
                 except Exception as e:  # noqa: BLE001
@@ -3327,7 +3569,7 @@ class Poster:
                     # only voice is closed here: remember it and send the text instead
                     await self.store.set_group_fields(chat_id, no_voice=1)
             if sent is None:
-                if error := await self.group_send_guard(chat_id):
+                if error := await self.group_send_guard(chat_id, advertisement=True):
                     return False, error
                 with_link = with_link and bool(self.st.get("ad_links"))
                 body = text["body"] if with_link else nolink_body(text)
@@ -3422,19 +3664,26 @@ class Poster:
             return "kick", None
         except Exception:
             return "unknown", None
+        if isinstance(entity, (tl_types.ChannelForbidden, tl_types.ChatForbidden)):
+            return "kick", None
+        if not isinstance(entity, (Channel, Chat)) or getattr(entity, "min", False):
+            return "unknown", None
+        now = datetime.now(timezone.utc)
         everyone = getattr(entity, "default_banned_rights", None)
         mine = getattr(entity, "banned_rights", None)
+        mine_until = self._mute_expiry(mine)
+        if mine_until is not None and mine_until <= now:
+            mine = None
         if getattr(entity, "left", False) or getattr(mine, "view_messages", False):
             return "kick", None
         if getattr(mine, "send_messages", False) or getattr(mine, "send_plain", False):
-            until = self._mute_expiry(mine)
-            if until is None:
-                return "perm", None
-            if until > datetime.now(timezone.utc):
-                return "temp", until
-        if getattr(everyone, "send_messages", False) or getattr(everyone, "send_plain", False):
-            return "everyone", None
-        return "unknown", None
+            return ("perm", None) if mine_until is None else ("temp", mine_until)
+        default_until = self._mute_expiry(everyone)
+        if (default_until is None or default_until > now) and not (
+            getattr(entity, "creator", False) or getattr(entity, "admin_rights", None)
+        ) and (getattr(everyone, "send_messages", False) or getattr(everyone, "send_plain", False)):
+            return "everyone", default_until
+        return "open", None
 
     async def _cannot_write(self, chat_id: int) -> str:
         """Pause sends immediately while checking the group's restriction."""
@@ -3446,13 +3695,18 @@ class Poster:
             await self._group_kicked(chat_id)
             return "عضویت یا دسترسی به گروه از دست رفت"
         if kind == "temp":
-            await self._group_muted(chat_id, until + timedelta(minutes=2))
+            await self._group_muted(chat_id, until)
             return "دسترسی ارسال در این گروه موقتاً بسته است."
         if kind == "everyone":
-            await self.leave(chat_id, "فقط ادمین‌ها می‌توانند بنویسند", blocked=True)
-            return "فقط ادمین‌ها می‌نویسند"
-        await self._group_muted(chat_id, PERMANENT_MUTE if kind == "perm" else now + timedelta(hours=24))
-        return "دسترسی ارسال در این گروه بسته است."
+            await self._group_muted(chat_id, until or PERMANENT_MUTE, "everyone")
+            return "فقط ادمین‌ها می‌نویسند. ارسال به گروه فعلاً متوقف است."
+        if kind == "perm":
+            await self._group_muted(chat_id, PERMANENT_MUTE)
+            return "دسترسی ارسال در این گروه بسته است."
+        # Keep the existing group hold while permission is unknown, without
+        # recording a confirmed restriction or penalizing the account.
+        await self.store.defer_group(chat_id, self.account_id, now + timedelta(hours=24))
+        return "مجوز ارسال در این گروه تأیید نشد. ارسال به گروه فعلاً متوقف است."
 
     CHECK_AFTER = 90  # seconds; anti-link bots delete within a few seconds
 
@@ -3514,13 +3768,21 @@ class Poster:
                 log.debug("could not read group history", exc_info=True)
         await self.store.set_link_status(chat_id, verdict, note)
 
-    async def leave(self, chat_id: int, reason: str, blocked: bool = False, quiet: bool = False) -> None:
-        await self.store.mark_left(chat_id, reason, blocked=blocked)
-        await self.refresh()
+    async def leave(self, chat_id: int, reason: str, blocked: bool = False, quiet: bool = False,
+                    *, require_confirmation: bool = False) -> None:
+        if not require_confirmation:
+            await self.store.mark_left(chat_id, reason, blocked=blocked)
+            await self.refresh()
         try:
             await self.client.delete_dialog(chat_id)
-        except Exception:
+        except Exception as exc:
             log.debug("leave failed", exc_info=True)
+            if require_confirmation:
+                await self._account_send_error(exc)
+                return
+        if require_confirmation:
+            await self.store.mark_left(chat_id, reason, blocked=blocked)
+            await self.refresh()
         await self.store.bump_stat("left_groups")
         if quiet:
             return
@@ -3594,6 +3856,18 @@ class Poster:
     async def next_gap(self) -> int:
         lo, hi = await self.gap_range()
         return random.randint(lo, hi)
+
+    async def restore_post_gap(self) -> None:
+        """After reconnecting, keep the current minimum pacing from the last successful post."""
+        gap, _ = await self.gap_range()
+        now = datetime.now(timezone.utc)
+        interval = timedelta(seconds=gap + 1)  # stored timestamps have second precision
+        last = await self.store.last_account_post_since(self.account_id, now - interval)
+        if last is not None:
+            remaining = (last + interval - now).total_seconds()
+            if remaining > 0:
+                self._next_post_at = max(self._next_post_at, time.monotonic() + remaining)
+                log.info("restored account %s post cooldown (%.0f seconds)", self.account_id, remaining)
 
     async def _join_conflict(self, chat_id: int) -> tuple[str, str] | None:
         """(queue status, message) if this account must not be in the group."""
@@ -3805,7 +4079,7 @@ class Poster:
                 getattr(full, "title", None),
                 getattr(full, "username", None),
                 int(getattr(full, "participants_count", 0) or 0),
-                account_id=acc,
+                account_id=acc, new_membership=not already_member, member_since=channel_member_since(full),
             )
             await self.store.set_vpn_approved(joined_chat_id, True)
         except Exception:
@@ -3862,7 +4136,7 @@ class Poster:
     async def _dead_reason(self, g: Any, observed: int, counts: dict[int, int], leads: set[int],
                            days: int, confirm: bool) -> str | None:
         """Why this group is not worth its slot, or None."""
-        if g["keep"] or g["chat_id"] in leads:
+        if g["keep"] or g["chat_id"] in leads or (g["muted_until"] and g["muted_until"] > utcnow()):
             return None
         joined = g["joined_at"]
         if joined:
@@ -3928,6 +4202,9 @@ class Poster:
                 continue
             if done_today >= self.PRUNE_PER_DAY:
                 break
+            latest = await self.store.group(g["chat_id"])
+            if not latest or latest["left_at"] or (latest["muted_until"] and latest["muted_until"] > utcnow()):
+                continue
             await self.leave(g["chat_id"], f"کم‌فعالیت: {reason}", quiet=True)
             await self.store.bump_stat(stat_key)
             done_today += 1
@@ -4125,6 +4402,7 @@ class Accounts:
         poster.on_event = self.refresh_speed
         poster.me_id = me.id
         await self.refresh_speed(account_id, notify=False)
+        await poster.restore_post_gap()
 
         async def on_private(user_id: int, text: str, message_id: int) -> None:
             if not self.on_dm:
@@ -4155,6 +4433,7 @@ class Accounts:
         account_id = poster.account_id
         posting = asyncio.create_task(poster.posting_loop())
         pruning = asyncio.create_task(poster.prune_loop())
+        mute_review = asyncio.create_task(poster.mute_review_loop())
         reason = ""
         try:
             await poster.client.run_until_disconnected()
@@ -4166,6 +4445,7 @@ class Accounts:
         finally:
             posting.cancel()
             pruning.cancel()
+            mute_review.cancel()
             for t in list(poster._checks):
                 t.cancel()
             poster.online = False
@@ -4206,14 +4486,15 @@ class Accounts:
         sp = compute_speed(row, posts, events, self.st)
         before = poster.speed
         poster.set_speed(sp)
-        if not notify:
-            return sp
-        label = row["label"]
         stored = row["health_level"] or 0
         if sp.health != stored:
             await self.store.update_account(account_id, health_level=sp.health)
-            numbers = (f"{fa(sp.removals, 1 if sp.removals % 1 else 0)} اخراج/محدودیت از "
-                       f"{fa(sp.posts)} ارسال در ۲۴ ساعت گذشته")
+        if not notify:
+            return sp
+        label = row["label"]
+        if sp.health != stored:
+            numbers = (f"{fa(sp.posts)} ارسال موفق در ۲۴ ساعت گذشته، "
+                       f"امتیاز محدودیت {fa(sp.removals, 1 if sp.removals % 1 else 0)}")
             if sp.health > stored:
                 if sp.mode == "manual":
                     action = "سرعت دستی است و تغییرش ندادم؛ بهتر است کمش کنی."
@@ -4672,20 +4953,26 @@ class Accounts:
 
     @staticmethod
     async def _resolve_sender(client: Any, lead: Any) -> Any:
-        try:
-            return await client.get_input_entity(lead["sender_id"])
-        except Exception:
-            pass
-        if lead["sender_username"]:
+        sender_id = lead["sender_id"]
+        if not sender_id or sender_id <= 0:
+            raise LookupError("sender is not a private user")
+        for key in (sender_id, lead["sender_username"]):
+            if not key:
+                continue
             try:
-                return await client.get_input_entity(lead["sender_username"])
-            except Exception:
-                pass
-        # the group message itself carries the access needed to reach its sender
+                peer = await client.get_input_entity(key)
+                if tg_utils.get_peer_id(peer) == sender_id:
+                    return peer
+            except (FloodWaitError, PeerFloodError, UserBannedInChannelError):
+                raise
+            except Exception as exc:
+                if getattr(exc, "message", "") == "FROZEN_METHOD_INVALID":
+                    raise
+        # The group message can provide the access hash for the same user.
         msg = await client.get_messages(lead["group_id"], ids=lead["msg_id"])
-        if msg is not None and getattr(msg, "sender_id", None) == lead["sender_id"]:
+        if msg is not None and getattr(msg, "sender_id", None) == sender_id:
             peer = await msg.get_input_sender()
-            if peer is not None:
+            if peer is not None and tg_utils.get_peer_id(peer) == sender_id:
                 return peer
         raise LookupError("sender not found")
 
@@ -4698,21 +4985,24 @@ class Accounts:
         poster = self.poster(lead["account_id"])
         if poster is None or not poster.online:
             return "اکانتی که این پیام را دیده الان وصل نیست."
-        if error := poster.account_send_guard():
+        if error := poster.reply_send_guard():
             return error
         client = poster.client
         format_args = {"parse_mode": None} if plain or mode != "p" else {}
         try:
             if mode == "p":
+                requested = PRIVATE_REPLY_REQUEST_RE.fullmatch(normalize_lead_text(lead["body"] or ""))
+                if not requested and not await self.store.has_incoming_dm(poster.account_id, lead["sender_id"]):
+                    return PRIVATE_REPLY_PERMISSION_REQUIRED
                 peer = await self._resolve_sender(client, lead)
-                if error := poster.account_send_guard():
+                if error := poster.reply_send_guard():
                     return error
                 sent = await client.send_message(peer, text, link_preview=False, **format_args)
                 # if they answer, the conversation shows up in the DM bridge
                 await self.store.touch_dm(lead["sender_id"], lead["sender_username"], lead["sender_name"])
                 await self.store.bump_stat("dm_out")
             else:
-                if error := await poster.group_send_guard(lead["group_id"]):
+                if error := (await poster.group_send_guard(lead["group_id"]) or poster.reply_send_guard()):
                     return error
                 sent = await client.send_message(
                     lead["group_id"], text, reply_to=lead["msg_id"], link_preview=False, **format_args,
@@ -4734,8 +5024,10 @@ class Accounts:
         if AD_LINK_RE.search(text):
             return "جواب گروه باید بدون لینک و @آیدی باشه."
         poster = self.poster(account_id)
-        if poster is None or not poster.online or not poster.enabled:
+        if poster is None or not poster.online:
             return "اکانت این گروه به تلگرام وصل نیست."
+        if error := poster.reply_send_guard():
+            return error
         if not await self.store.active_channel_source(chat_id, account_id, kind="cooperation"):
             return "پایش این گروه متوقف شده."
         if error := await poster.group_send_guard(chat_id, cooperation=True):
@@ -4748,7 +5040,7 @@ class Accounts:
                 return "پیام یا تاپیک اصلی در دسترس نیست."
             if not await self.store.active_channel_source(chat_id, account_id, kind="cooperation"):
                 return "پایش این گروه متوقف شده."
-            if error := await poster.group_send_guard(chat_id, cooperation=True):
+            if error := (await poster.group_send_guard(chat_id, cooperation=True) or poster.reply_send_guard()):
                 return error
             topic_id = row["topic_id"]
             top = topic_id if topic_id not in (None, 1, original.id) else None
@@ -5601,6 +5893,7 @@ class LeadAIDraft:
     body: str
     expires: float
     sales_offer: herald_sales.Offer | None = None
+    mode: str = "g"
 
 
 AI_FEEDBACK_REASONS = {
@@ -5889,7 +6182,7 @@ class Control:
         if poster is None or not poster.online:
             await m.reply("❌ اکانتی که این پیام را گرفته الان وصل نیست.")
             return
-        if error := poster.account_send_guard():
+        if error := poster.reply_send_guard():
             await m.reply(error)
             return
 
@@ -6406,11 +6699,34 @@ class Control:
                 f"👤 {name}{handle} · <code>{row['sender_id']}</code> · حساب #{row['account_id']}\n"
                 f"<blockquote>{_esc(row['incoming'][:850])}</blockquote>")
 
+    async def _approved_group_reply_mode(self, account_id: int, chat_id: int, *, verify: bool = False) -> str:
+        group = await self.store.group(chat_id)
+        if not group or group["account_id"] != account_id:
+            return "g"
+        if group["left_at"]:
+            return "p" if group["left_reason"] == MUTE_EXIT_REASON else "g"
+        now = utcnow()
+        cached = group["confirmed_mute_until"]
+        if not verify:
+            return "p" if cached and cached > now else "g"
+        poster = self.mgr.poster(account_id)
+        if poster is None or not poster.online or poster.account_send_guard():
+            return "g"
+        permission, until = await poster._write_block(chat_id)
+        if permission == "open":
+            await poster._clear_group_mute(group)
+        elif permission in ("temp", "perm", "everyone"):
+            await poster._group_muted(chat_id, until or PERMANENT_MUTE,
+                                      "everyone" if permission == "everyone" else "personal")
+            return "p"
+        return "g"
+
     async def ai_review_lead(self, row: Any) -> Any:
         lead = await self.store.lead(row["peer_id"], row["message_id"])
         if lead is not None:
             return lead
-        if not (row["conversation_id"] and row["conversation_id"] != row["id"] and row["peer_id"] in self.store.vpn_ok):
+        is_follow_up = row["conversation_id"] and row["conversation_id"] != row["id"] and row["peer_id"] in self.store.vpn_ok
+        if row["scope"] != "cooperation" and not is_follow_up:
             return None
         return {"group_id": row["peer_id"], "msg_id": row["message_id"], "account_id": row["account_id"],
                 "sender_id": row["sender_id"], "sender_name": row["sender_name"],
@@ -6510,6 +6826,18 @@ class Control:
         )
         return scope, model, draft
 
+    @staticmethod
+    def ai_review_buttons(row: Any, *, sendable: bool) -> list:
+        review_id = row["id"]
+        buttons = [[_b("👎 نامناسب", f"ar:reject:{review_id}")], [_b("✍️ جواب خودم", f"ar:manual:{review_id}")]]
+        if sendable:
+            group = row["kind"] == "lead"
+            label = "✅ پاسخ در گروه" if group else "✅ تأیید و ارسال"
+            buttons[0].insert(0, _b(label, f"ar:send:{review_id}"))
+            if group:
+                buttons.insert(1, [_b("✉️ پاسخ در پیوی", f"ar:private:{review_id}")])
+        return buttons
+
     async def show_queued_ai_review(self, row: Any, draft: str, history_lines: list[str],
                                     offer: herald_sales.Offer | None, *, turn: int = 1) -> None:
         text = self.ai_review_header(row)
@@ -6521,10 +6849,9 @@ class Control:
             text += "\n<i>پیام‌های قبلی</i>\n" + _esc("\n".join(history_lines))
         text += f"\n\n<b>پیشنهاد مدل</b>\n<blockquote>{_esc(draft[:1000])}</blockquote>"
         review_id = row["id"]
-        buttons = [[_b("👎 نامناسب", f"ar:reject:{review_id}")], [_b("✍️ جواب خودم", f"ar:manual:{review_id}")]]
-        if self.ai_review_sendable(draft, offer is not None):
-            buttons[0].insert(0, _b("✅ تأیید و ارسال", f"ar:send:{review_id}"))
-        else:
+        sendable = self.ai_review_sendable(draft, offer is not None)
+        buttons = self.ai_review_buttons(row, sendable=sendable)
+        if not sendable:
             text += "\n⚠️ این متن لینک دارد یا برای ارسال بیش از حد بلند است. می‌توانی آن را رد کنی."
         if row["kind"] == "dm":
             buttons.append([_b("📜 تاریخچهٔ کامل", f"ar:history:{review_id}")])
@@ -6582,7 +6909,7 @@ class Control:
             if (not latest or latest[0].id != row["message_id"] or latest[0].out
                     or (latest[0].message or "")[:1500] != row["incoming"]):
                 return "گفتگو تغییر کرده. آخرین پیام را بررسی کن."
-            if error := poster.account_send_guard():
+            if error := poster.reply_send_guard():
                 return error
             sent = await poster.client.send_message(
                 row["peer_id"], row["draft"], reply_to=row["message_id"], parse_mode=None, link_preview=False,
@@ -6674,9 +7001,9 @@ class Control:
                 if not changed.rowcount:
                     await cq.answer("پیش‌نویس تغییر کرده. آخرین کارت رو بررسی کن.", show_alert=True)
                     return
-                buttons = [[_b("👎 نامناسب", f"ar:reject:{review_id}")], [_b("✍️ جواب خودم", f"ar:manual:{review_id}")]]
-                if self.ai_review_sendable(row["draft"], bool(row["sales_topic"])):
-                    buttons[0].insert(0, _b("✅ تأیید و ارسال", f"ar:send:{review_id}"))
+                buttons = self.ai_review_buttons(
+                    row, sendable=self.ai_review_sendable(row["draft"], bool(row["sales_topic"])),
+                )
                 await cq.answer("برگشت به پیش‌نویس مدل.")
                 await self.show_ai_review_result(cq, row, "پیشنهاد مدل", buttons, answer=False)
                 return
@@ -6702,13 +7029,14 @@ class Control:
             if changed.rowcount:
                 reasons = [[_b(label, f"ar:reason:{review_id}:{key}")] for key, (label, _) in AI_FEEDBACK_REASONS.items()]
                 await self.show_ai_review_result(cq, row, "👎 رد شد و متن ذخیره شد. علت را هم می‌توانی مشخص کنی.", reasons)
-        elif (action == "send" and row["state"] == "ready" and not row["manual_body"] and self.ai_review_enabled()
+        elif (action in ("send", "private") and (action == "send" or row["kind"] == "lead")
+              and row["state"] == "ready" and not row["manual_body"] and self.ai_review_enabled()
               and self.ai_review_sendable(row["draft"], bool(row["sales_topic"]))):
-            await self.approve_ai_review(cq, row)
+            await self.approve_ai_review(cq, row, private=action == "private")
         else:
             await cq.answer("این پیشنهاد قبلاً بررسی شده، قدیمی است یا ساخت خودکار خاموش است.", show_alert=True)
 
-    async def approve_ai_review(self, cq: CallbackQuery, row: Any, manual: str = "") -> None:
+    async def approve_ai_review(self, cq: CallbackQuery, row: Any, manual: str = "", *, private: bool = False) -> None:
         sent_body = row["manual_body"] if manual else row["draft"]
         if not manual and (LeadAI.has_model_commentary(sent_body or "") or (
             row["scope"] == "cooperation" and sent_body not in cooperation_replies(row["incoming"])
@@ -6723,6 +7051,20 @@ class Control:
                 await self.store.ex("UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state='ready'", (row["id"],))
                 await cq.answer("قیمت یا شرایط تغییر کرده. این پیشنهاد دیگر قابل ارسال نیست.", show_alert=True)
                 return
+        account = await self.store.account(row["account_id"])
+        if account is not None and not account["enabled"]:
+            await cq.answer(ACCOUNT_REPLY_PAUSED, show_alert=True)
+            return
+        if row["kind"] == "lead" and not private and (
+            await self._approved_group_reply_mode(row["account_id"], row["peer_id"], verify=True) == "p"
+        ):
+            await cq.answer("ارسال در این گروه محدود است.", show_alert=True)
+            if not manual:
+                await self.show_ai_review_result(
+                    cq, row, "برای پاسخ در پیوی، فرستنده باید درخواست داده باشه یا قبلاً به همین اکانت پیام داده باشه.",
+                    self.ai_review_buttons(row, sendable=True), answer=False,
+                )
+            return
         changed = await self.store.ex(
             "UPDATE ai_reply_reviews SET state='sending',reviewer_id=? WHERE id=? AND state='ready' "
             "AND manual_input_id IS ? "
@@ -6738,14 +7080,15 @@ class Control:
             await cq.answer("این پیشنهاد قبلاً بررسی شده یا گفت‌وگو بسته است.", show_alert=True)
             return
         await cq.answer("در حال ارسال…")
-        delivery_ids = [] if row["sales_topic"] else None
+        delivery_ids = [] if row["sales_topic"] and not private else None
         uncertain = False
+        mode = "p" if private else "g"
         try:
             if row["kind"] == "dm":
                 error = await self.send_ai_review_dm(dict(row, draft=sent_body), delivery_ids)
-            elif row["scope"] == "cooperation":
+            elif row["scope"] == "cooperation" and mode == "g":
                 error = await self.mgr.send_cooperation_reply(row, sent_body)
-                if error:
+                if error and error != ACCOUNT_REPLY_PAUSED:
                     reopened = await self.store.ex(
                         "UPDATE ai_reply_reviews SET state='ready',reviewer_id=NULL WHERE id=? AND state='sending' "
                         "AND EXISTS(SELECT 1 FROM channel_sources WHERE kind='cooperation' AND status='active' "
@@ -6760,17 +7103,26 @@ class Control:
                 lead = await self.ai_review_lead(row)
                 error = await self._ai_reply_unavailable(lead) if lead is not None else "لید دیگر موجود نیست."
                 if not error:
-                    error = await self._deliver(lead, sent_body, "g", cq.from_user, None, plain=True,
+                    error = await self._deliver(lead, sent_body, mode, cq.from_user, None, plain=True,
                                                 delivery_ids=delivery_ids)
         except Exception as exc:
             log.warning("approved draft delivery failed: %s", type(exc).__name__)
             error = "نتیجهٔ ارسال مشخص نیست. قبل از ارسال دوباره، گفتگو را بررسی کن."
             uncertain = True
+        if error in (ACCOUNT_REPLY_PAUSED, PRIVATE_REPLY_PERMISSION_REQUIRED):
+            reopened = await self.store.ex(
+                "UPDATE ai_reply_reviews SET state='ready',reviewer_id=NULL WHERE id=? AND state='sending'", (row["id"],),
+            )
+            if reopened.rowcount:
+                await self.bot.send_message(self.cfg.control_chat_id, f"⚠️ {error}", reply_to=row["admin_msg_id"])
+                return
         await self.store.finish_ai_review(
             row, "uncertain" if uncertain else "failed" if error else "sent", delivery_ids[0] if delivery_ids else None,
             sent_body, manual,
         )
         status = "✅ جواب تو ارسال و ذخیره شد." if manual else "✅ تأیید، ارسال و ثبت شد."
+        if mode == "p":
+            status = "✅ پاسخ تأییدشده در پیوی فرستنده ارسال شد."
         await self.show_ai_review_result(cq, dict(row, draft=sent_body), f"⚠️ {error}" if error else status, answer=False)
 
     async def show_ai_review_result(self, cq: CallbackQuery, row: Any, status: str,
@@ -6878,14 +7230,16 @@ class Control:
             return
         gid, mid = lead["group_id"], lead["msg_id"]
         scope = "اطلاعات رسمی Raven" if sales_offer else (business["name"] if business is not None else (f"تبلیغ #{fa(text_id)}" if campaign else "اطلاعات کلی"))
+        mode = await self._approved_group_reply_mode(lead["account_id"], gid)
+        destination = "پیوی" if mode == "p" else "گروه"
         preview = await cq.message.reply(
             f"🤖 <b>پیشنهاد پاسخ</b> · <code>{_esc(model[:80])}</code>\n"
             f"<i>{_esc(scope)}</i>\n"
             f"<blockquote>{_esc(body)}</blockquote>\n"
-            "اگر متن درست است، ارسال در گروه را بزن.",
+            f"اگر متن درست است، ارسال در {destination} را بزن.",
             parse_mode=ParseMode.HTML,
             reply_markup=_kb([
-                _b("✅ ارسال در گروه", f"ld:ais:{gid}:{mid}"),
+                _b(f"✅ ارسال در {destination}", f"ld:ais:{gid}:{mid}"),
                 _b("✖️ لغو", f"ld:aic:{gid}:{mid}"),
             ]),
         )
@@ -6899,7 +7253,7 @@ class Control:
             self._ai_drafts.pop(next(iter(self._ai_drafts)))
         self._ai_drafts[(cq.message.chat.id, preview.message_id)] = LeadAIDraft(
             lead_id=(gid, mid), report_id=cq.message.message_id, owner_id=cq.from_user.id,
-            body=body, expires=now + 300, sales_offer=sales_offer,
+            body=body, expires=now + 300, sales_offer=sales_offer, mode=mode,
         )
 
     async def _finish_ai_draft(self, cq: CallbackQuery, lead: Any, *, send: bool) -> None:
@@ -6912,6 +7266,11 @@ class Control:
         if draft.owner_id != cq.from_user.id or draft.lead_id != (lead["group_id"], lead["msg_id"]):
             await cq.answer("این پیش‌نویس برای درخواست شما نیست.", show_alert=True)
             return
+        if send:
+            account = await self.store.account(lead["account_id"])
+            if account is not None and not account["enabled"]:
+                await cq.answer(ACCOUNT_REPLY_PAUSED, show_alert=True)
+                return
         if send and (error := await self._ai_reply_unavailable(lead)):
             await cq.answer(error, show_alert=True)
             return
@@ -6921,6 +7280,24 @@ class Control:
             self._ai_drafts.pop(key, None)
             await cq.answer("شرایط فروش تغییر کرده. دوباره پیشنهاد بگیر.", show_alert=True)
             return
+        mode = draft.mode
+        if send:
+            mode = await self._approved_group_reply_mode(lead["account_id"], lead["group_id"], verify=True)
+            if self._ai_drafts.get(key) is not draft:
+                await cq.answer("این پیش‌نویس قبلاً بررسی شده.", show_alert=True)
+                return
+            if mode != draft.mode:
+                draft.mode = mode
+                gid, mid = draft.lead_id
+                destination = "پیوی" if mode == "p" else "گروه"
+                await cq.answer("محل ارسال تغییر کرده. دوباره تأیید کن.", show_alert=True)
+                await self.bot.edit_message_text(
+                    f"<blockquote>{_esc(draft.body)}</blockquote>\nمحل ارسال فعلی {destination}",
+                    *key, parse_mode=ParseMode.HTML,
+                    reply_markup=_kb([_b(f"✅ ارسال در {destination}", f"ld:ais:{gid}:{mid}"),
+                                      _b("✖️ لغو", f"ld:aic:{gid}:{mid}")]),
+                )
+                return
         self._ai_drafts.pop(key)
         if not send:
             await cq.answer("لغو شد.")
@@ -6931,12 +7308,13 @@ class Control:
         try:
             await cq.answer("در حال ارسال…")
             if self.st.get("lead_ai") and revision == self._ai_settings_revision:
-                error = await self._deliver(lead, draft.body, "g", cq.from_user, None, plain=True)
+                error = await self._deliver(lead, draft.body, mode, cq.from_user, None, plain=True)
             else:
                 error = "تنظیمات هوش مصنوعی عوض شد. دوباره پیشنهاد بگیر."
         finally:
             self._ai_sending.discard(draft.lead_id)
-        status = f"❌ ارسال نشد: {error}" if error else "✅ پاسخ در گروه فرستاده شد."
+        destination = "پیوی" if mode == "p" else "گروه"
+        status = f"❌ ارسال نشد: {error}" if error else f"✅ پاسخ در {destination} فرستاده شد."
         await self.bot.edit_message_text(f"{status}\n\n{draft.body}", *key)
         if not error:
             await self._redraw_lead(key[0], draft.report_id, *draft.lead_id)
@@ -7623,14 +8001,14 @@ class Panel:
         "join_gap_min": "کمترین فاصله بین دو عضویت.",
         "join_gap_max": "بیشترین فاصله بین دو عضویت.",
         "voice_pct": "چند درصد ارسال‌ها به‌جای متن، یکی از ویس‌ها باشد.",
-        "auto_leave": "خروج از گروه‌های کوچک یا کم‌پیام؛ با ۲۴ ساعت مهلت و خبر قبلی، حداکثر ۱۰ گروه در روز برای هر اکانت.",
+        "auto_leave": "خروج از گروهی که ارسال در آن دو روز محدود مانده، پس از بررسی دوباره. گروه‌های کوچک یا کم‌پیام بعد از ۲۴ ساعت مهلت و خبر قبلی بررسی می‌شوند.",
         "min_msgs_per_day": "گروهی که کمتر از این پیام در روز داشته باشد، مرده حساب می‌شود.",
         "min_members": "گروهی که کمتر از این عضو داشته باشد، ترک می‌شود.",
         "glim": "سقف ارسال روزانه فقط برای همین گروه. با ➖ و ➕ عوضش کن.",
         "lead_cooldown_h": "از هر نفر حداکثر یک سرنخ در این بازه گزارش می‌شود. صفر یعنی بدون محدودیت.",
         "warmup_days": "اکانت تازه‌اضافه‌شده در این مدت از سرعت روز اول به‌تدریج به ۱۰۰٪ می‌رسد (ارسال و عضویت). صفر = بدون گرم‌کردن.",
         "warmup_start": "سرعت اکانت جدید در روز اول، نسبت به تنظیمات عادی.",
-        "auto_brake": "با اولین اخراج یا محدودیت گروه، سرعت اکانت در حالت خودکار کم می‌شود و با بهتر شدن وضع برمی‌گردد.",
+        "auto_brake": "در حالت خودکار، اخراج و محدودیت اکانت در امتیاز سلامت اثر دارند. محدودیت فعال گروه فقط با سابقهٔ ارسال موفق در ۲۴ ساعت اخیر شمرده می‌شود.",
         "kick_limit": "اخراج و محدودیت در هر ۱۰۰ ارسال (۲۴ ساعت اخیر). نصف این عدد = زیر نظر، بیشتر = ترمز ۷۵٪، ۵۰٪ یا ۲۵٪.",
         "link_probe": "گروهی که هنوز معلوم نیست لینک را قبول می‌کند یا نه: روشن = اول نسخه با لینک فرستاده و بعد چک می‌شود پاک شد یا نه؛ خاموش = تا معلوم شدن، بدون لینک.",
         "free_reply": "به کسی که در گروه کانفیگ یا فیلترشکن رایگان می‌خواهد، از همان اکانت روی پیامش با متن خودت جواب داده شود.",
@@ -9729,8 +10107,8 @@ class Panel:
                 lines.append("   🌱 گرم‌کردن: تمام شده")
             health_icon = ["🟢", "🟡", "🟠", "🔴"][sp.health]
             lines.append(
-                f"   🩺 سلامت: {health_icon} {sp.health_name} — {fa(sp.removals, 1 if sp.removals % 1 else 0)} اخراج/محدودیت "
-                f"از {fa(sp.posts)} ارسال در ۲۴ ساعت"
+                f"   🩺 سلامت: {health_icon} {sp.health_name} · {fa(sp.posts)} ارسال موفق در ۲۴ ساعت · "
+                f"امتیاز محدودیت {fa(sp.removals, 1 if sp.removals % 1 else 0)}"
             )
             if sp.mode == "auto" and sp.health_factor < 1:
                 lines.append(f"   🛑 ترمز خودکار: سرعت × {fa(round(sp.health_factor * 100))}٪")
