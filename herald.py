@@ -893,6 +893,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("accounts", "speed_pct", "INTEGER DEFAULT 100"),
     ("accounts", "health_level", "INTEGER DEFAULT 0"),
     ("accounts", "send_blocked_until", "REAL DEFAULT 0"),
+    ("accounts", "rest_until", "REAL NOT NULL DEFAULT 0"),
     ("account_events", "restriction_until", "TEXT"),
     # every ad has a with-link version (body) and optionally a no-link one
     ("ad_texts", "body_nolink", "TEXT"),
@@ -2248,12 +2249,31 @@ class Store:
         return out
 
     async def add_event(self, account_id: int, kind: str, chat_id: int | None = None,
-                        restriction_until: datetime | None = None) -> None:
-        await self.ex(
-            "INSERT INTO account_events(account_id,kind,chat_id,at,restriction_until) VALUES(?,?,?,?,?)",
-            (account_id, kind, chat_id, utcnow(),
-             restriction_until.isoformat(timespec="seconds") if restriction_until else None),
-        )
+                        restriction_until: datetime | None = None, *,
+                        rest_threshold: int = 0, rest_hours: int = 0) -> float:
+        """Record the event and start a rest, atomically, if this event qualifies."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO account_events(account_id,kind,chat_id,at,restriction_until) VALUES(?,?,?,?,?)",
+                (account_id, kind, chat_id, now.isoformat(),
+                 restriction_until.isoformat(timespec="seconds") if restriction_until else None),
+            )
+            if kind not in ("mute", "kick") or chat_id is None or rest_threshold < 1 or rest_hours < 1:
+                return 0
+            rest_until = now.timestamp() + rest_hours * 3600
+            since = (now - timedelta(hours=24)).isoformat()
+            changed = self._conn.execute(
+                """UPDATE accounts SET rest_until=?
+                   WHERE id=? AND rest_until<=? AND (
+                       SELECT COUNT(DISTINCT e.chat_id) FROM account_events e
+                       WHERE e.account_id=accounts.id AND e.kind IN ('mute', 'kick')
+                         AND e.at>=?
+                         AND e.at>=strftime('%Y-%m-%dT%H:%M:%S+00:00', accounts.rest_until, 'unixepoch')
+                   )>=?""",
+                (rest_until, account_id, now.timestamp(), since, rest_threshold),
+            )
+            return rest_until if changed.rowcount else 0
 
     async def account_health_inputs(self, account_id: int, hours: int = 24) -> tuple[int, dict[str, int]]:
         """Recent health signals. Count currently active mutes once per group."""
@@ -2405,6 +2425,8 @@ class Settings:
         "warmup_start": ("سرعت روز اول", "درصد", 5, 100, 5),
         "auto_brake": ("ترمز خودکار با اخراج", "", 0, 1, 1),
         "kick_limit": ("حد مجاز اخراج", "در ۱۰۰ ارسال", 1, 30, 1),
+        "rest_threshold": ("آستانهٔ استراحت", "گروه", 1, 100, 1),
+        "rest_hours": ("مدت استراحت", "ساعت", 1, 168, 1),
         "link_probe": ("گروه‌های نامشخص", "", 0, 1, 1),
         "free_reply": ("جواب خودکار به درخواست رایگان", "", 0, 1, 1),
         "free_delay_min": ("کمترین تأخیر جواب", "ثانیه", 0, 600, 5),
@@ -2449,6 +2471,8 @@ class Settings:
             "warmup_start": 20,
             "auto_brake": 1,
             "kick_limit": 5,
+            "rest_threshold": 5,
+            "rest_hours": 24,
             "link_probe": 1,  # unknown group: try the with-link version and watch
             "free_reply": 0,
             "free_delay_min": 10,
@@ -2968,7 +2992,8 @@ class Poster:
         self._ginfo: dict[int, tuple[str | None, str | None]] = {}
         self.speed = Speed()            # recomputed by Accounts.refresh_speed
         self._checks: set[asyncio.Task] = set()  # "is my post still there?" checks
-        self.limited_until = 0.0  # monotonic; applies to every send from this account
+        self.limited_until = 0.0  # monotonic; Telegram-imposed wait
+        self.rest_until = 0.0     # Unix timestamp; account rest survives restarts
         self._next_post_at = 0.0
         self._ad_send_lock = asyncio.Lock()
         self._free_next = 0.0     # monotonic; spacing of automatic free-config answers
@@ -2980,7 +3005,14 @@ class Poster:
     async def _event(self, kind: str, chat_id: int | None = None,
                      restriction_until: datetime | None = None) -> None:
         """Record a confirmed restriction and recompute account health."""
-        await self.store.add_event(self.account_id, kind, chat_id, restriction_until)
+        rest_until = await self.store.add_event(
+            self.account_id, kind, chat_id, restriction_until,
+            rest_threshold=self.st.get("rest_threshold"), rest_hours=self.st.get("rest_hours"),
+        )
+        if rest_until:
+            self.rest_until = rest_until
+            await self._say("😴 ارسال اکانت به‌خاطر رسیدن به آستانهٔ محدودیت در گروه‌ها متوقف شد. "
+                            "زمان پایان استراحت در پنل اکانت قابل مشاهده است.")
         if chat_id is not None and kind in ("kick", "mute"):
             await self.store.blame_last_post(chat_id)  # shows up in the text's numbers
         if self.on_event:
@@ -3202,10 +3234,10 @@ class Poster:
             await self._say(f"🔇 ارسال در «{title}» محدود است. اگر سکوت دو روز ادامه داشته باشد دوباره بررسی می‌شود.")
 
     async def review_muted_groups(self) -> None:
-        if not self.enabled or self.account_send_guard():
+        if not self.enabled or self.limited_until > time.monotonic():
             return
         for group in await self.store.groups_for_mute_review(self.account_id):
-            if self.account_send_guard():
+            if self.limited_until > time.monotonic():
                 return
             chat_id = group["chat_id"]
             permission, until = await self._write_block(chat_id)
@@ -3231,7 +3263,7 @@ class Poster:
                     and current["confirmed_mute_started_at"]
                     and current["confirmed_mute_started_at"] <= (now - MUTE_EXIT_AGE).isoformat(timespec="seconds")
                     and current["confirmed_mute_until"] == until.isoformat(timespec="seconds")
-                    and until > now and self.st.get("auto_leave") and not self.account_send_guard()):
+                    and until > now and self.st.get("auto_leave") and self.limited_until <= time.monotonic()):
                 await self.leave(chat_id, MUTE_EXIT_REASON, blocked=True, require_confirmation=True)
 
     async def mute_review_loop(self) -> None:
@@ -3504,6 +3536,8 @@ class Poster:
     # -- posting ---------------------------------------------------------
 
     def account_send_guard(self) -> str:
+        if self.rest_until > time.time():
+            return "ارسال این اکانت تا پایان استراحت متوقف است."
         if self.limited_until > time.monotonic():
             return "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
         return ""
@@ -3814,7 +3848,10 @@ class Poster:
                     await asyncio.sleep(600)
                     continue
                 now = time.monotonic()
-                wait = max(self.limited_until - now, self._next_post_at - now, await self.ad_gap_remaining())
+                wait = max(
+                    self.limited_until - now, self._next_post_at - now, self.rest_until - time.time(),
+                    await self.ad_gap_remaining(),
+                )
                 if wait > 0:
                     await asyncio.sleep(min(wait, 600))
                     continue
@@ -3952,7 +3989,7 @@ class Poster:
                 await self.refresh()
 
     async def _do_join(self, job: sqlite3.Row) -> None:
-        if self.account_send_guard():
+        if self.limited_until > time.monotonic():
             return
         link = job["link"]
         acc = self.account_id
@@ -4178,7 +4215,7 @@ class Poster:
             await asyncio.sleep(6 * 3600)
 
     async def _prune_round(self) -> None:
-        if self.account_send_guard():
+        if self.limited_until > time.monotonic():
             return
         if not self.st.get("auto_leave"):
             await self.store.clear_prunes(self.account_id)
@@ -4387,6 +4424,7 @@ class Accounts:
             phone=getattr(me, "phone", None) or row["phone"],
         )
         poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
+        poster.rest_until = row["rest_until"]
         remaining = (row["send_blocked_until"] or 0) - time.time()
         if remaining > 0:
             poster.limited_until = time.monotonic() + remaining
@@ -7982,12 +8020,15 @@ class Panel:
         "lead": ("🔎", "لیدها", ["lead_cooldown_h", "lead_proxy", "lead_free", "lead_reply_pv"]),
         "ai": ("🤖", "هوش مصنوعی لید", ["lead_ai", "lead_ai_auto"]),
         "warm": ("🌱", "گرم‌کردن و ترمز", ["warmup_days", "warmup_start", "auto_brake", "kick_limit"]),
+        "rest": ("😴", "استراحت اکانت", ["rest_threshold", "rest_hours"]),
         "link": ("🔗", "لینک و بایو", ["ad_links", "ad_bio", "link_probe"]),
         "free": ("🤖", "جواب خودکار رایگان", ["free_reply", "free_delay_min", "free_delay_max"]),
         "report": ("📬", "گزارش و بکاپ", ["report_on", "report_hour", "backup_days"]),
     }
 
     HINTS: dict[str, str] = {
+        "rest_threshold": "تعداد گروه‌های متفاوت با سکوت شخصی یا اخراج تأییدشدهٔ همین اکانت در ۲۴ ساعت.",
+        "rest_hours": "مدت توقف همهٔ ارسال‌های همان اکانت پس از رسیدن به آستانه.",
         "gap_min": "کمترین فاصله بین دو ارسال پشت سر هم در هر اکانت (هر اکانت جدا ارسال می‌کند).",
         "gap_max": "بیشترین فاصله بین دو ارسال. هر بار یک عدد تصادفی بین کمینه و بیشینه انتخاب می‌شود.",
         "ad_gap_floor": "وقتی روشن باشد، بین دو تبلیغ موفق هر اکانت حداقل ۱۰ دقیقه فاصله است. ارسال دستی /now هم این فاصله را رعایت می‌کند.",
@@ -10027,6 +10068,8 @@ class Panel:
         """(icon, text) for an account's current state."""
         poster = self.mgr.posters.get(row["id"])
         if poster is not None and poster.online:
+            if poster.enabled and row["rest_until"] > time.time():
+                return "😴", "در حال استراحت"
             return ("🟢", "فعال") if poster.enabled else ("⏸", "متوقف (فقط همین اکانت)")
         return {
             "needs_login": ("🔑", "نشست معتبر نیست؛ باید حذف و دوباره اضافه شود"),
@@ -10036,7 +10079,7 @@ class Panel:
     async def v_accounts(self, header: str = "") -> View:
         rows = await self.store.accounts()
         ov = await self.store.account_overview()
-        active = sum(1 for p in self.mgr.online() if p.enabled)
+        active = sum(1 for p in self.mgr.online() if p.enabled and p.rest_until <= time.time())
         lines = [header] if header else []
         lines += [
             "👤 <b>اکانت‌ها</b>",
@@ -10090,6 +10133,9 @@ class Panel:
             f"👥 گروه‌ها: <b>{fa(o.get('groups', 0))}</b> از {fa(self.cfg.max_groups)}",
             f"📤 ارسال امروز: <b>{fa(o.get('posts', 0))}</b>",
         ]
+        if row["rest_until"] > time.time():
+            ends_at = datetime.fromtimestamp(row["rest_until"], timezone.utc).isoformat(timespec="seconds")
+            lines.append(f"😴 استراحت تا {_until(ends_at)} — به آستانهٔ محدودیت در گروه‌ها رسیده.")
         sp = poster.speed if poster is not None else None
         if sp is not None:
             lo, hi = await poster.gap_range()
