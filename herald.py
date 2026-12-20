@@ -4331,7 +4331,9 @@ class Accounts:
         self.st = st
         self.posters: dict[int, Poster] = {}
         self._tasks: dict[int, asyncio.Task] = {}
-        self._stopping: set[int] = set()
+        self._start_locks: dict[int, asyncio.Lock] = {}
+        self._stop_tasks: dict[int, asyncio.Task] = {}
+        self._stopping: dict[int, bool] = {}  # account id -> log out as part of stopping
         self._source_read_after: dict[int, float] = {}
         self._paused = cfg.paused
         self.notify: Any = None   # Control.say
@@ -4393,43 +4395,55 @@ class Accounts:
             await self.start(row)
 
     async def start(self, row: sqlite3.Row, client: Any = None, quiet: bool = False) -> bool:
-        """Connect one account and start its loops. Never raises."""
+        """Connect one account and start its loops."""
         account_id, label = row["id"], row["label"] or account_label(row["id"])
-        if account_id in self.posters:
-            return True
-        try:
-            client = client or self.client_factory(row["session"])
-            if not client.is_connected():
-                await client.connect()
-            if not await client.is_user_authorized():
-                await client.disconnect()
-                await self.store.update_account(
-                    account_id, status="needs_login",
-                    status_note="نشست تلگرام معتبر نیست؛ اکانت را حذف و دوباره اضافه کن",
-                )
-                if not quiet:
-                    await self._say(f"🔴 {label}: نشست تلگرام معتبر نیست (احتمالاً از دستگاه دیگری خارج شده). "
-                                    "از پنل حذف و دوباره اضافه‌اش کن.")
+        if account_id in self._stopping:
+            return False
+        async with self._start_locks.setdefault(account_id, asyncio.Lock()):
+            if account_id in self._stopping:
                 return False
-            me = await client.get_me()
-        except Exception as e:  # noqa: BLE001
-            log.exception("account %s failed to start", account_id)
-            await self.store.update_account(account_id, status="error", status_note=str(e)[:200])
-            if not quiet:
-                await self._say(f"🔴 {label} وصل نشد: {str(e)[:150]}")
+            current = self.posters.get(account_id)
+            if current is not None:
+                return current.online
+            poster = None
+            started = False
             try:
-                await client.disconnect()
-            except Exception:
-                pass
+                client = client or self.client_factory(row["session"])
+                poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
+                self.posters[account_id] = poster
+                started = await self._start_account(row, poster, quiet)
+                return started
+            except Exception as e:
+                log.exception("account %s failed to start", account_id)
+                await self.store.update_account(account_id, status="error", status_note=str(e)[:200])
+                if not quiet:
+                    await self._say(f"🔴 {label} وصل نشد: {str(e)[:150]}")
+                return False
+            finally:
+                if poster is not None and not started:
+                    await self._await_cleanup(asyncio.create_task(self._close_account(poster)))
+
+    async def _start_account(self, row: sqlite3.Row, poster: Poster, quiet: bool) -> bool:
+        account_id, label, client = poster.account_id, poster.label, poster.client
+        if not client.is_connected():
+            await client.connect()
+        if not await client.is_user_authorized():
+            await self.store.update_account(
+                account_id, status="needs_login",
+                status_note="نشست تلگرام معتبر نیست؛ اکانت را حذف و دوباره اضافه کن",
+            )
+            if not quiet:
+                await self._say(f"🔴 {label}: نشست تلگرام معتبر نیست (احتمالاً از دستگاه دیگری خارج شده). "
+                                "از پنل حذف و دوباره اضافه‌اش کن.")
             return False
 
+        me = await client.get_me()
         name = " ".join(filter(None, [getattr(me, "first_name", ""), getattr(me, "last_name", "")]))
         await self.store.update_account(
             account_id, status="active", status_note=None, user_id=me.id,
             username=getattr(me, "username", None), name=name or None,
             phone=getattr(me, "phone", None) or row["phone"],
         )
-        poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
         poster.rest_until = row["rest_until"]
         remaining = (row["send_blocked_until"] or 0) - time.time()
         if remaining > 0:
@@ -4439,9 +4453,7 @@ class Accounts:
         poster.own_ids = self.own_ids
         poster.enabled = bool(row["enabled"])
         poster.notify = self.notify
-        poster.online = True
         self._apply_pause(poster)
-        self.posters[account_id] = poster
 
         poster.on_event = self.refresh_speed
         poster.me_id = me.id
@@ -4469,6 +4481,9 @@ class Accounts:
             await poster.sync_dialogs()
         except Exception:
             log.exception("dialog sync failed for account %s", account_id)
+        if account_id in self._stopping:
+            return False
+        poster.online = True
         self._tasks[account_id] = asyncio.create_task(self._supervise(poster))
         log.info("account %s (%s) online", account_id, label)
         return True
@@ -4481,6 +4496,57 @@ class Accounts:
             if self._tasks.get(account_id) is asyncio.current_task():
                 self._tasks.pop(account_id, None)
 
+    @staticmethod
+    async def _await_cleanup(task: asyncio.Task) -> Any:
+        """Drain an owned cleanup task before propagating caller cancellation."""
+        cancelled = None
+        try:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as error:
+                    cancelled = error
+            return task.result()
+        finally:
+            if cancelled is not None:
+                raise cancelled
+
+    async def _close_account(self, poster: Poster, workers: tuple[asyncio.Task, ...] = ()) -> bool:
+        account_id, client = poster.account_id, poster.client
+        poster.online = False
+        # Keep the Telegram watcher alive during logout. Cancelling it first can
+        # disconnect Telethon before it can send the logout request.
+        background = (*workers[1:], *poster._checks)
+        for task in background:
+            task.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
+        if self._stopping.get(account_id) and client.is_connected():
+            try:
+                await client.log_out()
+            except Exception:
+                log.warning("could not log out account %s", account_id, exc_info=True)
+        if workers:
+            workers[0].cancel()
+            await asyncio.gather(workers[0], return_exceptions=True)
+        if client.is_connected():
+            try:
+                await client.disconnect()
+            except Exception:
+                log.exception("could not disconnect account %s", account_id)
+        # A Telegram handler may have scheduled a delayed check while the other
+        # workers were winding down.
+        remaining = tuple(poster._checks)
+        for task in remaining:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*remaining, return_exceptions=True)
+        if client.is_connected():
+            # Keep ownership so a second client cannot open the same session.
+            return False
+        if self.posters.get(account_id) is poster:
+            self.posters.pop(account_id, None)
+        return True
+
     async def _run_account(self, poster: Poster) -> None:
         account_id = poster.account_id
         workers = (
@@ -4490,7 +4556,6 @@ class Accounts:
             asyncio.create_task(poster.mute_review_loop(), name="mute-review"),
         )
         reason = "اتصال قطع شد"
-        disconnected = True
         try:
             completed, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
             if account_id not in self._stopping:
@@ -4508,19 +4573,7 @@ class Accounts:
                     else:
                         log.error("account %s %s worker stopped unexpectedly", account_id, name)
         finally:
-            poster.online = False
-            if self.posters.get(account_id) is poster:
-                self.posters.pop(account_id, None)
-            tasks = (*workers, *poster._checks)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            if account_id not in self._stopping and poster.client.is_connected():
-                try:
-                    await poster.client.disconnect()
-                except Exception:
-                    log.exception("could not close failed worker's Telegram connection for account %s", account_id)
-                disconnected = not poster.client.is_connected()
+            disconnected = await self._await_cleanup(asyncio.create_task(self._close_account(poster, workers)))
 
         if account_id in self._stopping:
             return
@@ -4536,7 +4589,8 @@ class Accounts:
         for delay in self.RECONNECT_DELAYS:
             await asyncio.sleep(delay)
             row = await self.store.account(account_id)
-            if row is None or row["removed_at"] or account_id in self.posters:
+            if (row is None or row["removed_at"] or account_id in self.posters or account_id in self._stopping
+                    or self._tasks.get(account_id, asyncio.current_task()) is not asyncio.current_task()):
                 return
             if await self.start(row, quiet=True):
                 await self._say(f"🟢 {row['label']} دوباره وصل شد.")
@@ -4597,33 +4651,31 @@ class Accounts:
         return await self.refresh_speed(account_id, notify=False)
 
     async def stop(self, account_id: int, logout: bool = False) -> None:
-        poster = self.posters.get(account_id)
-        if poster is None:
-            task = self._tasks.pop(account_id, None)
-            if task is not None:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            return
-        self._stopping.add(account_id)
+        task = self._stop_tasks.get(account_id)
+        if task is None:
+            self._stopping[account_id] = logout
+            task = self._stop_tasks[account_id] = asyncio.create_task(self._stop_account(account_id))
+        elif logout:
+            self._stopping[account_id] = True
+        await self._await_cleanup(task)
+
+    async def _stop_account(self, account_id: int) -> None:
         try:
-            if logout:
-                await poster.client.log_out()
-            else:
-                await poster.client.disconnect()
-        except Exception:
-            log.warning("could not disconnect account %s", account_id, exc_info=True)
-            try:
-                await poster.client.disconnect()
-            except Exception:
-                pass
-        task = self._tasks.pop(account_id, None)
-        if task is not None:
-            try:
-                await asyncio.wait_for(task, 10)
-            except Exception:
-                task.cancel()
-        self.posters.pop(account_id, None)
-        self._stopping.discard(account_id)
+            supervisor = self._tasks.get(account_id)
+            if supervisor is not None:
+                supervisor.cancel()
+                await asyncio.gather(supervisor, return_exceptions=True)
+                if self._tasks.get(account_id) is supervisor:
+                    self._tasks.pop(account_id, None)
+            # A startup or an unscheduled supervisor can leave a poster without
+            # workers. The startup lock prevents opening a new client mid-close.
+            async with self._start_locks.setdefault(account_id, asyncio.Lock()):
+                poster = self.posters.get(account_id)
+                if poster is not None and not await self._close_account(poster):
+                    raise RuntimeError(f"could not disconnect account {account_id}")
+        finally:
+            self._stop_tasks.pop(account_id, None)
+            self._stopping.pop(account_id, None)
 
     async def reconnect(self, account_id: int) -> bool:
         row = await self.store.account(account_id)

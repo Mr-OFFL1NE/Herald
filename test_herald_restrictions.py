@@ -159,13 +159,15 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
             self.channel_id, "Ads", types.ChatPhotoEmpty(), datetime.now(timezone.utc), megagroup=True,
         )
         self.client.iter_dialogs.return_value.__aiter__.return_value = [SimpleNamespace(entity=channel)]
-        self.client.run_until_disconnected = AsyncMock(side_effect=asyncio.CancelledError)
+        self.client.run_until_disconnected = AsyncMock(side_effect=asyncio.Event().wait)
+        self.client.is_connected.return_value = True
+        self.client.disconnect = AsyncMock(side_effect=lambda: setattr(self.client.is_connected, "return_value", False))
         self.assertTrue(await self.manager.start(row, client=self.client))
         restarted = self.manager.poster(self.account_id)
         self.assertTrue(restarted.account_send_guard())
         self.assertFalse((await restarted.post_once(self.stale_group, self.text))[0])
         self.assertEqual(self.client.send_message.await_count, 1)
-        await asyncio.gather(*self.manager._tasks.values(), return_exceptions=True)
+        await self.manager.stop(self.account_id)
 
     async def test_global_switch_overrides_group_links_and_skips_unsafe_alternatives(self):
         await self.settings.set("ad_gap_floor", 0)

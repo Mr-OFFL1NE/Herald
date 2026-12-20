@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -30,8 +31,12 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         env = patch.dict(os.environ, {"HERALD_VPN_CATALOG": str(self.catalog)})
         env.start()
         self.addCleanup(env.stop)
-        self.store = herald.Store(":memory:")
+        db_path = Path(tmp.name) / "herald.db"
+        self.store = herald.Store(str(db_path))
         self.addCleanup(self.store.close)
+        self.sync_db = sqlite3.connect(db_path)
+        self.sync_db.row_factory = sqlite3.Row
+        self.addCleanup(self.sync_db.close)
         cfg = herald.Config()
         cfg.admin_ids = [10]
         cfg.control_chat_id = 10
@@ -387,7 +392,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         old_customer = {"buyer": 101, "started_at": past, "occurred_at": fresh}
         outside = {"buyer": 102, "started_at": fresh, "occurred_at": later}
         reviews = {100: [research], 101: [dict(research, id=2)], 102: [dict(research, id=3)]}
-        self.assertEqual(sync.store_first_events(self.store._conn, "jarvis_config", reviews, [qualified, old_customer, outside]), 1)
+        self.assertEqual(sync.store_first_events(self.sync_db, "jarvis_config", reviews, [qualified, old_customer, outside]), 1)
         row, = await self.store.q("SELECT review_id,outcome FROM ai_vpn_funnel_events")
         self.assertEqual(tuple(row), (1, "jarvis_config"))
 
@@ -421,7 +426,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         jarvis = [(100, (sent + timedelta(days=2)).isoformat()), (102, (sent + timedelta(days=9)).isoformat())]
         with patch.object(sync, 'raven_registrations', return_value=raven) as get_raven, \
              patch.object(sync, 'jarvis_registrations', return_value=jarvis) as get_jarvis:
-            totals = sync.sync_acquisition(self.store._conn, 'Ravens_robot', 'JarvisVPN_Robot', self.catalog, observed.isoformat())
+            totals = sync.sync_acquisition(self.sync_db, 'Ravens_robot', 'JarvisVPN_Robot', self.catalog, observed.isoformat())
         self.assertEqual(totals, {'raven': 2, 'jarvis': 1})
         self.assertEqual(set(get_raven.call_args.args[0]), {100, 101, 104})
         self.assertEqual(set(get_jarvis.call_args.args[1]), {100, 102})
@@ -743,7 +748,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
             {"buyer": 1001, "payment_id": 55, "paid_at": paid},
             {"buyer": 1002, "payment_id": 56, "paid_at": prior},
         ]):
-            self.assertEqual(sync.sync_outcomes(self.store._conn, datetime.now(timezone.utc).isoformat()), (2, 1))
+            self.assertEqual(sync.sync_outcomes(self.sync_db, datetime.now(timezone.utc).isoformat()), (2, 1))
         self.assertEqual(await self.control.vpn_sales_results("lead", "price"), {"direct": (1, 1)})
 
 
