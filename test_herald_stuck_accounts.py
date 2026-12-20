@@ -140,6 +140,8 @@ class StuckAccountTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(task, return_exceptions=True)
                 self.assertTrue(done, f"{name} blocked the clean-up")
                 self.assertEqual(client.is_connected(), name == "disconnect")
+                self.manager._stopping.clear()
+                self.manager.posters.clear()
 
     async def test_start_survives_a_cleanup_error(self):
         self.client.is_user_authorized = AsyncMock(side_effect=OSError("network"))
@@ -190,6 +192,16 @@ class StuckAccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.account_id, self.manager._tasks)
         await asyncio.wait_for(self.manager.stop_all(), 5)
         self.assertEqual(self.manager._tasks, {})
+
+    async def test_remove_cancels_retries_after_a_failed_boot(self):
+        self.manager.client_factory.side_effect = OSError("network")
+        with self.assertLogs("herald", level="ERROR"):
+            await self.manager.start_all()
+        retry = self.manager._tasks[self.account_id]
+        await asyncio.wait_for(self.manager.remove(self.account_id), 5)
+        self.assertTrue(retry.cancelled())
+        self.assertEqual((await self.store.account(self.account_id))["status"], "removed")
+        self.assertEqual(self.manager.client_factory.call_count, 1)
 
     # -- panel messages ---------------------------------------------------
 

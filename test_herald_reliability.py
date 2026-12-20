@@ -2,6 +2,7 @@ import asyncio
 import os
 import signal
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -92,10 +93,13 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_group_is_joined_unless_telegram_says_we_are_in(self):
         # Round-trip through Telegram's wire format: this is what get_entity returns.
-        cases = {"not a member": ({"left": True}, True), "member": ({}, False),
-                 "incomplete answer": ({"min": True}, True)}
-        for number, (name, (fields, asks)) in enumerate(cases.items(), 40):
+        cases = {"not a member": ({"left": True}, True, True), "member": ({}, True, False),
+                 "incomplete answer": ({"min": True}, True, True), "unknown group": ({}, False, True)}
+        for number, (name, (fields, recorded, asks)) in enumerate(cases.items(), 40):
             with self.subTest(name):
+                if recorded:
+                    chat_id = herald.full_chat_id(supergroup(number))
+                    await self.store.upsert_group(chat_id, name, None, 10, self.account_id)
                 chat = BinaryReader(bytes(supergroup(number, username=f"group_{number}", **fields))).tgread_object()
                 self.client.reset_mock()
                 self.client.get_entity.return_value = chat
@@ -300,6 +304,60 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
             done, _ = await asyncio.wait({closing}, timeout=2)
         release.set()
         await asyncio.gather(closing, task, return_exceptions=True)
+        self.assertTrue(done)
+
+    async def test_database_close_waits_for_a_running_backup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = herald.Store(str(Path(folder) / "herald.db"))
+            entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+            real = store._conn
+
+            class SlowBackup:
+                def __getattr__(self, name):
+                    return getattr(real, name)
+
+                def backup(self, target):
+                    entered.set()
+                    release.wait(5)
+                    real.backup(target)
+
+            store._conn = SlowBackup()
+            errors_seen = []
+
+            def backup():
+                try:
+                    store.snapshot(str(Path(folder) / "copy.db"))
+                except Exception as error:
+                    errors_seen.append(error)
+
+            def close():
+                store.close()
+                closed.set()
+
+            threads = [threading.Thread(target=backup), threading.Thread(target=close)]
+            threads[0].start()
+            self.assertTrue(entered.wait(5))
+            threads[1].start()
+            early = closed.wait(0.2)
+            release.set()
+            for thread in threads:
+                thread.join(5)
+            self.assertFalse(early, "closed in the middle of a backup")
+            self.assertEqual(errors_seen, [])
+
+    async def test_stop_all_has_an_overall_time_limit(self):
+        manager = herald.Accounts(Mock(), herald.Config(), Mock(), client_factory=Mock())
+        manager.posters[1] = Mock(online=True)
+
+        async def stuck(account_id, logout=False):
+            await asyncio.Event().wait()
+
+        manager.stop = stuck
+        with patch.object(herald, "CLOSE_TIMEOUT", 0.05):
+            task = asyncio.create_task(manager.stop_all())
+            done, _ = await asyncio.wait({task}, timeout=2)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         self.assertTrue(done)
 
     async def test_lost_control_bot_ends_the_run_with_an_error(self):

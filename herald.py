@@ -4078,8 +4078,13 @@ class Poster:
                     await self.store.finish_join(job["id"], conflict[0], conflict[1][:120], acc)
                     await self._say(f"{conflict[1]}: {link}")
                     return
-                # Telegram sets `left` for "left or never joined"; a `min` answer may omit it.
-                already_member = isinstance(entity, Channel) and not entity.left and not entity.min
+                # Skip the request only when Telegram and our own records agree that we are in:
+                # a needless request is harmless, a skipped one loses the group.
+                known = await self.store.group(full_chat_id(entity))
+                already_member = (
+                    isinstance(entity, Channel) and not entity.left and not entity.min
+                    and known is not None and not known["left_at"] and known["account_id"] == acc
+                )
                 if not already_member:
                     try:
                         await self.client(functions.channels.JoinChannelRequest(entity))
@@ -4723,10 +4728,16 @@ class Accounts:
 
     async def stop_all(self) -> None:
         account_ids = list(self.posters.keys() | self._tasks.keys())
-        results = await asyncio.gather(*(self.stop(i) for i in account_ids), return_exceptions=True)
-        for account_id, result in zip(account_ids, results):
-            if isinstance(result, Exception):
-                log.error("account %s did not stop cleanly", account_id, exc_info=result)
+        if not account_ids:
+            return
+        tasks = {asyncio.create_task(self.stop(i)): i for i in account_ids}
+        # Each step has its own limit; together they must stay below systemd's 90 seconds.
+        done, pending = await asyncio.wait(tasks, timeout=3 * CLOSE_TIMEOUT)
+        for task in done:
+            if not task.cancelled() and task.exception() is not None:
+                log.error("account %s did not stop cleanly", tasks[task], exc_info=task.exception())
+        for task in pending:
+            log.error("account %s did not stop in time", tasks[task])
 
     async def reconnect(self, account_id: int) -> bool:
         row = await self.store.account(account_id)
