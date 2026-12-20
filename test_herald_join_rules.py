@@ -183,6 +183,56 @@ class JoinRuleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bool(await self.second._join_conflict(-80)), number >= 4)
         self.assertEqual(await self.store.group_removals(-80), {self.first.account_id: 3})
 
+    async def test_closed_group_is_not_revived_by_dialogs_or_updates(self):
+        chat = supergroup(21)
+        chat_id = herald.full_chat_id(chat)
+        for _ in range(3):
+            await self.store.upsert_group(chat_id, chat.title, None, 1, self.first.account_id, new_membership=True)
+            await self.store.record_group_kick(chat_id, self.first.account_id, "kick")
+
+        async def dialogs():
+            yield SimpleNamespace(entity=chat)
+
+        for poster in (self.second, self.first):
+            poster.client.iter_dialogs = dialogs
+            await poster.sync_dialogs()
+            await poster._register_chat(chat, new_membership=True)
+            group = await self.store.group(chat_id)
+            self.assertEqual((bool(group["left_at"]), group["blocked"], group["enabled"]), (True, 1, 0))
+            self.assertNotIn(chat_id, poster._watched)
+            self.assertTrue(await poster.group_send_guard(chat_id))
+
+    # -- numbers of an account survive a change of owner ------------------
+
+    async def test_join_still_counts_after_its_link_is_queued_again(self):
+        chat, link = supergroup(22, username="counted_group", left=True), "https://t.me/counted_group"
+        joins = []
+        await self.store.queue_join(link)
+        for poster in (self.first, self.second):
+            poster.client.get_entity.return_value = chat
+            await poster._do_join(await self.store.next_join())
+            await poster._group_kicked(herald.full_chat_id(chat))
+            self.assertTrue(await self.store.queue_join(link))
+            joins.append([await self.store.joins_today(p.account_id) for p in (self.first, self.second)])
+        self.assertEqual(joins, [[1, 0], [1, 1]])
+        self.assertEqual(await self.store.joins_today(), 2)
+        overview = await self.store.account_overview()
+        self.assertEqual([overview[p.account_id]["joins"] for p in (self.first, self.second)], [1, 1])
+
+    async def test_posts_stay_with_the_account_that_sent_them(self):
+        first, second = self.first.account_id, self.second.account_id
+        text_id = await self.store.add_text("ad")
+        await self.store.upsert_group(-90, "group", None, 1, first)
+        await self.store.log_post(-90, text_id, True, account_id=first)
+        await self.store.mark_left(-90, "reason")
+        await self.store.upsert_group(-90, "group", None, 1, second, new_membership=True)
+        report = (await self.store.day_summary(0))["accounts"]
+        self.assertEqual({account: row["posts"] for account, row in report.items()}, {first: 1})
+        self.assertEqual([(await self.store.account_health_inputs(a))[0] for a in (first, second)], [1, 0])
+        since = datetime.now(timezone.utc) - timedelta(hours=1)
+        self.assertIsNotNone(await self.store.last_account_post_since(first, since))
+        self.assertIsNone(await self.store.last_account_post_since(second, since))
+
     # -- channels are only joined as a source -----------------------------
 
     async def test_channel_links_are_never_joined_from_the_queue(self):

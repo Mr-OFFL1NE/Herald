@@ -1391,6 +1391,11 @@ class Store:
             "SELECT account_id, COUNT(*) c FROM group_removals WHERE chat_id=? GROUP BY account_id", (chat_id,))
         return {row["account_id"]: row["c"] for row in rows}
 
+    async def group_closed(self, chat_id: int) -> bool:
+        """Did the group remove our accounts so often that we stay out for good?"""
+        with self._lock:
+            return self._removal_count(chat_id) >= GROUP_REMOVAL_LIMIT
+
     async def mark_left(self, chat_id: int, reason: str, blocked: bool = False) -> None:
         with self._lock, self._conn:
             if blocked:
@@ -1657,7 +1662,7 @@ class Store:
     async def day_summary(self, days_ago: int = 1) -> dict[str, Any]:
         day, a, b = self.day_bounds(days_ago)
         posts = await self.q(
-            "SELECT COALESCE(g.account_id,1) acc, COALESCE(p.with_link,1) wl, COUNT(*) n, "
+            "SELECT COALESCE(p.account_id,g.account_id,1) acc, COALESCE(p.with_link,1) wl, COUNT(*) n, "
             "COALESCE(SUM(p.deleted),0) del, COALESCE(SUM(p.kicked),0) kick FROM post_log p "
             "LEFT JOIN groups g ON g.chat_id=p.group_id WHERE p.ok=1 AND p.sent_at>=? AND p.sent_at<? GROUP BY acc, wl",
             (a, b),
@@ -2025,6 +2030,11 @@ class Store:
                 return False  # one of our accounts is in it
         elif discovered or (row["status"] == "pending" and not row["groups_only"]):
             return False
+        # The join itself happened and still counts for that day.
+        self._conn.execute(
+            "INSERT INTO channel_source_joins(account_id,joined_at) SELECT COALESCE(account_id,1),done_at "
+            "FROM join_queue WHERE link=? AND status='joined' AND done_at IS NOT NULL", (link,),
+        )
         self._conn.execute(
             "UPDATE join_queue SET status='pending', requested_at=?, done_at=NULL, error=NULL, groups_only=? WHERE link=?",
             (utcnow(), int(discovered), link),
@@ -2345,8 +2355,8 @@ class Store:
         now_iso = now.isoformat(timespec="seconds")
         since = (now - timedelta(hours=hours)).isoformat(timespec="seconds")
         posts = await self.q(
-            "SELECT COUNT(*) c FROM post_log p JOIN groups g ON g.chat_id=p.group_id "
-            "WHERE p.ok=1 AND p.sent_at>=? AND COALESCE(g.account_id,1)=?",
+            "SELECT COUNT(*) c FROM post_log p LEFT JOIN groups g ON g.chat_id=p.group_id "
+            "WHERE p.ok=1 AND p.sent_at>=? AND COALESCE(p.account_id,g.account_id,1)=?",
             (since, account_id),
         )
         events = await self.q(
@@ -2384,8 +2394,8 @@ class Store:
 
     async def last_account_post_since(self, account_id: int, since: datetime) -> datetime | None:
         rows = await self.q(
-            "SELECT p.sent_at FROM post_log p JOIN groups g ON g.chat_id=p.group_id "
-            "WHERE p.ok=1 AND p.sent_at>=? AND g.account_id=? ORDER BY p.sent_at DESC LIMIT 1",
+            "SELECT p.sent_at FROM post_log p LEFT JOIN groups g ON g.chat_id=p.group_id "
+            "WHERE p.ok=1 AND p.sent_at>=? AND COALESCE(p.account_id,g.account_id)=? ORDER BY p.sent_at DESC LIMIT 1",
             (since.isoformat(timespec="seconds"), account_id),
         )
         return datetime.fromisoformat(rows[0]["sent_at"]) if rows else None
@@ -3098,9 +3108,12 @@ class Poster:
 
     async def may_own(self, chat_id: int) -> bool:
         """Every group belongs to exactly one of our accounts. Once that account
-        is out of it, for any reason, another one may join."""
+        is out of it, for any reason, another one may join - until the group
+        is closed to all of them (see GROUP_REMOVAL_LIMIT)."""
         g = await self.store.group(chat_id)
-        return g is None or (g["account_id"] or 1) == self.account_id or g["left_at"] is not None
+        if g is not None and g["left_at"]:
+            return not await self.store.group_closed(chat_id)
+        return g is None or (g["account_id"] or 1) == self.account_id
 
     # -- discovery -------------------------------------------------------
 
@@ -3122,7 +3135,7 @@ class Poster:
                 seen.add(chat_id)  # skipped, but we are still in it
                 continue
             if not await self.may_own(chat_id):
-                continue  # another of our accounts already covers this group
+                continue  # another of our accounts already covers this group, or it is closed to us
             if isinstance(e, Channel) and not e.min and (e.left or getattr(e.banned_rights, "view_messages", False)):
                 # We were removed. Record that once; do not register the group again.
                 g = await self.store.group(chat_id)
@@ -3288,7 +3301,7 @@ class Poster:
         self._ginfo.pop(chat_id, None)
         await self._event("kick", chat_id)
         group = await self.store.group(chat_id)
-        closed = sum((await self.store.group_removals(chat_id)).values()) >= GROUP_REMOVAL_LIMIT
+        closed = await self.store.group_closed(chat_id)
         await self._say(
             f"🚪 «{group['title'] or chat_id}» — {reason}؛ ارسال به این گروه متوقف شد."
             + (f"\n⛔️ این {GROUP_REMOVAL_LIMIT} بار شد؛ دیگر هیچ اکانتی عضو این گروه نمی‌شود." if closed else ""))
@@ -4026,8 +4039,7 @@ class Poster:
 
         joined: we entered it just now, so it may already be recorded as ours."""
         g = await self.store.group(chat_id)
-        if g is not None and (joined or g["left_at"]) and \
-                sum((await self.store.group_removals(chat_id)).values()) >= GROUP_REMOVAL_LIMIT:
+        if g is not None and (joined or g["left_at"]) and await self.store.group_closed(chat_id):
             return "skipped", (f"⛔️ این گروه {GROUP_REMOVAL_LIMIT} بار اکانت‌های ما را اخراج یا ساکت کرده؛ "
                                "دیگر عضوش نمی‌شویم")
         if await self.may_own(chat_id):
