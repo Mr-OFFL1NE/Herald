@@ -55,6 +55,7 @@ import random
 import re
 import signal
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -499,6 +500,88 @@ def load_env(path: Path | None = None) -> None:
             continue
         k, _, v = line.partition("=")
         os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
+
+
+def _api_file(session: str) -> Path:
+    return Path(str(_session_file(session)) + ".api")
+
+
+API_ID_LABEL = r"api[\s_-]*id\b"
+API_HASH_LABEL = r"api[\s_-]*hash\b"
+API_HASH_VALUE = r"[a-f0-9]{32}"
+API_VALUES = re.compile(
+    rf"\s*(?:{API_ID_LABEL}\s*[:=]?\s*)?([1-9][0-9]{{0,9}})\s+"
+    rf"(?:{API_HASH_LABEL}\s*[:=]?\s*)?({API_HASH_VALUE})\s*",
+    re.I,
+)
+API_PASTE = re.compile(
+    rf"(?<!\w)(?:\d+(?:\s+|\s*[:=,،;؛]\s*)(?:{API_HASH_LABEL}\s*[:=]?\s*)?{API_HASH_VALUE}(?!\w)"
+    rf"|{API_HASH_LABEL}\s*[:=]?\s*[\x60\x22\x27]?\s*{API_HASH_VALUE}(?!\w))",
+    re.I,
+)
+API_HASH_ONLY = re.compile(API_HASH_VALUE, re.I)
+API_COMMAND = re.compile(r"^/\w+(?:@\w+)?\s+")
+API_INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u200e\u200f\u2060\ufeff"))
+API_SEPARATORS = dict.fromkeys(API_INVISIBLE, " ")
+
+
+def _looks_like_api_credentials(body: str) -> bool:
+    # Keep ordinary quantities and longer identifiers usable. Detect a hash
+    # by itself (including chat code/quote wrappers) or an API-shaped paste.
+    compact = body.translate(API_INVISIBLE)
+    token = API_COMMAND.sub("", compact.strip()).strip("\x60\x22\x27“”«»*_").strip()
+    split_hash = "".join(token.split())
+    return bool(API_HASH_ONLY.fullmatch(token)
+                or (re.search(r"[a-f]", split_hash, re.I) and API_HASH_ONLY.fullmatch(split_hash))
+                or API_PASTE.search(compact)
+                or (compact != body and API_PASTE.search(body.translate(API_SEPARATORS))))
+
+
+def _parse_api(body: str) -> tuple[int, str]:
+    match = API_VALUES.fullmatch(body)
+    if not match or int(match[1]) > 2147483647:
+        raise ValueError("Invalid API credentials")
+    return int(match[1]), match[2].lower()
+
+
+def account_api(cfg: "Config", session: str) -> tuple[int, str]:
+    try:
+        fd = os.open(_api_file(session), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return cfg.api_id, cfg.api_hash
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o777 != 0o600 or info.st_uid != os.geteuid():
+            raise ValueError("Unsafe account API credential file")
+        try:
+            raw = file.read(513)
+            if len(raw) > 512:
+                raise ValueError
+            return _parse_api(raw.decode("ascii"))
+        except (UnicodeError, ValueError):
+            raise ValueError("Invalid saved account API credentials") from None
+
+
+def _save_api(session: str, pair: tuple[int, str] | None) -> None:
+    # Keep secrets out of the database snapshot sent to Telegram.
+    import tempfile
+    path = _api_file(session)
+    if pair is None:
+        path.unlink(missing_ok=True)
+        return
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, suffix=".session.api", delete=False) as tmp:
+            staged = Path(tmp.name)
+            os.fchmod(tmp.fileno(), 0o600)
+            tmp.write(f"{pair[0]} {pair[1]}\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(staged, path)
+    except BaseException:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+        raise
 
 
 class Config:
@@ -3060,6 +3143,7 @@ class Poster:
         self.paused = cfg.paused
         self.enabled = True          # per-account switch from the panel
         self.online = False
+        self.api_sensitive = False
         self.full = False            # Telegram said: too many groups
         self.join_blocked_until = 0.0  # monotonic time; set by a join flood wait
         self.notify: Any = None  # set by the control bot
@@ -3450,7 +3534,7 @@ class Poster:
         try:
             body = getattr(msg, "message", "") or ""
             sender_id = getattr(msg, "sender_id", None)
-            if sender_id in self.own_ids:
+            if sender_id in self.own_ids or (sender_id in self.cfg.admin_ids and _looks_like_api_credentials(body)):
                 return
             if chat_id in self._cooperation_only:
                 await self._radar_cooperation(chat_id, msg, sender_id, body, get_sender)
@@ -4465,6 +4549,7 @@ def mask_phone(phone: str | None) -> str:
 
 class Accounts:
     RECONNECT_DELAYS = (60, 300, 900, 1800)
+    API_RECONNECT_TIMEOUT = 35
     WORKER_LABELS = {"telegram": "اتصال تلگرام", "posting": "ارسال", "pruning": "پاک‌سازی", "mute-review": "بررسی سکوت"}
 
     def __init__(self, store: Store, cfg: Config, st: "Settings", client_factory: Any = None) -> None:
@@ -4477,6 +4562,9 @@ class Accounts:
         self._starting: dict[int, asyncio.Task] = {}  # so stop() need not wait for a long dialog sync
         self._stop_tasks: dict[int, asyncio.Task] = {}
         self._stopping: dict[int, bool] = {}  # account id -> log out as part of stopping
+        self._account_changes: dict[int, asyncio.Lock] = {}
+        self._api_changes: set[int] = set()
+        self._shutting_down = False
         self._source_read_after: dict[int, float] = {}
         self._paused = cfg.paused
         self.notify: Any = None   # Control.say
@@ -4484,13 +4572,14 @@ class Accounts:
         self.send_lead: Any = None  # Control.send_lead(html, keyboard) -> message id
         self.own_ids: set[int] = set()  # user ids of our accounts: never a lead
         self.logins: dict[int, LoginFlow] = {}  # admin user id -> login in progress
-        self.client_factory = client_factory or (
-            # sequential_updates: one update at a time instead of a task per
-            # update - bursts in busy groups no longer pile up in memory
-            lambda session: TelegramClient(
-                session, cfg.api_id, cfg.api_hash, entity_cache_limit=400,
-                sequential_updates=True, flood_sleep_threshold=0,
-            )
+        self.client_factory = client_factory
+
+    def _account_client(self, session: str, pair: tuple[int, str] | None = None):
+        if self.client_factory is not None:
+            return self.client_factory(session)
+        return TelegramClient(
+            session, *(pair if pair is not None else account_api(self.cfg, session)), entity_cache_limit=400,
+            sequential_updates=True, flood_sleep_threshold=0,
         )
 
     # -- pause ------------------------------------------------------------
@@ -4550,50 +4639,68 @@ class Accounts:
             if self._tasks.get(account_id) is asyncio.current_task():
                 self._tasks.pop(account_id, None)
 
-    async def start(self, row: sqlite3.Row, client: Any = None, quiet: bool = False) -> bool:
+    async def start(self, row: sqlite3.Row, client: Any = None, quiet: bool = False, *,
+                    api_change: bool = False, pair: tuple[int, str] | None = None) -> bool:
         """Connect one account and start its loops."""
         account_id, label = row["id"], row["label"] or account_label(row["id"])
-        if account_id in self._stopping:
+        if self._shutting_down or account_id in self._stopping or (account_id in self._api_changes and not api_change):
             return False
         async with self._start_locks.setdefault(account_id, asyncio.Lock()):
-            if account_id in self._stopping:
+            if self._shutting_down or account_id in self._stopping or (account_id in self._api_changes and not api_change):
                 return False
             current = self.posters.get(account_id)
             if current is not None:
-                return current.online
+                return current.online and not api_change
             # The caller's row may predate a panel change made while it waited.
             row = await self.store.account(account_id)
             if row is None or row["removed_at"]:
                 return False
+            if api_change and (not row["user_id"] or not _session_file(row["session"]).is_file()):
+                return False
             poster = None
             started = False
             try:
-                client = client or self.client_factory(row["session"])
+                client = client or self._account_client(row["session"], pair)
                 poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
+                poster.api_sensitive = api_change or _api_file(row["session"]).exists()
                 self.posters[account_id] = poster
-                starting = self._starting[account_id] = asyncio.create_task(self._start_account(row, poster, quiet))
-                started = await starting
+                if api_change:
+                    work = self._start_account(row, poster, True, expected_user_id=row["user_id"])
+                else:
+                    work = self._start_account(row, poster, quiet)
+                starting = self._starting[account_id] = asyncio.create_task(work)
+                if api_change:
+                    started = await asyncio.wait_for(starting, self.API_RECONNECT_TIMEOUT)
+                else:
+                    started = await starting
                 return started
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise
                 return False  # stop() interrupted the start, not this caller
-            except Exception as e:
-                log.exception("account %s failed to start", account_id)
-                await self.store.update_account(account_id, status="error", status_note=str(e)[:200])
-                if not quiet:
-                    await self._say(f"🔴 {label} وصل نشد: {str(e)[:150]}")
+            except Exception as error:
+                cause = type(error).__name__
+                log.error("account %s failed to start (%s)", account_id, cause)
+                if not api_change:
+                    await self.store.update_account(account_id, status="error", status_note=cause)
+                    if not quiet:
+                        await self._say(f"🔴 {label} وصل نشد. وضعیت اتصال در پنل اکانت مشخص است.")
                 return False
             finally:
                 self._starting.pop(account_id, None)
                 if poster is not None and not started:
                     await self._await_cleanup(asyncio.create_task(self._release(poster)))
 
-    async def _start_account(self, row: sqlite3.Row, poster: Poster, quiet: bool) -> bool:
+    async def _start_account(self, row: sqlite3.Row, poster: Poster, quiet: bool, *,
+                             expected_user_id: int | None = None) -> bool:
         account_id, label, client = poster.account_id, poster.label, poster.client
+        if expected_user_id is not None and not client.session.auth_key:
+            return False
         if not client.is_connected():
             await client.connect()
         if not await client.is_user_authorized():
+            if expected_user_id is not None:
+                return False
             await self.store.update_account(
                 account_id, status="needs_login",
                 status_note="نشست تلگرام معتبر نیست؛ اکانت را حذف و دوباره اضافه کن",
@@ -4604,6 +4711,8 @@ class Accounts:
             return False
 
         me = await client.get_me()
+        if expected_user_id is not None and getattr(me, "id", None) != expected_user_id:
+            return False
         name = " ".join(filter(None, [getattr(me, "first_name", ""), getattr(me, "last_name", "")]))
         await self.store.update_account(
             account_id, status="active", status_note=None, user_id=me.id,
@@ -4647,8 +4756,11 @@ class Accounts:
         try:
             await poster.sync_dialogs()
         except Exception:
-            log.exception("dialog sync failed for account %s", account_id)
-        if account_id in self._stopping:
+            if poster.api_sensitive:
+                log.warning("dialog sync failed for account %s", account_id)
+            else:
+                log.exception("dialog sync failed for account %s", account_id)
+        if account_id in self._stopping or self._shutting_down:
             return False
         poster.online = True
         self._tasks[account_id] = asyncio.create_task(self._supervise(poster))
@@ -4687,15 +4799,15 @@ class Accounts:
         if self._stopping.get(account_id) and client.is_connected():
             try:
                 await asyncio.wait_for(client.log_out(), CLOSE_TIMEOUT)
-            except Exception:
-                log.warning("could not log out account %s", account_id, exc_info=True)
+            except Exception as error:
+                log.warning("could not log out account %s (%s)", account_id, type(error).__name__)
         if workers:
             await _cancel_all(workers[0])  # Telethon disconnects here too
         if client.is_connected():
             try:
                 await asyncio.wait_for(client.disconnect(), CLOSE_TIMEOUT)
-            except Exception:
-                log.exception("could not disconnect account %s", account_id)
+            except Exception as error:
+                log.error("could not disconnect account %s (%s)", account_id, type(error).__name__)
         # A Telegram handler may have scheduled a delayed check while the other
         # workers were winding down.
         await _cancel_all(*poster._checks)
@@ -4711,8 +4823,8 @@ class Accounts:
         account_id = poster.account_id
         try:
             return await self._close_account(poster, workers)
-        except Exception:
-            log.exception("clean-up of account %s failed", account_id)
+        except Exception as error:
+            log.error("clean-up of account %s failed (%s)", account_id, type(error).__name__)
             if poster.client.is_connected():
                 return False
             if self.posters.get(account_id) is poster:
@@ -4741,7 +4853,10 @@ class Accounts:
                     reason = f"{self.WORKER_LABELS[name]}: {type(error).__name__ if error else 'متوقف شد'}"
                     await self.store.bump_stat(f"account_worker_error:{account_id}:{name}")
                     if error is not None:
-                        log.error("account %s %s worker crashed", account_id, name, exc_info=error)
+                        if poster.api_sensitive:
+                            log.error("account %s %s worker crashed (%s)", account_id, name, type(error).__name__)
+                        else:
+                            log.error("account %s %s worker crashed", account_id, name, exc_info=error)
                     else:
                         log.error("account %s %s worker stopped unexpectedly", account_id, name)
         finally:
@@ -4761,7 +4876,8 @@ class Accounts:
         for delay in self.RECONNECT_DELAYS:
             await asyncio.sleep(delay)
             row = await self.store.account(account_id)
-            if (row is None or row["removed_at"] or account_id in self._stopping or account_id in self._starting
+            if (row is None or row["removed_at"] or self._shutting_down or account_id in self._api_changes
+                    or account_id in self._stopping or account_id in self._starting
                     or self._tasks.get(account_id, asyncio.current_task()) is not asyncio.current_task()):
                 return
             leftover = self.posters.get(account_id)
@@ -4860,6 +4976,7 @@ class Accounts:
             self._stopping.pop(account_id, None)
 
     async def stop_all(self) -> None:
+        self._shutting_down = True
         account_ids = list(self.posters.keys() | self._tasks.keys())
         if not account_ids:
             return
@@ -4873,6 +4990,10 @@ class Accounts:
             log.error("account %s did not stop in time", tasks[task])
 
     async def reconnect(self, account_id: int) -> bool:
+        async with self._account_changes.setdefault(account_id, asyncio.Lock()):
+            return await self._reconnect_account(account_id)
+
+    async def _reconnect_account(self, account_id: int) -> bool:
         row = await self.store.account(account_id)
         if row is None or row["removed_at"]:
             return False
@@ -4885,8 +5006,64 @@ class Accounts:
             return False
         return await self.start(row)
 
+    async def change_account_api(self, account_id: int, pair: tuple[int, str] | None) -> str:
+        """Try the new configuration in memory. Publish only after session verification."""
+        if pair is not None:
+            try:
+                pair = _parse_api(f"{pair[0]} {pair[1]}")
+            except ValueError:
+                return "unavailable"
+        async with self._account_changes.setdefault(account_id, asyncio.Lock()):
+            row = await self.store.account(account_id)
+            if self._shutting_down or not row or row["removed_at"] or not row["user_id"]:
+                return "unavailable"
+            if not _session_file(row["session"]).is_file():
+                return "unavailable"
+            self._api_changes.add(account_id)
+            committed = restored = False
+            try:
+                await self.stop(account_id)
+                # Reset trials must use shared credentials even while the old
+                # dedicated file remains in place for recovery after a crash.
+                credentials = pair if pair is not None else (self.cfg.api_id, self.cfg.api_hash)
+                connected = await self.start(row, quiet=True, api_change=True, pair=credentials)
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError
+                if connected and not self._shutting_down:
+                    _save_api(row["session"], pair)
+                    committed = True
+            except Exception as error:
+                log.warning("API update failed for account %s (%s)", account_id, type(error).__name__)
+            finally:
+                try:
+                    if not committed and not self._shutting_down:
+                        restoring = asyncio.create_task(self._restore_account_api(row))
+                        restored = await self._await_cleanup(restoring)
+                finally:
+                    self._api_changes.discard(account_id)
+            return "saved" if committed else "restored" if restored else "offline"
+
+    async def _restore_account_api(self, row: sqlite3.Row) -> bool:
+        # An interrupted or rejected trial never modifies the previous file.
+        # Close and drain the trial client before reopening the same session.
+        account_id = row["id"]
+        try:
+            await self.stop(account_id)
+            if await self.start(row, quiet=True, api_change=True):
+                return True
+        except Exception as error:
+            log.warning("API recovery failed for account %s (%s)", account_id, type(error).__name__)
+        if not self._shutting_down:
+            await self.store.update_account(account_id, status="error",
+                                            status_note="اتصال با تنظیمات قبلی برقرار نشد.")
+        return False
+
     async def remove(self, account_id: int) -> int:
         """Log the account out of Telegram and stop managing its groups."""
+        async with self._account_changes.setdefault(account_id, asyncio.Lock()):
+            return await self._remove_account(account_id)
+
+    async def _remove_account(self, account_id: int) -> int:
         row = await self.store.account(account_id)
         if row is None:
             return 0
@@ -4910,6 +5087,10 @@ class Accounts:
             if row["status"] != "needs_login":
                 await self._say(f"⚠️ {row['label']} حذف شد، ولی خروج از تلگرام تأیید نشد. "
                                 "در گوشی از تنظیمات › دستگاه‌ها، نشست Herald را ببند.")
+        try:
+            _save_api(row["session"], None)
+        except OSError:
+            log.warning("could not remove the API credential file for account %s", account_id)
         released = await self.store.release_account_groups(account_id)
         await self.store.update_account(account_id, removed_at=utcnow(), status="removed", enabled=0)
         return released
@@ -4932,7 +5113,7 @@ class Accounts:
             if row["phone"] and re.sub(r"\D", "", row["phone"]) == digits:
                 raise LoginError(f"این شماره قبلاً به‌عنوان «{row['label']}» اضافه شده.")
         session = self._new_session()
-        client = self.client_factory(session)
+        client = self._account_client(session)
         try:
             await client.connect()
         except (Exception, asyncio.CancelledError):
@@ -6489,6 +6670,9 @@ class Control:
             sender = await event.get_sender()
             if not isinstance(sender, User) or getattr(sender, "bot", False):
                 return
+            incoming = event.message.message or ""
+            if sender.id in self.cfg.admin_ids and _looks_like_api_credentials(incoming):
+                return
 
             name = " ".join(
                 filter(None, [getattr(sender, "first_name", ""), getattr(sender, "last_name", "")])
@@ -6496,7 +6680,6 @@ class Control:
             username = getattr(sender, "username", None)
             await self.store.touch_dm(sender.id, username, name)
             await self.store.bump_stat("dm_in")
-            incoming = event.message.message or ""
             message_id = getattr(event.message, "id", None)
             if message_id:
                 await self.store.record_ai_dm(
@@ -6650,7 +6833,23 @@ class Control:
         return chat.type == "private" and user is not None and user.id in self.cfg.admin_ids
 
     async def feed_message(self, m: Message) -> None:
-        if not (self._admin_pm(m.chat, m.from_user) or self.is_custom_reply(m)):
+        admin = self._admin_pm(m.chat, m.from_user)
+        pending = self.panel._waiting.get((m.chat.id, m.from_user.id)) if admin else None
+        if pending and pending[0].startswith("accountapi:") and self.panel.is_awaited(m):
+            await self.panel.on_input(m)
+            return
+        if _looks_like_api_credentials(m.text or m.caption or ""):
+            if m.chat.type == "private":
+                try:
+                    await m.delete()
+                except Exception:
+                    if admin:
+                        await self.bot.send_message(m.chat.id, "پیام را دستی حذف کن. API ثبت نشد.")
+                else:
+                    if admin:
+                        await self.bot.send_message(m.chat.id, "API ثبت نشد. از صفحه اکانت دوباره اقدام کن.")
+            return
+        if not (admin or self.is_custom_reply(m)):
             return
         for match, handler in self._routes:
             if match(m):
@@ -6669,17 +6868,25 @@ class Control:
 
     async def on_tg_message(self, event: Any) -> None:
         """Telethon -> panel. Cheap checks first: strangers cost nothing."""
+        secret_input = api_prompt = False
         try:
             if event.out:
                 return
-            if event.is_private and event.sender_id not in self.cfg.admin_ids:
+            secret_input = _looks_like_api_credentials(getattr(event.message, "message", "") or "")
+            pending = self.panel._waiting.get((event.chat_id, event.sender_id))
+            api_prompt = pending and pending[0].startswith("accountapi:")
+            if (event.is_private and event.sender_id not in self.cfg.admin_ids
+                    and not secret_input):
                 return
             if not event.is_private and event.chat_id != self.cfg.lead_chat_id:
                 return
             sender = await event.get_sender()
             await self.feed_message(Message.from_telethon(self.bot, event.message, sender))
-        except Exception:
-            log.exception("bot message handler failed")
+        except Exception as error:
+            if secret_input or api_prompt:
+                log.warning("API message handling failed (%s)", type(error).__name__)
+            else:
+                log.exception("bot message handler failed")
 
     async def on_tg_callback(self, event: Any) -> None:
         try:
@@ -8522,6 +8729,7 @@ class Panel:
             "aspn": self.r_acc_speed_step,
             "awarm": self.r_acc_warm,
             "arecon": self.r_acc_reconnect,
+            "ashared": self.r_api_shared,
             "adel": self.r_acc_delete,
             "adel!": self.r_acc_delete_yes,
         }
@@ -10053,6 +10261,10 @@ class Panel:
         "radar": ("🧪 <b>تست رادار</b>",
                   "هر پیامی بفرست تا ببینی رادار چطور تشخیصش می‌دهد و گزارش می‌شود یا نه. "
                   "می‌توانی پشت سر هم چند پیام بفرستی."),
+        "accountapi": ("🔑 <b>API اختصاصی اکانت</b>",
+                       "API ID و API Hash را در یک پیام با فاصله یا در دو خط بفرست. "
+                       "پیام از تلگرام عبور می‌کند و پیش از پردازش حذف می‌شود. "
+                       "اتصال و هویت فقط همین اکانت بررسی می‌شود. اعتبار هش با نشست فعلی قابل تأیید نیست."),
         "acc_phone": ("👤 <b>افزودن اکانت</b>",
                       "شماره تلفن اکانت را با کد کشور بفرست، مثلاً <code>+989121234567</code>.\n\n"
                       "پنل مرحلهٔ بعد و محل دریافت کد را طبق پاسخ تلگرام نشان می‌دهد. "
@@ -10092,7 +10304,13 @@ class Panel:
         if base not in self.PROMPTS:
             return View(toast="نامعتبر", alert=True)
         now = ""
-        if base in ("tedl", "tedn", "adfacts"):
+        if base == "accountapi":
+            if not self.c._admin_pm(cq.message.chat, cq.from_user):
+                return View(toast="دسترسی ندارید", alert=True)
+            row = await self.store.account(_arg([arg], 0))
+            if row is None or row["removed_at"]:
+                return View(toast="این اکانت فعال نیست.", alert=True)
+        elif base in ("tedl", "tedn", "adfacts"):
             r = await self.store.text_by_id(_arg([arg], 0))
             if r is None:
                 return View(toast="این متن دیگر وجود ندارد.", alert=True)
@@ -10114,6 +10332,8 @@ class Panel:
             mode, time.monotonic() + self.INPUT_TTL, cq.message.message_id
         )
         title, body = self.PROMPTS[base]
+        if base == "accountapi":
+            title += f" · {_esc(row['label'])} (#{row['id']})"
         text = (
             f"{title}\n{_SEP}\n{body}{current}\n\n"
             f"<i>تا {fa(self.INPUT_TTL // 60)} دقیقه منتظر می‌مانم. "
@@ -10139,6 +10359,8 @@ class Panel:
             view = await self.v_sources(kind="cooperation")
         elif mode == "voice":
             view = self.v_voices()
+        elif mode == "accountapi":
+            view = await self.v_account(_arg([arg], 0)) or await self.v_accounts()
         elif mode.startswith("acc_"):
             await self.mgr.login_cancel(cq.from_user.id)
             view = await self.v_accounts()
@@ -10182,6 +10404,7 @@ class Panel:
             "aibizterms": lambda m, a: self._take_lead_rule_field(m, a, "lead_terms"),
             "aibiztone": lambda m, a: self._take_lead_rule_field(m, a, "tone"),
             "radar": lambda m, a: self._take_radar(m),
+            "accountapi": lambda m, a: self._take_account_api(m, a, prompt=waiting),
             "acc_phone": lambda m, a: self._take_phone(m),
             "acc_qr_phone": lambda m, a: self._take_phone(m, qr=True),
             "acc_email": lambda m, a: self._take_login_email(m),
@@ -10195,10 +10418,14 @@ class Panel:
         try:
             view, done = await takers[mode](m, arg)
         except Exception as e:  # noqa: BLE001
-            log.exception("panel input failed")
-            if mode.startswith("acc_"):
-                await self.mgr.login_cancel(m.from_user.id)
-            view, done = View(f"❌ نشد: {_esc(str(e)[:150])}", _kb([_b(*HOME_BTN)])), True
+            if mode == "accountapi":
+                log.warning("API panel input failed (%s)", type(e).__name__)
+                view, done = View("❌ بررسی تنظیمات API کامل نشد.", _kb([_b(*HOME_BTN)])), True
+            else:
+                log.exception("panel input failed")
+                if mode.startswith("acc_"):
+                    await self.mgr.login_cancel(m.from_user.id)
+                view, done = View(f"❌ نشد: {_esc(str(e)[:150])}", _kb([_b(*HOME_BTN)])), True
 
         async def drop_prompt() -> None:  # it has served its purpose; keep the chat tidy
             try:
@@ -10563,6 +10790,11 @@ class Panel:
                          else _b("▶️ ادامه این اکانت", f"h:aen:{account_id}:1")])
         elif row["status"] != "needs_login":
             rows.append([_b("🔄 اتصال دوباره", f"h:arecon:{account_id}")])
+        custom = _api_file(row["session"]).exists()
+        lines.append("🔑 API: " + ("اختصاصی" if custom else "مشترک"))
+        rows.append([_b("🔑 تغییر API اختصاصی" if custom else "🔑 افزودن API اختصاصی", f"h:in:accountapi:{account_id}")])
+        if custom:
+            rows.append([_b("↩️ بازگشت به API مشترک", f"h:ashared:{account_id}")])
         rows.append([_b("🗑 حذف اکانت", f"h:adel:{account_id}")])
         rows.append([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
         return View("\n".join(lines), _kb(*rows))
@@ -10617,6 +10849,45 @@ class Panel:
         view = await self.v_account(account_id) or await self.v_accounts()
         view.toast = "▶️ این اکانت دوباره ارسال می‌کند" if on else "⏸ این اکانت دیگر ارسال و عضو نمی‌شود"
         return view
+
+    async def _apply_account_api(self, aid: int, pair: tuple[int, str] | None) -> View:
+        result = await self.mgr.change_account_api(aid, pair)
+        mode = "اختصاصی" if pair is not None else "مشترک"
+        note = {
+            "saved": f"API {mode} ذخیره شد. اتصال و هویت همین اکانت تأیید شد.",
+            "restored": "تغییر API ثبت نشد. تنظیمات قبلی حفظ شد و اکانت دوباره وصل شد.",
+            "offline": "تغییر API ثبت نشد. تنظیمات قبلی حفظ شد، ولی اتصال دوباره برقرار نشد.",
+            "unavailable": "تغییر API انجام نشد. اول وضعیت نشست این اکانت را بررسی کن.",
+        }[result]
+        return await self.v_account(aid, header=note + "\n") or await self.v_accounts(header=note)
+
+    async def _take_account_api(self, m: Message, arg: str, *,
+                                prompt: tuple[str, float, int] | None = None) -> tuple[View, bool]:
+        if not self.c._admin_pm(m.chat, m.from_user):
+            return View(), True
+        try:
+            await m.delete()
+        except Exception:
+            return View("پیام حذف نشد. خودت حذفش کن. چیزی ذخیره نشد."), True
+        key = (m.chat.id, m.from_user.id)
+        if prompt is not None and (self._waiting.get(key) != prompt or time.monotonic() > prompt[1]):
+            return View("مهلت این درخواست تمام شد. API ثبت نشد."), True
+        try:
+            pair = _parse_api(m.text or "")
+        except ValueError:
+            return View("شناسه عددی و هش ۳۲ کاراکتری هگز را با فاصله دوباره بفرست."), False
+        if prompt is not None:
+            self._waiting.pop(key, None)
+        return await self._apply_account_api(_arg([arg], 0), pair), True
+
+    async def r_api_shared(self, cq, args) -> View:
+        aid = _arg(args, 0)
+        if not self.c._admin_pm(cq.message.chat, cq.from_user):
+            return View(toast="دسترسی ندارید", alert=True)
+        if args[1:] != ["yes"]:
+            return View("کلید اختصاصی حذف و این اکانت با API مشترک دوباره متصل شود؟",
+                        _kb([_b("بله", f"h:ashared:{aid}:yes"), _b("انصراف", f"h:acc:{aid}")]))
+        return await self._apply_account_api(aid, None)
 
     async def r_acc_reconnect(self, cq, args) -> View:
         account_id = _arg(args, 0)
@@ -10980,7 +11251,7 @@ async def maintenance_loop(store: Store) -> None:
 
 
 async def cmd_setup(cfg: Config) -> None:
-    client = TelegramClient(cfg.session, cfg.api_id, cfg.api_hash, entity_cache_limit=400)
+    client = TelegramClient(cfg.session, *account_api(cfg, cfg.session), entity_cache_limit=400)
     await client.start()
     me = await client.get_me()
     print(f"وارد شدیم به عنوان {me.username or me.id}")
