@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import os
 import signal
 import tempfile
@@ -30,6 +31,9 @@ def supergroup(channel_id, **fields):
         id=channel_id, title=f"group {channel_id}", photo=tl_types.ChatPhotoEmpty(),
         date=datetime.now(timezone.utc) - timedelta(days=30), megagroup=True, access_hash=1, **fields,
     )
+
+
+INVITE = tl_types.ChatInvite("group", tl_types.PhotoEmpty(1), 1, color=0, channel=True, megagroup=True)
 
 
 class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
@@ -124,9 +128,13 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(any(isinstance(r, functions.channels.JoinChannelRequest) for r in requests), asks)
 
     async def test_flood_wait_after_already_member_answer_is_respected(self):
+        checks = itertools.count()
+
         async def answer(request):
             if isinstance(request, functions.messages.ImportChatInviteRequest):
                 raise errors.UserAlreadyParticipantError(request)
+            if next(checks) == 0:
+                return INVITE
             raise errors.FloodWaitError(request, capture=120)
 
         self.client.side_effect = answer
@@ -137,9 +145,13 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await self.store.next_join())  # still queued
 
     async def test_failed_lookup_after_already_member_answer_does_not_stay_queued(self):
+        checks = itertools.count()
+
         async def answer(request):
             if isinstance(request, functions.messages.ImportChatInviteRequest):
                 raise errors.UserAlreadyParticipantError(request)
+            if next(checks) == 0:
+                return INVITE
             raise errors.InviteHashExpiredError(request)
 
         self.client.side_effect = answer
