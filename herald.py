@@ -1096,8 +1096,6 @@ class Store:
 
     async def is_vpn_approved(self, chat_id: int) -> bool:
         return chat_id in self.vpn_ok
-        rows = await self.q("SELECT 1 FROM vpn_approved WHERE chat_id=?", (chat_id,))
-        return bool(rows)
 
     async def lead_exists(self, group_id: int, msg_id: int) -> bool:
         rows = await self.q(
@@ -1713,7 +1711,6 @@ class Store:
         jobs = [
             ("DELETE FROM post_log WHERE sent_at<?", ago(30)),
             ("DELETE FROM activity WHERE day<?", local_day(30)),
-            ("DELETE FROM census WHERE day<?", local_day(14)),
             ("DELETE FROM account_events WHERE at<?", ago(7)),
             # candidate messages that were never reported or rated
             ("DELETE FROM vpn_lead_candidates WHERE created_at<? AND NOT EXISTS (SELECT 1 FROM vpn_lead_feedback f "
@@ -1796,41 +1793,6 @@ class Store:
             "SELECT hour, SUM(n) n FROM activity WHERE day>=? GROUP BY hour ORDER BY hour",
             (cutoff,),
         )
-
-    async def record_census(self, group_id: int, last_id: int) -> None:
-        await self.ex(
-            "CREATE TABLE IF NOT EXISTS census ("
-            "group_id INTEGER, day TEXT, last_id INTEGER, "
-            "PRIMARY KEY (group_id, day))"
-        )
-        local = datetime.now(timezone.utc) + timedelta(hours=self.tz_offset)
-        await self.ex(
-            "INSERT INTO census(group_id,day,last_id) VALUES(?,?,?) "
-            "ON CONFLICT(group_id,day) DO UPDATE SET last_id=excluded.last_id",
-            (group_id, local.strftime("%Y-%m-%d"), last_id),
-        )
-
-    async def census_activity(self, days: int = 7) -> dict[int, float]:
-        """میانگین پیام روزانه از روی اختلاف آیدی‌ها."""
-        await self.ex(
-            "CREATE TABLE IF NOT EXISTS census ("
-            "group_id INTEGER, day TEXT, last_id INTEGER, "
-            "PRIMARY KEY (group_id, day))"
-        )
-        cutoff = (
-            datetime.now(timezone.utc) + timedelta(hours=self.tz_offset) - timedelta(days=days)
-        ).strftime("%Y-%m-%d")
-        rows = await self.q(
-            "SELECT group_id, MIN(last_id) lo, MAX(last_id) hi, COUNT(*) n "
-            "FROM census WHERE day>=? GROUP BY group_id",
-            (cutoff,),
-        )
-        out: dict[int, float] = {}
-        for r in rows:
-            if r["n"] < 2:
-                continue  # هنوز دو نقطه نداریم، قضاوت نکن
-            out[r["group_id"]] = (r["hi"] - r["lo"]) / max(1, r["n"] - 1)
-        return out
 
     async def group_activity(self, days: int = 7) -> dict[int, float]:
         """Average messages per day for each group."""
@@ -4145,24 +4107,6 @@ class Poster:
         label = "↪️ از قبل عضو بودیم" if already_member else "✅ عضو شدیم"
         await self._say(f"{label}: {getattr(entity, 'title', link)}")
 
-    async def daily_census(self) -> None:
-        """روزی یک بار تعداد پیام هر گروه را از تلگرام می‌پرسد.
-        به‌جای گوش دادن به تک‌تک پیام‌ها، فقط آیدی آخرین پیام را
-        می‌گیرد. اختلافش با دیروز یعنی تعداد پیام ۲۴ ساعت."""
-        while True:
-            try:
-                for g in await self.store.active_groups(self.account_id):
-                    try:
-                        msgs = await self.client.get_messages(g["chat_id"], limit=1)
-                        last_id = msgs[0].id if msgs else 0
-                        await self.store.record_census(g["chat_id"], last_id)
-                        await asyncio.sleep(3)
-                    except Exception:
-                        log.debug("census failed for %s", g["chat_id"], exc_info=True)
-            except Exception:
-                log.exception("census loop error")
-            await asyncio.sleep(24 * 3600)
-
     PRUNE_GRACE = timedelta(hours=24)  # warning before leaving
     PRUNE_PER_DAY = 10                  # at most this many low-activity leaves per account per day
     PRUNE_CONFIRMS = 15                 # Telegram look-ups per round, to stay gentle
@@ -6221,11 +6165,12 @@ class Control:
         return len(rows)
 
     async def on_reply(self, m: Message) -> None:
-        """A reply in the admin chat goes back to whoever wrote in."""
+        """Forward a DM reply or handle links in other admin replies."""
         if not m.reply_to_message:
             return
         found = await self.store.user_for_control_msg(m.reply_to_message.message_id)
         if found is None:
+            await self.on_bare_link(m)
             return
         user_id, account_id = found
         if not await self.store.knows_user(user_id):
@@ -9619,7 +9564,7 @@ class Panel:
                 self.c.lead_ai.base_url(url)
             except LeadAIError:
                 toast, alert = "اول با «🔗 آدرس API» یک آدرس معتبر وارد کن.", True
-            if not toast and key == "lead_ai_auto" and not st.get("lead_ai"):
+            if not toast and key == "lead_ai_auto" and not self.st.get("lead_ai"):
                 toast, alert = "اول پیشنهاد پاسخ با هوش مصنوعی را روشن کن.", True
         if not toast:
             if new == current:
