@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# =========================================================================
+#  Herald — نصب امن نسخهٔ جدید و برگشت به نسخهٔ قبل
+#
+#  نصب (داخل پوشهٔ نسخهٔ جدید؛ مسیر، پوشهٔ ربات روی سرور است):
+#     bash herald_update.sh /root/herald
+#  برگشت به نسخهٔ قبل (داخل پوشهٔ ربات):
+#     bash herald_update.sh --rollback
+#
+#  نصب: بکاپ کد، ‎.env و دیتابیس ← تست نسخهٔ جدید روی کپی دیتابیس ← نصب و
+#  ری‌استارت ← اگر ربات بالا نیامد، برگشت خودکار.
+#  برگشت فقط کد را عوض می‌کند. دیتابیس، ‎.env و نشست اکانت‌ها دست نمی‌خورند.
+#
+#  متغیرهای اختیاری: SERVICE (اسم سرویس)، PYTHON (پایتون ربات)، VERIFY_SECONDS
+# =========================================================================
+set -Eeuo pipefail
+umask 077  # backups hold .env and the database
+
+CODE=(herald.py herald_sales.py herald_sales_playbook.json herald_sales_sync.py requirements.txt)
+TOOL=herald_update.sh
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERIFY_SECONDS="${VERIFY_SECONDS:-30}"
+
+ok()   { printf '  ✓ %s\n' "$*"; }
+info() { printf '  • %s\n' "$*"; }
+warn() { printf '  ! %s\n' "$*"; }
+die()  { printf '\n  ✗ %s\n\n' "$*" >&2; exit 1; }
+
+MODE=install
+if [[ "${1:-}" == --rollback ]]; then MODE=rollback; shift; fi
+DIR="${1:-$PWD}"
+[[ -f "$DIR/herald.py" ]] || die "herald.py در $DIR پیدا نشد. مسیر پوشهٔ ربات را بده."
+DIR="$(cd "$DIR" && pwd)"
+
+SUDO=""
+if [[ $EUID -ne 0 ]] && command -v sudo >/dev/null; then SUDO=sudo; fi
+
+# ---- the systemd service and the python it runs with --------------------
+HAVE_SYSTEMD=0
+if command -v systemctl >/dev/null; then
+    if [[ -z "${SERVICE:-}" ]]; then
+        mapfile -t found < <(grep -lF "$DIR/herald.py" /etc/systemd/system/*.service /lib/systemd/system/*.service 2>/dev/null || true)
+        [[ ${#found[@]} -le 1 ]] || die "چند سرویس پیدا شد. اسمش را بده:  SERVICE=اسم bash $TOOL ..."
+        SERVICE=herald
+        [[ ${#found[@]} -eq 0 ]] || SERVICE="$(basename "${found[0]}" .service)"
+        if $SUDO systemctl cat "$SERVICE" >/dev/null 2>&1; then HAVE_SYSTEMD=1; fi
+    else
+        $SUDO systemctl cat "$SERVICE" >/dev/null 2>&1 || die "سرویس $SERVICE پیدا نشد"
+        HAVE_SYSTEMD=1
+    fi
+fi
+
+put_files() {  # $1 = source folder, $2.. = names; each file is replaced atomically
+    local from="$1" name; shift
+    for name in "$@"; do
+        [[ -f "$from/$name" ]] || continue
+        if [[ -f "$DIR/$name" ]]; then cp -p "$DIR/$name" "$DIR/$name.tmp" || return 1; fi  # keeps owner and mode
+        cat "$from/$name" > "$DIR/$name.tmp" || return 1
+        mv -f "$DIR/$name.tmp" "$DIR/$name" || return 1
+    done
+}
+
+START_TS=""
+restart_and_verify() {
+    local before after state i
+    START_TS="$(date '+%Y-%m-%d %H:%M:%S')"
+    $SUDO systemctl restart "$SERVICE" || return 1
+    before="$($SUDO systemctl show -p NRestarts --value "$SERVICE" || true)"
+    info "ربات ری‌استارت شد؛ $VERIFY_SECONDS ثانیه زیر نظرش دارم..."
+    for ((i = 0; i < VERIFY_SECONDS; i++)); do
+        sleep 1
+        state="$($SUDO systemctl is-active "$SERVICE" || true)"
+        [[ "$state" != failed && "$state" != inactive ]] || return 1
+    done
+    after="$($SUDO systemctl show -p NRestarts --value "$SERVICE" || true)"
+    [[ "$state" == active && "$after" == "$before" ]]  # a changed counter means it crashed
+}
+
+show_log() { $SUDO journalctl -u "$SERVICE" --since "$START_TS" --no-pager -n 40 2>/dev/null | sed 's/^/      /' || true; }
+
+same_code() {  # is the code in folder $1 what is installed now?
+    local name
+    for name in "${CODE[@]}"; do
+        [[ ! -f "$1/$name" ]] || cmp -s "$1/$name" "$DIR/$name" || return 1
+    done
+}
+
+# ---- rollback -----------------------------------------------------------
+if [[ "$MODE" == rollback ]]; then
+    target=""
+    for folder in "$DIR"/backups/version-*/; do  # sorted by date; the last one that differs wins
+        if [[ -f "$folder/herald.py" ]] && ! same_code "$folder"; then target="${folder%/}"; fi
+    done
+    [[ -n "$target" ]] || die "نسخهٔ قبلی در $DIR/backups پیدا نشد. چیزی عوض نشد."
+    put_files "$target" "${CODE[@]}" || die "کپی فایل‌ها کامل نشد؛ دستور را دوباره اجرا کن."
+    ok "کد به نسخهٔ $(basename "$target") برگشت"
+    if [[ $HAVE_SYSTEMD -eq 0 ]]; then
+        warn "سرویس پیدا نشد؛ ربات را خودت ری‌استارت کن."
+    elif restart_and_verify; then
+        ok "ربات با نسخهٔ قبلی روشن است"
+    else
+        show_log
+        die "ربات بالا نیامد. لاگ بالا را ببین."
+    fi
+    info "دیتابیس دست نخورد. نسخهٔ آن زمانش اینجاست: $target/herald.db"
+    exit 0
+fi
+
+# ---- install ------------------------------------------------------------
+[[ "$SRC" != "$DIR" ]] || die "این پوشهٔ خود ربات است. اسکریپت را از پوشهٔ نسخهٔ جدید اجرا کن:  bash $TOOL $DIR"
+for name in "${CODE[@]}"; do [[ -f "$SRC/$name" ]] || die "فایل $name کنار اسکریپت نیست."; done
+if same_code "$SRC"; then ok "همین نسخه از قبل نصب است."; exit 0; fi
+
+if [[ -z "${PYTHON:-}" && $HAVE_SYSTEMD -eq 1 ]]; then
+    PYTHON="$($SUDO systemctl show -p ExecStart --value "$SERVICE" | grep -o 'path=[^ ;]*' | head -1 | cut -d= -f2 || true)"
+    [[ "$(basename "${PYTHON:-x}")" == python* ]] || PYTHON=""
+fi
+for candidate in "$DIR/.venv/bin/python" "$DIR/venv/bin/python" "$(command -v python3 || true)"; do
+    if [[ -z "${PYTHON:-}" && -x "$candidate" ]]; then PYTHON="$candidate"; fi
+done
+[[ -x "${PYTHON:-}" ]] || die "پایتون پیدا نشد. با PYTHON=/path/to/python اجرا کن."
+
+# 1. backup (herald.py itself decides where the database is)
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+BK="$DIR/backups/version-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$DIR/backups"
+mkdir "$BK"
+for name in "${CODE[@]}" "$TOOL" .env; do
+    [[ ! -f "$DIR/$name" ]] || cp -p "$DIR/$name" "$BK/$name"
+done
+for name in "${CODE[@]}" "$TOOL"; do cp "$SRC/$name" "$STAGE/$name"; done
+[[ ! -f "$DIR/.env" ]] || cp "$DIR/.env" "$STAGE/.env"
+if ! (cd "$DIR" && "$PYTHON" -B - "$STAGE" "$DIR" "$BK/herald.db") <<'PY'
+import os, sqlite3, sys
+stage, live, backup = sys.argv[1:]
+sys.path.insert(0, stage)
+import herald
+herald.load_env()
+source = os.path.join(live, os.getenv("DB_PATH") or "herald.db")
+if not os.path.isfile(source):
+    sys.exit(f"  دیتابیس پیدا نشد: {source}")
+src, dst = sqlite3.connect(source), sqlite3.connect(backup)
+src.backup(dst)  # consistent even while the bot is writing
+if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+    sys.exit("  دیتابیس سالم نیست")
+dst.close(); src.close()
+PY
+then
+    rm -rf "$BK"
+    die "بکاپ انجام نشد و چیزی عوض نشد. اگر کتابخانه‌ای کم است:  $PYTHON -m pip install -r $SRC/requirements.txt"
+fi
+ok "بکاپ: $BK"
+
+# 2. the new version must upgrade a copy of the database and draw the panel
+cp "$BK/herald.db" "$STAGE/test.db"
+if ! (cd "$STAGE" && DB_PATH="$STAGE/test.db" "$PYTHON" -B - "$STAGE") <<'PY'
+import asyncio, sys
+sys.path.insert(0, sys.argv[1])
+import herald
+herald.load_env()
+if not herald.TELEGRAM_READY:
+    sys.exit("  کتابخانهٔ telethon نصب نیست")
+
+async def main():
+    cfg = herald.Config()
+    store = herald.Store(cfg.db_path, cfg.tz_offset)
+    try:
+        settings = herald.Settings(store, cfg)
+        await settings.load()
+        manager = herald.Accounts(store, cfg, settings)  # nothing connects to Telegram here
+        panel = herald.Control(herald.Bot(None), store, cfg, manager).panel
+        for view in (await panel.v_home(), await panel.v_groups(0), await panel.v_texts(0), await panel.v_queue(),
+                     await panel.v_settings(), await panel.v_accounts(), await panel.v_prune()):
+            assert view.text
+    finally:
+        store.close()
+
+asyncio.run(main())
+PY
+then
+    rm -rf "$BK"
+    die "تست نسخهٔ جدید رد شد و چیزی عوض نشد. اگر کتابخانه‌ای کم است:  $PYTHON -m pip install -r $SRC/requirements.txt"
+fi
+ok "نسخهٔ جدید روی کپی دیتابیس درست کار کرد"
+
+# 3. install, watch, and go back by itself if the bot does not stay up
+if ! put_files "$STAGE" "${CODE[@]}" "$TOOL"; then
+    put_files "$BK" "${CODE[@]}" || true
+    die "کپی فایل‌ها کامل نشد؛ نسخهٔ قبلی برگردانده شد."
+fi
+ok "فایل‌ها نصب شد"
+if [[ $HAVE_SYSTEMD -eq 0 ]]; then
+    warn "سرویس پیدا نشد؛ ربات را خودت ری‌استارت کن."
+elif ! restart_and_verify; then
+    show_log
+    warn "ربات با نسخهٔ جدید بالا نیامد؛ برگشت خودکار..."
+    put_files "$BK" "${CODE[@]}" || die "برگرداندن فایل‌ها کامل نشد. بکاپ: $BK"
+    if restart_and_verify; then die "نسخهٔ قبلی برگشت و ربات روشن است. نسخهٔ جدید نصب نشد."; fi
+    show_log
+    die "ربات با نسخهٔ قبلی هم بالا نیامد. لاگ بالا را ببین. بکاپ: $BK"
+else
+    ok "ربات با نسخهٔ جدید روشن است"
+fi
+info "برگشت به نسخهٔ قبل:  cd $DIR && bash $TOOL --rollback"
