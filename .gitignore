@@ -1,0 +1,5 @@
+.env
+*.session
+*.session-*
+*.session.api
+__pycache__/
