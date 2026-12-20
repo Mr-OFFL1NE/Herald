@@ -2,12 +2,16 @@ import asyncio
 import os
 import signal
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from telethon import errors
+from telethon.extensions import BinaryReader
+from telethon.tl import functions
 from telethon.tl import types as tl_types
 
 import herald
@@ -85,6 +89,44 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after["confirmed_mute_until"], before["confirmed_mute_until"])
         self.assertEqual(after["joined_at"], before["joined_at"])
         self.assertEqual(await self.store.joins_today(self.account_id), 0)
+
+    async def test_public_group_is_joined_unless_telegram_says_we_are_in(self):
+        # Round-trip through Telegram's wire format: this is what get_entity returns.
+        cases = {"not a member": ({"left": True}, True), "member": ({}, False),
+                 "incomplete answer": ({"min": True}, True)}
+        for number, (name, (fields, asks)) in enumerate(cases.items(), 40):
+            with self.subTest(name):
+                chat = BinaryReader(bytes(supergroup(number, username=f"group_{number}", **fields))).tgread_object()
+                self.client.reset_mock()
+                self.client.get_entity.return_value = chat
+                await self.store.queue_join(f"https://t.me/group_{number}")
+                await self.poster()._do_join(await self.store.next_join())
+                requests = [call.args[0] for call in self.client.await_args_list]
+                self.assertEqual(any(isinstance(r, functions.channels.JoinChannelRequest) for r in requests), asks)
+
+    async def test_flood_wait_after_already_member_answer_is_respected(self):
+        async def answer(request):
+            if isinstance(request, functions.messages.ImportChatInviteRequest):
+                raise errors.UserAlreadyParticipantError(request)
+            raise errors.FloodWaitError(request, capture=120)
+
+        self.client.side_effect = answer
+        await self.store.queue_join("https://t.me/+secretInvite")
+        poster = self.poster()
+        await poster._do_join(await self.store.next_join())
+        self.assertGreater(poster.join_blocked_until, time.monotonic() + 100)
+        self.assertIsNotNone(await self.store.next_join())  # still queued
+
+    async def test_failed_lookup_after_already_member_answer_does_not_stay_queued(self):
+        async def answer(request):
+            if isinstance(request, functions.messages.ImportChatInviteRequest):
+                raise errors.UserAlreadyParticipantError(request)
+            raise errors.InviteHashExpiredError(request)
+
+        self.client.side_effect = answer
+        await self.store.queue_join("https://t.me/+secretInvite")
+        await self.poster()._do_join(await self.store.next_join())
+        self.assertIsNone(await self.store.next_join())
 
     # -- one unavailable account must not block the shared queue ----------
 
@@ -231,7 +273,7 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
                 saved.close()
             return finished, result, stats, order
 
-    async def test_sigterm_saves_counters_after_stopping_accounts(self):
+    async def test_sigterm_saves_counters_and_stops_accounts(self):
         # Keep a failing implementation from killing the test process.
         previous = signal.signal(signal.SIGTERM, lambda *_: None)
         self.addCleanup(signal.signal, signal.SIGTERM, previous)
@@ -240,6 +282,25 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result)
         self.assertEqual(stats.get("posts"), 7)
         self.assertEqual(order, ["account", "store"])
+
+    async def test_shutdown_finishes_when_a_service_ignores_cancellation(self):
+        release = asyncio.Event()
+
+        async def stubborn():
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass
+
+        task = asyncio.create_task(stubborn())
+        await asyncio.sleep(0)
+        with patch.object(herald, "CLOSE_TIMEOUT", 0.05, create=True):
+            closing = asyncio.create_task(herald._cancel_all(task))
+            done, _ = await asyncio.wait({closing}, timeout=2)
+        release.set()
+        await asyncio.gather(closing, task, return_exceptions=True)
+        self.assertTrue(done)
 
     async def test_lost_control_bot_ends_the_run_with_an_error(self):
         finished, result, _, order = await self.run_until(lambda closed: closed.set_result(None))

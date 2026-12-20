@@ -4046,9 +4046,14 @@ class Poster:
                     if isinstance(check, tl_types.ChatInviteAlready):
                         entity = candidate
                         already_member = True
-                updates = None if already_member else await self.client(
-                    functions.messages.ImportChatInviteRequest(invite_hash)
-                )
+                updates = None
+                if not already_member:
+                    try:
+                        updates = await self.client(functions.messages.ImportChatInviteRequest(invite_hash))
+                    except UserAlreadyParticipantError:
+                        already_member = True
+                        check = await self.client(functions.messages.CheckChatInviteRequest(invite_hash))
+                        entity = getattr(check, "chat", None)
                 # Telegram does not always echo the chat back the same way, so
                 # ask separately rather than treating a quiet success as a
                 # failure - which is what made joined groups report as errors.
@@ -4073,24 +4078,13 @@ class Poster:
                     await self.store.finish_join(job["id"], conflict[0], conflict[1][:120], acc)
                     await self._say(f"{conflict[1]}: {link}")
                     return
-                already_member = isinstance(entity, Channel) and not entity.left
+                # Telegram sets `left` for "left or never joined"; a `min` answer may omit it.
+                already_member = isinstance(entity, Channel) and not entity.left and not entity.min
                 if not already_member:
-                    await self.client(functions.channels.JoinChannelRequest(entity))
-        except UserAlreadyParticipantError:
-            already_member = True
-            if invite_hash:
-                check = await self.client(
-                    functions.messages.CheckChatInviteRequest(invite_hash)
-                )
-                entity = getattr(check, "chat", None)
-                if entity is None:
-                    await self.store.finish_join(job["id"], "joined", account_id=acc)
-                    await self.sync_dialogs()
-                    await self.store.approve_active_groups()
-                    await self._say(f"از قبل عضو بودیم؛ گروه‌های فعال برای پایش تأیید شدند: {link}")
-                    return
-            else:
-                entity = await self.client.get_entity(link)
+                    try:
+                        await self.client(functions.channels.JoinChannelRequest(entity))
+                    except UserAlreadyParticipantError:
+                        already_member = True
         except InviteRequestSentError:
             await self.store.finish_join(job["id"], "requested", account_id=acc)
             await self._say(f"📨 درخواست عضویت فرستاده شد، منتظر تأیید ادمین: {link}")
@@ -4121,6 +4115,10 @@ class Poster:
             await self.store.finish_join(job["id"], "joined", account_id=acc)
             await self.sync_dialogs()
             await self.store.approve_active_groups()
+            if already_member:
+                await self._say(f"از قبل عضو بودیم؛ گروه‌های فعال برای پایش تأیید شدند: {link}")
+                return
+            await self.store.bump_stat("joins")
             await self._say(f"✅ عضویت ثبت شد و گروه‌های فعال برای پایش سرنخ تأیید شدند: {link}")
             return
 
@@ -4313,6 +4311,9 @@ class LoginFlow:
         return tl_types.EmailVerifyPurposeLoginSetup(self.phone.removeprefix("+"), self.sent.phone_code_hash)
 
 
+CLOSE_TIMEOUT = 10  # seconds one clean-up step may take, so a dead network cannot block shutdown
+
+
 def _session_file(session: str) -> Path:
     return Path(session if session.endswith(".session") else session + ".session")
 
@@ -4396,7 +4397,20 @@ class Accounts:
     async def start_all(self) -> None:
         await self.store.ensure_first_account(self.cfg.session)
         for row in await self.store.accounts():
-            await self.start(row)
+            account_id = row["id"]
+            if await self.start(row):
+                continue
+            row = await self.store.account(account_id)
+            if row["status"] == "error" and account_id not in self._tasks:
+                self._tasks[account_id] = asyncio.create_task(self._retry_start(account_id, row["label"]))
+
+    async def _retry_start(self, account_id: int, label: str) -> None:
+        """Keep trying an account that could not connect when the bot started."""
+        try:
+            await self._reconnect_loop(account_id, label)
+        finally:
+            if self._tasks.get(account_id) is asyncio.current_task():
+                self._tasks.pop(account_id, None)
 
     async def start(self, row: sqlite3.Row, client: Any = None, quiet: bool = False) -> bool:
         """Connect one account and start its loops."""
@@ -4435,7 +4449,7 @@ class Accounts:
             finally:
                 self._starting.pop(account_id, None)
                 if poster is not None and not started:
-                    await self._await_cleanup(asyncio.create_task(self._close_account(poster)))
+                    await self._await_cleanup(asyncio.create_task(self._release(poster)))
 
     async def _start_account(self, row: sqlite3.Row, poster: Poster, quiet: bool) -> bool:
         account_id, label, client = poster.account_id, poster.label, poster.client
@@ -4531,36 +4545,41 @@ class Accounts:
         poster.online = False
         # Keep the Telegram watcher alive during logout. Cancelling it first can
         # disconnect Telethon before it can send the logout request.
-        background = (*workers[1:], *poster._checks)
-        for task in background:
-            task.cancel()
-        await asyncio.gather(*background, return_exceptions=True)
+        await _cancel_all(*workers[1:], *poster._checks)
         if self._stopping.get(account_id) and client.is_connected():
             try:
-                await client.log_out()
+                await asyncio.wait_for(client.log_out(), CLOSE_TIMEOUT)
             except Exception:
                 log.warning("could not log out account %s", account_id, exc_info=True)
         if workers:
-            workers[0].cancel()
-            await asyncio.gather(workers[0], return_exceptions=True)
+            await _cancel_all(workers[0])  # Telethon disconnects here too
         if client.is_connected():
             try:
-                await client.disconnect()
+                await asyncio.wait_for(client.disconnect(), CLOSE_TIMEOUT)
             except Exception:
                 log.exception("could not disconnect account %s", account_id)
         # A Telegram handler may have scheduled a delayed check while the other
         # workers were winding down.
-        remaining = tuple(poster._checks)
-        for task in remaining:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*remaining, return_exceptions=True)
+        await _cancel_all(*poster._checks)
         if client.is_connected():
             # Keep ownership so a second client cannot open the same session.
             return False
         if self.posters.get(account_id) is poster:
             self.posters.pop(account_id, None)
         return True
+
+    async def _release(self, poster: Poster, workers: tuple[asyncio.Task, ...] = ()) -> bool:
+        """Close an account; an error on the way must not leave a dead poster registered."""
+        account_id = poster.account_id
+        try:
+            return await self._close_account(poster, workers)
+        except Exception:
+            log.exception("clean-up of account %s failed", account_id)
+            if poster.client.is_connected():
+                return False
+            if self.posters.get(account_id) is poster:
+                self.posters.pop(account_id, None)
+            return True
 
     async def _run_account(self, poster: Poster) -> None:
         account_id = poster.account_id
@@ -4588,32 +4607,32 @@ class Accounts:
                     else:
                         log.error("account %s %s worker stopped unexpectedly", account_id, name)
         finally:
-            try:
-                disconnected = await self._await_cleanup(asyncio.create_task(self._close_account(poster, workers)))
-            except Exception:
-                # Reconnecting must not depend on a flawless clean-up.
-                log.exception("clean-up of account %s failed", account_id)
-                disconnected = not poster.client.is_connected()
-                if disconnected and self.posters.get(account_id) is poster:
-                    self.posters.pop(account_id, None)
+            disconnected = await self._await_cleanup(asyncio.create_task(self._release(poster, workers)))
 
         if account_id in self._stopping:
             return
 
         if not disconnected:
-            await self.store.update_account(account_id, status="error", status_note="اتصال قبلی تلگرام بسته نشد.")
-            await self._say(f"🔴 {poster.label} متوقف شد. اتصال قبلی بسته نشد. لاگ سرور را بررسی کن.")
-            return
-
+            reason = "اتصال قبلی تلگرام بسته نشد"
         await self.store.update_account(account_id, status="error", status_note=reason)
         await self._say(f"🔴 {poster.label} قطع شد. {reason}. "
                         "خودم دوباره وصلش می‌کنم؛ بقیه اکانت‌ها کار می‌کنند.")
+        await self._reconnect_loop(account_id, poster.label)
+
+    async def _reconnect_loop(self, account_id: int, label: str) -> None:
         for delay in self.RECONNECT_DELAYS:
             await asyncio.sleep(delay)
             row = await self.store.account(account_id)
-            if (row is None or row["removed_at"] or account_id in self.posters or account_id in self._stopping
+            if (row is None or row["removed_at"] or account_id in self._stopping or account_id in self._starting
                     or self._tasks.get(account_id, asyncio.current_task()) is not asyncio.current_task()):
                 return
+            leftover = self.posters.get(account_id)
+            if leftover is not None:
+                if leftover.online:
+                    return
+                # Its session is still open: close that first, never open a second client.
+                if not await self._await_cleanup(asyncio.create_task(self._release(leftover))):
+                    continue
             if await self.start(row, quiet=True):
                 await self._say(f"🟢 {row['label']} دوباره وصل شد.")
                 return
@@ -4621,7 +4640,7 @@ class Accounts:
             if row is not None and row["status"] == "needs_login":
                 await self._say(f"🔴 {row['label']}: نشست معتبر نیست؛ باید دوباره اضافه شود.")
                 return
-        await self._say(f"🔴 {poster.label} وصل نشد. از پنل «🔄 اتصال دوباره» را بزن.")
+        await self._say(f"🔴 {label} وصل نشد. از پنل «🔄 اتصال دوباره» را بزن.")
 
     # -- speed: warm-up and the automatic brake ------------------------------
 
@@ -4696,7 +4715,7 @@ class Accounts:
             # workers. The startup lock prevents opening a new client mid-close.
             async with self._start_locks.setdefault(account_id, asyncio.Lock()):
                 poster = self.posters.get(account_id)
-                if poster is not None and not await self._close_account(poster):
+                if poster is not None and not await self._release(poster):
                     raise RuntimeError(f"could not disconnect account {account_id}")
         finally:
             self._stop_tasks.pop(account_id, None)
@@ -6346,8 +6365,11 @@ class Control:
                 head += f" · @{_esc(username)}"
             poster = self.mgr.poster(account_id)
             to = f"  →  👤 {_esc(poster.label)}" if poster and len(self.mgr.posters) > 1 else ""
-            # Telegram rejects a message over 4096 characters, header included.
-            shown = incoming if len(incoming) <= 3500 else incoming[:3500] + "… (ادامه در خود گفتگو)"
+            # Telegram rejects a message over 4096 characters, header included. HTML escapes
+            # are decoded before sending, but an emoji can take two UTF-16 units.
+            shown = incoming.encode("utf-16-le")[:7000].decode("utf-16-le", "ignore")
+            if shown != incoming:
+                shown += "… (ادامه در خود گفتگو)"
             msg = await self.bot.send_message(
                 self.cfg.control_chat_id,
                 f"📩 <b>{head}</b>  <code>{sender.id}</code>{to}\n\n"
@@ -10858,9 +10880,11 @@ async def cmd_run(cfg: Config) -> None:
             await store.flush_activity()
         except sqlite3.Error:
             log.exception("could not save counters before shutdown")
-        await _cancel_all(serving, stopping)
-        await mgr.stop_all()
-        store.close()
+        try:
+            await _cancel_all(serving, stopping)
+            await mgr.stop_all()
+        finally:
+            store.close()
         try:
             loop.remove_signal_handler(signal.SIGTERM)
         except NotImplementedError:
@@ -10868,9 +10892,17 @@ async def cmd_run(cfg: Config) -> None:
 
 
 async def _cancel_all(*tasks: asyncio.Task) -> None:
+    """Cancel tasks and wait for them, but not forever."""
     for task in tasks:
         task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    if not tasks:
+        return
+    done, pending = await asyncio.wait(tasks, timeout=CLOSE_TIMEOUT)
+    for task in done:
+        if not task.cancelled():
+            task.exception()  # mark as seen
+    if pending:
+        log.error("%s tasks did not stop in time", len(pending))
 
 
 async def _watch_control_bot(client: Any) -> None:
