@@ -4335,6 +4335,7 @@ class Accounts:
         self.posters: dict[int, Poster] = {}
         self._tasks: dict[int, asyncio.Task] = {}
         self._start_locks: dict[int, asyncio.Lock] = {}
+        self._starting: dict[int, asyncio.Task] = {}  # so stop() need not wait for a long dialog sync
         self._stop_tasks: dict[int, asyncio.Task] = {}
         self._stopping: dict[int, bool] = {}  # account id -> log out as part of stopping
         self._source_read_after: dict[int, float] = {}
@@ -4418,8 +4419,13 @@ class Accounts:
                 client = client or self.client_factory(row["session"])
                 poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
                 self.posters[account_id] = poster
-                started = await self._start_account(row, poster, quiet)
+                starting = self._starting[account_id] = asyncio.create_task(self._start_account(row, poster, quiet))
+                started = await starting
                 return started
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                return False  # stop() interrupted the start, not this caller
             except Exception as e:
                 log.exception("account %s failed to start", account_id)
                 await self.store.update_account(account_id, status="error", status_note=str(e)[:200])
@@ -4427,6 +4433,7 @@ class Accounts:
                     await self._say(f"🔴 {label} وصل نشد: {str(e)[:150]}")
                 return False
             finally:
+                self._starting.pop(account_id, None)
                 if poster is not None and not started:
                     await self._await_cleanup(asyncio.create_task(self._close_account(poster)))
 
@@ -4581,7 +4588,14 @@ class Accounts:
                     else:
                         log.error("account %s %s worker stopped unexpectedly", account_id, name)
         finally:
-            disconnected = await self._await_cleanup(asyncio.create_task(self._close_account(poster, workers)))
+            try:
+                disconnected = await self._await_cleanup(asyncio.create_task(self._close_account(poster, workers)))
+            except Exception:
+                # Reconnecting must not depend on a flawless clean-up.
+                log.exception("clean-up of account %s failed", account_id)
+                disconnected = not poster.client.is_connected()
+                if disconnected and self.posters.get(account_id) is poster:
+                    self.posters.pop(account_id, None)
 
         if account_id in self._stopping:
             return
@@ -4669,6 +4683,9 @@ class Accounts:
 
     async def _stop_account(self, account_id: int) -> None:
         try:
+            starting = self._starting.get(account_id)
+            if starting is not None:
+                starting.cancel()
             supervisor = self._tasks.get(account_id)
             if supervisor is not None:
                 supervisor.cancel()
@@ -4696,7 +4713,13 @@ class Accounts:
         row = await self.store.account(account_id)
         if row is None or row["removed_at"]:
             return False
-        await self.stop(account_id)
+        try:
+            await self.stop(account_id)
+        except RuntimeError:
+            # A second client on the same session file would corrupt it.
+            log.exception("account %s cannot reconnect", account_id)
+            await self.store.update_account(account_id, status="error", status_note="اتصال قبلی تلگرام بسته نشد.")
+            return False
         return await self.start(row)
 
     async def remove(self, account_id: int) -> int:
@@ -4704,7 +4727,15 @@ class Accounts:
         row = await self.store.account(account_id)
         if row is None:
             return 0
-        await self.stop(account_id, logout=account_id in self.posters)
+        poster = self.posters.get(account_id)
+        try:
+            await self.stop(account_id, logout=poster is not None)
+        except RuntimeError:
+            # Nothing reopens the session of a removed account, so let go of the stuck client.
+            log.exception("removing account %s without a clean disconnect", account_id)
+            if poster is not None:
+                poster.client.remove_event_handler(poster.on_raw)
+            self.posters.pop(account_id, None)
         # A successful logout deletes the session file. If it is still here,
         # Telegram may still list the session as active.
         session = _session_file(row["session"])
@@ -6315,10 +6346,12 @@ class Control:
                 head += f" · @{_esc(username)}"
             poster = self.mgr.poster(account_id)
             to = f"  →  👤 {_esc(poster.label)}" if poster and len(self.mgr.posters) > 1 else ""
+            # Telegram rejects a message over 4096 characters, header included.
+            shown = incoming if len(incoming) <= 3500 else incoming[:3500] + "… (ادامه در خود گفتگو)"
             msg = await self.bot.send_message(
                 self.cfg.control_chat_id,
                 f"📩 <b>{head}</b>  <code>{sender.id}</code>{to}\n\n"
-                f"{_esc(incoming or '[بدون متن]')}\n\n"
+                f"{_esc(shown or '[بدون متن]')}\n\n"
                 f"<i>برای جواب دادن، روی همین پیام ریپلای کن</i>",
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
@@ -10683,7 +10716,10 @@ class Panel:
         return await self._account_added(account_id), True
 
     async def _account_added(self, account_id: int) -> View:
-        view = await self.v_account(account_id, header="✅ <b>اکانت اضافه و وصل شد.</b>\n")
+        poster = self.mgr.poster(account_id)
+        header = ("✅ <b>اکانت اضافه و وصل شد.</b>\n" if poster is not None and poster.online
+                  else "⚠️ <b>اکانت اضافه شد، ولی هنوز وصل نیست.</b>\n")
+        view = await self.v_account(account_id, header=header)
         if view is None:  # started but vanished meanwhile - should not happen
             view = await self.v_accounts(header="✅ <b>اکانت اضافه شد.</b>\n")
         return view
