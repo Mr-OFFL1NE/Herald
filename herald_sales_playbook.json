@@ -1,0 +1,182 @@
+{
+  "version": "customer-intent-and-custom-quote",
+  "sources": {
+    "spin": "https://www.huthwaiteinternational.com/spin-methodology",
+    "questions": "https://www.huthwaiteinternational.com/blog/spin-selling-questions",
+    "consultative": "https://www.salesforce.com/blog/sales/consultative-sales-approach/",
+    "objections": "https://trailhead.salesforce.com/content/learn/modules/objection-handling-strategies/learn-how-to-discover-objections",
+    "listening": "https://www.salesforce.com/blog/sales/6-techniques-for-effective-objection-handling-blog/",
+    "discovery": "https://blog.hubspot.com/sales/discovery-call-questions",
+    "user_needs": "https://guidance.publishing.service.gov.uk/writing-to-gov-uk-standards/plan-manage-content/identify-user-needs/",
+    "plain_language": "https://design.education.gov.uk/content-design/plain-language",
+    "checkout": "https://baymard.com/blog/cart-abandonment-rate",
+    "transparent_sales": "https://www.ftc.gov/reports/bringing-dark-patterns-light",
+    "measurement": "https://www.microsoft.com/en-us/research/publication/the-anatomy-of-a-large-scale-experimentation-platform/",
+    "easy_buying": "https://hbr.org/2017/03/the-new-sales-imperative"
+  },
+  "principles": [
+    "متن کوتاه و خودمونی باشه، مثل یه پیام عادی توی تلگرام. با «تو» حرف بزن و از مقدمه و عبارت‌های اداری رد شو. اول جواب همون سؤال رو بده و فقط یه قدم بعدی پیشنهاد بده.",
+    "خرید یا تست پیش از خرید را به ریون ببر. برای کانفیگ رایگان یا درخواست پروکسی، جارویس را کوتاه معرفی کن. وعدهٔ اتصال، تخفیف فرضی و معرفی رقیب وارد گفتگو نشود.",
+    "نارضایتی مشتری، انصراف و درخواست پشتیبانی مرحلهٔ فروش نیستند. تصمیم و دسترسی مشتری را محترم نگه دار."
+  ],
+  "cards": {
+    "reseller": {
+      "sources": ["consultative", "questions"],
+      "guidance": ["در نوبت اول مشخص کن مخاطب فروشندهٔ فعاله یا تازه می‌خواد شروع کنه."],
+      "copy": {
+        "standard": ["ریون برای فروشنده‌ها کانفیگ عمده داره. الان برای مشتری‌هات کانفیگ می‌گیری یا تازه می‌خوای فروش رو شروع کنی؟"]
+      }
+    },
+    "reseller_active": {
+      "sources": ["consultative", "easy_buying"],
+      "guidance": ["روی تأمین عمده تمرکز کن. ربات اختصاصی یک درخواست جداست که پس از نمایندگی مطرح می‌شود."],
+      "copy": {
+        "standard": ["برای تأمین عمدهٔ کانفیگ مشتری‌هات، توی {buy} بزن روی «درخواست نمایندگی»."]
+      }
+    },
+    "reseller_start": {
+      "sources": ["consultative", "transparent_sales"],
+      "guidance": ["مثال را به‌عنوان اختلاف قیمت بنویس. فروش یا سود تضمین‌شده مطرح نکن."],
+      "copy": {
+        "standard": ["{example} برای شروع توی {buy} بزن روی «درخواست نمایندگی».{buy_hint}"]
+      }
+    },
+    "reseller_growth": {
+      "sources": ["consultative", "questions"],
+      "guidance": ["زیرنمایندگی فقط در پاسخ به درخواست گسترش فروش مطرح می‌شود."],
+      "copy": {
+        "standard": ["اگه می‌خوای فروشنده‌های دیگه هم زیرمجموعه‌ات باشن، دربارهٔ زیرنمایندگی از پشتیبانی پنل ریون بپرس. اگه هنوز نماینده نیستی، اول توی {buy} «درخواست نمایندگی» رو بزن.{buy_hint}"]
+      }
+    },
+    "value": {
+      "sources": ["objections", "easy_buying"],
+      "guidance": ["برای کسی که دنبال فروشنده است و هم قیمت مهم است هم کیفیت، قیمت معتبر را اول بگو و امکان تست را از کاتالوگ بخوان."],
+      "copy": {
+        "standard": ["{prices}. {trial}{buy_hint}"]
+      }
+    },
+    "price": {
+      "sources": ["checkout", "transparent_sales", "plain_language", "easy_buying"],
+      "guidance": ["سؤال مستقیم دربارهٔ قیمت با مبلغ و دوره شروع می‌شود. در قیمت‌گیری خریدار را بین چند منو سرگردان نکن.", "اگر مصرف مشخص بود قیمت همان حجم اول بیاید. در پایان مسیر انتخاب یا خرید همان پلن را بده."],
+      "copy": {
+        "direct": ["{prices}. اگه خواستی بگیری، توی {buy} بزن روی «خرید سرویس».{buy_hint}", "{prices}. توی {buy} می‌تونی همون پلنی که می‌خوای رو بخری.{buy_hint}"],
+        "next_step": ["{prices}. {trial}{buy_hint}", "{prices}. اگه هنوز مطمئن نیستی، اول رو دستگاه خودت امتحانش کن. {trial}{buy_hint}"]
+      }
+    },
+    "buy": {
+      "sources": ["spin", "checkout", "user_needs"],
+      "guidance": ["کسی که می‌پرسد از کجا بخرد آمادهٔ عمل است. اسم ربات و گزینهٔ واقعی منو را مشخص بگو.", "قدم بعدی را ساده کن. برای پرسیدن سؤال تازه روند خرید را متوقف نکن."],
+      "copy": {
+        "standard": ["برو توی {buy} و بزن روی «خرید سرویس».{buy_hint}", "از {buy} می‌تونی بگیری. «خرید سرویس» رو بزن و حجمی که می‌خوای رو انتخاب کن.{buy_hint}"]
+      }
+    },
+    "interest": {
+      "sources": ["consultative", "questions", "discovery", "plain_language"],
+      "guidance": ["اگر فقط گفته VPN یا کانفیگ می‌خواهد، با یک سؤال کوتاه مقصد رایگان یا خرید را مشخص کن. اگر پاسخ قبلی مشتری روشن است، همان را مبنا قرار بده."],
+      "copy": {
+        "standard": ["رایگان می‌خوای یا دنبال خریدی؟"]
+      }
+    },
+    "objection": {
+      "sources": ["objections", "listening", "transparent_sales"],
+      "guidance": ["اگر مشکل قیمت است، هزینه و حجم انتخاب‌ها را شفاف کن. لازم نیست حتماً حجیم‌ترین پلن پیشنهاد شود.", "اگر نگرانی کیفیت یا اعتماد است، معیار قابل بررسی بده. به جای وعدهٔ سرعت یا قطعی‌نداشتن، تست واقعی را معرفی کن."],
+      "copy": {
+        "standard": ["چه مدت و حدوداً چند گیگ واقعاً لازم داری؟"]
+      }
+    },
+    "trial": {
+      "sources": ["spin", "listening", "transparent_sales"],
+      "guidance": ["تست قدم کم‌هزینهٔ بعدی برای مشتری مردد است. حدود حجم و زمان را دقیق بگو و اتصال را تضمین نکن.", "اگر امکان تست از تنظیمات تأیید نشده، فقط به منوی رسمی یا پشتیبانی ارجاع بده."],
+      "copy": {
+        "standard": ["{trial}{buy_hint}"]
+      }
+    },
+    "free": {
+      "sources": ["user_needs", "transparent_sales"],
+      "guidance": ["کسی که گزینهٔ رایگان خواسته را به مسیر رایگان واقعی هدایت کن. خرید را پیش‌شرط نگیر.", "سرویس رایگان و اشتراک پولی دو مسیر متفاوت‌اند. دربارهٔ ظرفیت، عضویت یا مدت رایگان چیزی فراتر از ربات رسمی نگو."],
+      "copy": {
+        "standard": ["از {free} می‌تونی کانفیگ رایگان بگیری.{free_hint}"]
+      }
+    },
+    "renew": {
+      "sources": ["checkout", "user_needs"],
+      "guidance": ["تمدید از خرید اولیه جداست. مشتری را به سرویس موجود هدایت کن و برای قیمت قطعی به گزینهٔ تمدید همان سرویس ارجاع بده."],
+      "copy": {
+        "standard": ["توی {buy} برو «سرویس‌های من»، اشتراکت رو باز کن و «تمدید سرویس» رو بزن."]
+      }
+    },
+    "support": {
+      "sources": ["objections", "user_needs", "plain_language"],
+      "guidance": ["عیب‌یابی و رسیدگی به پرداخت را به مرجع واقعی بسپار. شماره کارت، رمز، کد ورود، لینک اشتراک یا رسید شخصی را در گروه درخواست نکن.", "تا حل مشکل، پیشنهاد خرید یا ارتقا ارائه نکن. از ادعای اینکه مشکل حل یا پرداخت تأیید شده بپرهیز."],
+      "copy": {
+        "standard": ["از بخش «پشتیبانی» توی {buy} پیگیری کن. رسید و اطلاعات سرویس رو توی گروه نفرست."]
+      }
+    },
+    "support_check": {
+      "sources": ["listening", "user_needs"],
+      "guidance": ["اول بفهم سرویس از کجا تهیه شده. مشکل اتصال را به پیشنهاد خرید تبدیل نکن."],
+      "copy": {"standard": ["از کدوم سرویس گرفتی؟"]}
+    },
+    "channel": {
+      "sources": ["user_needs", "plain_language"],
+      "guidance": ["اگر لینک کانال خواسته، فقط مقصد رسمی ثبت‌شده را معرفی کن و آن را کانال فرضی برند دیگری معرفی نکن."],
+      "copy": {
+        "standard": ["اینم کانال ریون {channel}. برای دیدن پلن‌ها هم برو توی {buy}."]
+      }
+    },
+    "greeting": {
+      "sources": ["questions", "plain_language"],
+      "guidance": ["سلام ساده قصد خرید محسوب نمی‌شود. کوتاه خوشامد بگو و یک مسیر روشن به سوال مشتری بده."],
+      "copy": {
+        "standard": ["سلام! دربارهٔ خرید، تست یا سرویس ریون سوال داری؟", "سلام! پلن‌های ریون رو می‌خوای ببینی یا برای سرویس فعلیت کمک می‌خوای؟"]
+      }
+    },
+    "proxy": {
+      "sources": ["user_needs", "transparent_sales"],
+      "guidance": ["در پاسخ به درخواست پروکسی، Jarvis را به عنوان مسیر گرفتن کانفیگ رایگان معرفی کن. دربارهٔ داشتن پروکسی مستقل ادعا نکن."],
+      "copy": {
+        "standard": ["اگه کانفیگ هم به کارت میاد، از {free} رایگان بگیر.{free_hint}"]
+      }
+    },
+    "device": {
+      "sources": ["questions", "consultative"],
+      "guidance": ["تا وقتی سازگاری همان دستگاه تأیید نشده، وعدهٔ اتصال نده. پیشنهاد تست از پرسیدن دوبارهٔ نوع دستگاه مفیدتر است."],
+      "copy": {
+        "standard": ["{trial} اول تستش می‌کنی یا قیمت پلن‌ها رو بگم؟", "بهتره اول رو همون دستگاه امتحانش کنی. {trial}"]
+      }
+    },
+    "choice": {
+      "sources": ["questions", "user_needs"],
+      "guidance": ["وقتی کاربر به سؤال دوگزینه‌ای فقط جواب مثبت داده، یک بار روشن کن کدام قدم را می‌خواهد."],
+      "copy": {
+        "standard": ["اول قیمت‌ها رو بگم یا بگم چطوری تست بگیری؟"]
+      }
+    },
+    "volume": {
+      "sources": ["consultative", "discovery"],
+      "guidance": ["فقط حجم موردنیاز را بپرس تا بتوانی قیمت گزینهٔ مرتبط را بگویی."],
+      "copy": {
+        "standard": ["حدوداً ماهی چند گیگ مصرف داری؟"]
+      }
+    },
+    "decline": {
+      "sources": ["transparent_sales", "listening"],
+      "guidance": ["وقتی مشتری ادامه نمی‌خواهد، مکالمه را محترمانه تمام کن و دعوت دیگری به خرید اضافه نکن."],
+      "copy": {
+        "standard": ["باشه، هر وقت خواستی."]
+      }
+    },
+    "proxy_only": {"sources": ["user_needs"], "guidance": ["وقتی کسی که مستقیم با ما صحبت می‌کند فقط پروکسی می‌خواهد، نبود این گزینه را کوتاه بگو."], "copy": {"standard": ["فعلاً پروکسی تلگرام نداریم."]}},
+    "jarvis_join": {"sources": ["transparent_sales"], "guidance": ["رایگان بودن کانفیگ را از شرط عضویت جدا کن. شرط را به آنچه برای همان کاربر در ربات نشان داده می‌شود محدود کن."], "copy": {"standard": ["آره، کانفیگ رایگانه. اگه {free} شرط عضویت نشون داده، عضو همون کانال شو و دوباره دریافت رو بزن."]}},
+    "budget": {"sources": ["easy_buying"], "guidance": ["با بودجه و مدتِ اعلام‌شده، بیشترین حجم قابل خرید را از کاتالوگ پیدا کن."], "copy": {"standard": ["بودجه‌ت چقدره و برای چند روز لازم داری؟"]}},
+    "lowest": {"sources": ["easy_buying"], "guidance": ["کمترین مبلغ مطلق را از ترکیب‌های پنل و پلن‌های فعال بگیر."], "copy": {"standard": ["قیمت گزینه‌ها رو توی {buy} ببین."]}},
+    "compare": {"sources": ["objections"], "guidance": ["حجم و مدت را هم‌سطح مقایسه کن و دربارهٔ کیفیت رقیب ادعا نکن."], "copy": {"standard": ["برای همون تعداد روزه؟"]}},
+    "ping": {"sources": ["transparent_sales"], "guidance": ["پینگ به خط و بازی مشتری وابسته است. عدد عمومی نده."], "copy": {"standard": ["پینگ روی خط خودت مشخص می‌شه. {trial}"]}},
+    "post_trial": {"sources": ["listening"], "guidance": ["برای کسی که تست کرده، مرحلهٔ بعدی را با توجه به نتیجهٔ تست پیدا کن."], "copy": {"standard": ["روی همون خطی که تست کردی، نتیجه چطور بود؟"]}},
+    "devices": {"sources": ["transparent_sales"], "guidance": ["سقف اتصال هم‌زمان را از پیش فرض نگیر."], "copy": {"standard": ["برای استفادهٔ هم‌زمان، قبل خرید از «پشتیبانی» توی {buy} بپرس."]}},
+    "reseller_bot": {"sources": ["consultative"], "guidance": ["ربات اختصاصی بعد از تأیید نمایندگی درخواست جدا دارد."], "copy": {"standard": ["بعد از تأیید نمایندگی می‌تونی برای ربات فروش خودت درخواست بدی. توی {buy} از «درخواست نمایندگی» شروع کن."]}},
+    "reseller_discover": {"sources": ["consultative"], "guidance": ["کسی که ربات فروش دارد ممکن است دنبال قیمت تأمین یا تأمین‌کنندهٔ دوم باشد."], "copy": {"standard": ["بیشتر قیمت تأمین برات مهمه یا دنبال تأمین‌کنندهٔ دوم می‌گردی؟"]}},
+    "reseller_terms": {"sources": ["consultative"], "guidance": ["تعرفهٔ عمده فقط برای حجم و مدت معتبر اعلام شود."], "copy": {"standard": ["کدوم حجم و مدت رو بیشتر می‌فروشی تا تعرفهٔ همون رو بررسی کنیم؟"]}},
+    "reseller_margin": {"sources": ["transparent_sales"], "guidance": ["اختلاف قیمت را با نمونهٔ واقعی و بدون وعدهٔ سود خالص توضیح بده."], "copy": {"standard": ["{example}"]}}
+  }
+}

@@ -1,0 +1,36 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run unittest discovery
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/herald-unittest.log"
+          test_status=0
+          python -m unittest discover -v 2>&1 | tee "$report" || test_status=$?
+          if ! grep -Eq '^Ran [1-9][0-9]* tests? in ' "$report"; then
+            echo "::error::unittest did not discover any tests"
+            exit 1
+          fi
+          exit "$test_status"
