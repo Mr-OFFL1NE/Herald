@@ -132,6 +132,57 @@ class JoinRuleTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone((await self.store.group(chat_id))["left_at"])
         self.assertEqual((await self.store.account_health_inputs(self.first.account_id))[1], {"kick": 2})
 
+    async def test_group_is_closed_to_every_account_after_three_removals(self):
+        third = await self.add_account("third")
+        fourth = await self.add_account("fourth")
+        chat = supergroup(20, username="strict_group", left=True)
+        chat_id, link = herald.full_chat_id(chat), "https://t.me/strict_group"
+        await self.store.add_channel_sources(["https://t.me/news"])
+        source = (await self.store.channel_sources("pending"))[0]
+        await self.store.activate_channel_source(source, -10050, "news", self.first.account_id)
+        entered = []
+        for post in range(1, 6):
+            source = (await self.store.channel_sources())[0]
+            if not await self.store.enqueue_channel_posts(source, {link}, post):
+                break
+            poster = await self.manager.pick_join_account(link)
+            poster.client.get_entity.return_value = chat
+            await poster._do_join(await self.store.next_join())
+            entered.append(poster)
+            await poster._group_kicked(chat_id)
+            await poster._group_kicked(chat_id)  # Telegram repeats updates
+        self.assertEqual((len(entered), len({p.account_id for p in entered})), (3, 3))
+        self.assertIn("⛔️", entered[-1].notify.await_args.args[0])
+        self.assertNotIn("⛔️", entered[0].notify.await_args.args[0])
+        self.assertFalse(await self.store.queue_join(link))
+        last = next(p for p in (self.first, self.second, third, fourth) if p not in entered)
+        last.client.get_entity.return_value = chat
+        await self.join(last, "@strict_group")  # another spelling of the same link
+        self.assertNotIn(functions.channels.JoinChannelRequest, self.requests(last))
+        self.assertIsNotNone((await self.store.group(chat_id))["left_at"])
+        # A private link shows the group only after joining: it is left at once,
+        # even if the update about the join was handled first.
+        private = supergroup(20)
+
+        async def answer(request):
+            if isinstance(request, functions.messages.CheckChatInviteRequest):
+                return invite(private.title, megagroup=True)
+            await self.store.upsert_group(chat_id, private.title, None, 1, last.account_id, new_membership=True)
+            return SimpleNamespace(chats=[private])
+
+        last.client.side_effect = answer
+        last.client.get_entity.return_value = private
+        await self.join(last, "https://t.me/+OtherLink")
+        last.client.delete_dialog.assert_awaited_once_with(chat_id)
+        self.assertIsNotNone((await self.store.group(chat_id))["left_at"])
+
+    async def test_mute_exits_count_but_our_own_exits_do_not(self):
+        for number in range(6):
+            await self.store.upsert_group(-80, "group", None, 1, self.first.account_id, new_membership=True)
+            await self.store.mark_left(-80, "reason", blocked=number % 2 == 0)
+            self.assertEqual(bool(await self.second._join_conflict(-80)), number >= 4)
+        self.assertEqual(await self.store.group_removals(-80), {self.first.account_id: 3})
+
     # -- channels are only joined as a source -----------------------------
 
     async def test_channel_links_are_never_joined_from_the_queue(self):

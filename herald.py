@@ -748,6 +748,16 @@ CREATE TABLE IF NOT EXISTS account_events (
 );
 CREATE INDEX IF NOT EXISTS idx_account_events ON account_events(account_id, at);
 
+-- Every time a group removed or lastingly muted one of our accounts. Kept for
+-- good: after GROUP_REMOVAL_LIMIT of them no account of ours joins it again.
+CREATE TABLE IF NOT EXISTS group_removals (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id    INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_removals ON group_removals(chat_id);
+
 -- Ready-made answers the team sends to a lead with one tap.
 CREATE TABLE IF NOT EXISTS reply_templates (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1371,8 +1381,23 @@ class Store:
     async def set_group_limit(self, chat_id: int, limit: int | None) -> None:
         await self.ex("UPDATE groups SET daily_limit=? WHERE chat_id=?", (limit, chat_id))
 
+    def _removal_count(self, chat_id: int) -> int:
+        """Call with the lock held."""
+        return self._conn.execute("SELECT COUNT(*) FROM group_removals WHERE chat_id=?", (chat_id,)).fetchone()[0]
+
+    async def group_removals(self, chat_id: int) -> dict[int, int]:
+        """How many times the group removed each of our accounts."""
+        rows = await self.q(
+            "SELECT account_id, COUNT(*) c FROM group_removals WHERE chat_id=? GROUP BY account_id", (chat_id,))
+        return {row["account_id"]: row["c"] for row in rows}
+
     async def mark_left(self, chat_id: int, reason: str, blocked: bool = False) -> None:
         with self._lock, self._conn:
+            if blocked:
+                self._conn.execute(
+                    "INSERT INTO group_removals(chat_id,account_id,at) SELECT chat_id,COALESCE(account_id,1),? "
+                    "FROM groups WHERE chat_id=? AND COALESCE(blocked,0)=0", (utcnow(), chat_id),
+                )
             self._conn.execute(
                 "UPDATE groups SET left_at=?, left_reason=?, enabled=0, "
                 "blocked=MAX(COALESCE(blocked,0),?) WHERE chat_id=?",
@@ -1385,12 +1410,17 @@ class Store:
             )
 
     async def record_group_kick(self, chat_id: int, account_id: int, reason: str) -> bool:
-        cur = await self.ex(
-            "UPDATE groups SET left_at=COALESCE(left_at,?), left_reason=?, enabled=0, blocked=1 "
-            "WHERE chat_id=? AND account_id=? AND COALESCE(blocked,0)=0",
-            (utcnow(), reason, chat_id, account_id),
-        )
-        return bool(cur.rowcount)
+        now = utcnow()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE groups SET left_at=COALESCE(left_at,?), left_reason=?, enabled=0, blocked=1 "
+                "WHERE chat_id=? AND account_id=? AND COALESCE(blocked,0)=0",
+                (now, reason, chat_id, account_id),
+            )
+            if cur.rowcount:
+                self._conn.execute(
+                    "INSERT INTO group_removals(chat_id,account_id,at) VALUES(?,?,?)", (chat_id, account_id, now))
+            return bool(cur.rowcount)
 
     async def defer_group(self, chat_id: int, account_id: int, until: datetime) -> bool:
         until_iso = until.isoformat(timespec="seconds")
@@ -1973,14 +2003,17 @@ class Store:
     def _queue_link(self, link: str, *, discovered: bool) -> bool:
         """Queue a link, or queue it again if it makes sense. Call with the lock held."""
         row = self._conn.execute("SELECT status, groups_only FROM join_queue WHERE link=?", (link,)).fetchone()
+        # A link we never saw is always queued; _do_join checks the group behind it.
         if row is None:
             self._conn.execute(
                 "INSERT INTO join_queue(link,status,requested_at,groups_only) VALUES(?,'pending',?,?)",
                 (link, utcnow(), int(discovered)),
             )
             return True
+        group = self._link_group(link)
+        if group is not None and group["left_at"] and self._removal_count(group["chat_id"]) >= GROUP_REMOVAL_LIMIT:
+            return False
         if row["status"] in ("joined", "duplicate", "skipped"):
-            group = self._link_group(link)
             if discovered:
                 # Only a group that removed our account is joined again by itself, and only when
                 # another account can do it. One that we chose to leave stays left.
@@ -2572,6 +2605,7 @@ def full_chat_id(chat: Any) -> int:
 
 
 AD_MEMBERSHIP_MIN_AGE = timedelta(hours=12)
+GROUP_REMOVAL_LIMIT = 3  # removals from one group, over all accounts, before we stop joining it
 MUTE_EXIT_AGE = timedelta(days=2)
 MUTE_EXIT_REASON = "سکوت تأییدشده برای دو روز"
 
@@ -3254,7 +3288,10 @@ class Poster:
         self._ginfo.pop(chat_id, None)
         await self._event("kick", chat_id)
         group = await self.store.group(chat_id)
-        await self._say(f"🚪 «{group['title'] or chat_id}» — {reason}؛ ارسال به این گروه متوقف شد.")
+        closed = sum((await self.store.group_removals(chat_id)).values()) >= GROUP_REMOVAL_LIMIT
+        await self._say(
+            f"🚪 «{group['title'] or chat_id}» — {reason}؛ ارسال به این گروه متوقف شد."
+            + (f"\n⛔️ این {GROUP_REMOVAL_LIMIT} بار شد؛ دیگر هیچ اکانتی عضو این گروه نمی‌شود." if closed else ""))
 
     async def _clear_group_mute(self, group: Any) -> None:
         if group["muted_until"] and await self.store.clear_confirmed_mute(
@@ -3984,11 +4021,17 @@ class Poster:
                 self._next_post_at = max(self._next_post_at, time.monotonic() + remaining)
                 log.info("restored account %s post cooldown (%.0f seconds)", self.account_id, remaining)
 
-    async def _join_conflict(self, chat_id: int) -> tuple[str, str] | None:
-        """(queue status, message) if this account must not be in the group."""
+    async def _join_conflict(self, chat_id: int, *, joined: bool = False) -> tuple[str, str] | None:
+        """(queue status, message) if this account must not be in the group.
+
+        joined: we entered it just now, so it may already be recorded as ours."""
+        g = await self.store.group(chat_id)
+        if g is not None and (joined or g["left_at"]) and \
+                sum((await self.store.group_removals(chat_id)).values()) >= GROUP_REMOVAL_LIMIT:
+            return "skipped", (f"⛔️ این گروه {GROUP_REMOVAL_LIMIT} بار اکانت‌های ما را اخراج یا ساکت کرده؛ "
+                               "دیگر عضوش نمی‌شویم")
         if await self.may_own(chat_id):
             return None
-        g = await self.store.group(chat_id)
         owner = await self.store.account((g["account_id"] if g else None) or 1)
         return "duplicate", f"↪️ «{owner['label'] if owner else 'اکانت دیگر'}» از قبل در این گروه است"
 
@@ -4042,7 +4085,7 @@ class Poster:
             if not telegram_membership_matches(entity, broadcast=is_channel):
                 raise ValueError("تلگرام مشخصات مقصد را برنگرداند. دوباره تلاش کن.")
             if not is_channel:
-                conflict = await self._join_conflict(full_chat_id(entity))
+                conflict = await self._join_conflict(full_chat_id(entity), joined=joined)
                 if conflict:
                     if joined:
                         await self.client.delete_dialog(entity)
@@ -4204,12 +4247,16 @@ class Poster:
             full = await self.client.get_entity(entity)
             joined_chat_id = full_chat_id(full)
             # an invite link only reveals the group after joining
-            conflict = await self._join_conflict(joined_chat_id)
+            conflict = await self._join_conflict(joined_chat_id, joined=not already_member)
             if conflict:
                 try:
                     await self.client.delete_dialog(joined_chat_id)
                 except Exception:
                     log.debug("leaving duplicate failed", exc_info=True)
+                recorded = await self.store.group(joined_chat_id)
+                if recorded and recorded["account_id"] == acc and not recorded["left_at"]:
+                    await self.store.mark_left(joined_chat_id, conflict[1])
+                    await self.refresh()
                 await self.store.finish_join(job["id"], conflict[0], conflict[1][:120], acc, joined_chat_id)
                 await self._say(f"{conflict[1]}؛ این اکانت دوباره خارج شد: {getattr(full, 'title', link)}")
                 return
@@ -5048,7 +5095,9 @@ class Accounts:
         group = await self.store.link_group(link)
         if source is not None and source["kind"] == "cooperation" and group is not None and not group["left_at"]:
             candidates = [p for p in candidates if p.account_id == group["account_id"]]
-        removed = group["account_id"] if group is not None and group["left_at"] and group["blocked"] else None
+        removals = await self.store.group_removals(group["chat_id"]) if group is not None else {}
+        if group is not None and group["left_at"] and group["blocked"]:
+            removals.setdefault(group["account_id"] or 1, 1)  # removed before removals were counted
         if isinstance(target, tl_types.PeerChannel):
             known = []
             for p in candidates:
@@ -5059,7 +5108,7 @@ class Accounts:
                 known.append(p)
             if known:
                 candidates = known
-        best: tuple[bool, int, float] | None = None
+        best: tuple[int, int, float] | None = None
         choice = None
         for p in candidates:
             if p.full or p.join_blocked_until > now or p.limited_until > now:
@@ -5067,8 +5116,8 @@ class Accounts:
             o = overview.get(p.account_id, {})
             if o.get("joins", 0) >= joins_allowed(p.speed, per_day) or o.get("groups", 0) >= self.cfg.max_groups:
                 continue
-            # an account the group removed is the last choice for joining it again
-            key = (p.account_id == removed, o.get("groups", 0), random.random())
+            # accounts the group never removed go first
+            key = (removals.get(p.account_id, 0), o.get("groups", 0), random.random())
             if best is None or key < best:
                 best, choice = key, p
         return choice
@@ -7841,7 +7890,8 @@ class Control:
                 f"سقف باقی‌ماندهٔ امروز: {left}. جوین با رعایت محدودیت تلگرام انجام می‌شود."
             )
         else:
-            await m.reply("یکی از اکانت‌ها همین الان عضو این گروه‌هاست، یا لینکشان در صف است.")
+            await m.reply("یکی از اکانت‌ها همین الان عضو این گروه‌هاست، یا لینکشان در صف است، "
+                          f"یا گروه بعد از {GROUP_REMOVAL_LIMIT} بار اخراج بسته شده.")
 
     async def cmd_leave(self, m: Message) -> None:
         arg = (m.text or "").partition(" ")[2].strip()
@@ -8132,7 +8182,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
     ("groups", "👥 گروه‌ها و عضویت", """👥 <b>گروه‌ها و عضویت</b>
 
 <b>عضو شدن:</b> لینک گروه را همین‌جا در پیوی بفرست، یا «📥 صف عضویت» › «➕ افزودن لینک» را بزن. چند لینک در یک پیام، یا پست فورواردیِ لینک‌دار هم قبول است.
-ربات با فاصله و تا سقف روزانه هر اکانت عضو می‌شود. لینک‌ها بین اکانت‌ها تقسیم می‌شوند و هیچ دو اکانتی در یک گروه نمی‌روند. اگر اکانتی از گروهی خارج یا اخراج شود، اکانت دیگری می‌تواند عضو شود.
+ربات با فاصله و تا سقف روزانه هر اکانت عضو می‌شود. لینک‌ها بین اکانت‌ها تقسیم می‌شوند و هیچ دو اکانتی در یک گروه نمی‌روند. اگر اکانتی از گروهی خارج یا اخراج شود، اکانت دیگری می‌تواند عضو شود؛ ولی بعد از ۳ بار اخراج یا سکوت طولانی، دیگر هیچ اکانتی عضو آن گروه نمی‌شود.
 ربات از این صف عضو کانال نمی‌شود؛ کانال را فقط از «📡 کانال‌های منبع» اضافه کن.
 
 <b>فهرست گروه‌ها:</b>
@@ -10293,7 +10343,7 @@ class Panel:
                 added += 1
         header = f"✅ <b>{fa(added)} لینک به صف رفت.</b>"
         if len(links) > added:
-            header += f"  <i>({fa(len(links) - added)} تکراری)</i>"
+            header += f"  <i>({fa(len(links) - added)} تکراری یا بسته‌شده)</i>"
         return await self.v_queue(header=header + "\n"), True
 
     async def _take_sources(self, m: Message, *, kind: str = "channel") -> tuple[View, bool]:
