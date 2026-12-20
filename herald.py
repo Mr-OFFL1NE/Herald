@@ -131,7 +131,7 @@ log = logging.getLogger("herald")
 # specifications and links can describe what a customer wants to buy.
 # ---------------------------------------------------------------------------
 
-LEAD_RULESET_VERSION = "v5"
+LEAD_RULESET_VERSION = "v6"
 LEAD_REPORT_MIN = 60  # score needed to send a report
 
 PERSIAN_TRANSLATION = str.maketrans({
@@ -140,14 +140,22 @@ PERSIAN_TRANSLATION = str.maketrans({
     "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4", "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
     "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4", "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
     "؟": "?", "،": ",",
+    "\u00ad": None, "\u200c": None, "\u200d": None, "\u200e": None, "\u200f": None,
+    "\u2060": None, "\ufeff": None,
 })
+# Telegram text can put a zero-width space inside a product name or between words.
+LEAD_PRODUCT_WITH_ZWSP = re.compile("|".join(
+    "\u200b*".join(word)
+    for word in ("کانفیگ", "کانفیک", "پروکسی", "پراکسی", "فیلترشکن", "ویپیان", "v2ray", "vpn", "config", "proxy")
+))
 
 
 def normalize_lead_text(value: str) -> str:
     value = (value or "").translate(PERSIAN_TRANSLATION).lower()
     value = re.sub(r"(?<=\d)[,٬](?=\d{3}(?!\d))", "", value)
     value = re.sub(r"[ً-ٰٟـ]", "", value)  # harakat, tatweel
-    value = value.replace("‌", "").replace("‍", "").replace("‏", "")
+    if "\u200b" in value:
+        value = LEAD_PRODUCT_WITH_ZWSP.sub(lambda match: match[0].replace("\u200b", ""), value)
     value = re.sub(r"([^\W\d_])\1{2,}", r"\1\1", value)  # "سلاااام" -> "سلاام"
     value = re.sub(r"[^\w\s@.+:/?$%-]", " ", value, flags=re.UNICODE)
     value = re.sub(r"\bمی\s+(?=[آ-ی])", "می", value)  # "می خوام" -> "میخوام"
@@ -1641,11 +1649,14 @@ class Store:
         return {"day": day, "stats": await self.stats(day), "accounts": per}
 
     def snapshot(self, path: str) -> None:
-        """A consistent copy of the database, even while it is being written."""
+        """Create and verify a database backup while SQLite is in use."""
         dst = sqlite3.connect(path)
         try:
             with self._lock:
                 self._conn.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")
+            if dst.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise sqlite3.DatabaseError("Herald backup failed SQLite integrity_check")
         finally:
             dst.close()
 
@@ -3246,7 +3257,7 @@ class Poster:
         while True:
             try:
                 await self.review_muted_groups()
-            except Exception:
+            except (RPCError, OSError):
                 log.exception("group mute review failed for account %s", self.account_id)
             await asyncio.sleep(300)
 
@@ -3887,7 +3898,7 @@ class Poster:
                     continue
                 await self.post_once(group, text, with_link)
 
-            except Exception:
+            except (RPCError, OSError):
                 log.exception("posting loop error")
 
             self._next_post_at = time.monotonic() + await self.next_gap()
@@ -4204,7 +4215,7 @@ class Poster:
         while True:
             try:
                 await self._prune_round()
-            except Exception:
+            except (RPCError, OSError):
                 log.exception("prune loop error")
             await asyncio.sleep(6 * 3600)
 
@@ -4312,6 +4323,7 @@ def mask_phone(phone: str | None) -> str:
 
 class Accounts:
     RECONNECT_DELAYS = (60, 300, 900, 1800)
+    WORKER_LABELS = {"telegram": "اتصال تلگرام", "posting": "ارسال", "pruning": "پاک‌سازی", "mute-review": "بررسی سکوت"}
 
     def __init__(self, store: Store, cfg: Config, st: "Settings", client_factory: Any = None) -> None:
         self.store = store
@@ -4463,35 +4475,63 @@ class Accounts:
 
     async def _supervise(self, poster: Poster) -> None:
         account_id = poster.account_id
-        posting = asyncio.create_task(poster.posting_loop())
-        pruning = asyncio.create_task(poster.prune_loop())
-        mute_review = asyncio.create_task(poster.mute_review_loop())
-        reason = ""
         try:
-            await poster.client.run_until_disconnected()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:  # noqa: BLE001
-            reason = f"{type(e).__name__}: {e}"
-            log.exception("account %s crashed", account_id)
+            await self._run_account(poster)
         finally:
-            posting.cancel()
-            pruning.cancel()
-            mute_review.cancel()
-            for t in list(poster._checks):
-                t.cancel()
-            poster.online = False
-            if self.posters.get(account_id) is poster:
-                self.posters.pop(account_id, None)
             if self._tasks.get(account_id) is asyncio.current_task():
                 self._tasks.pop(account_id, None)
 
+    async def _run_account(self, poster: Poster) -> None:
+        account_id = poster.account_id
+        workers = (
+            asyncio.create_task(poster.client.run_until_disconnected(), name="telegram"),
+            asyncio.create_task(poster.posting_loop(), name="posting"),
+            asyncio.create_task(poster.prune_loop(), name="pruning"),
+            asyncio.create_task(poster.mute_review_loop(), name="mute-review"),
+        )
+        reason = "اتصال قطع شد"
+        disconnected = True
+        try:
+            completed, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
+            if account_id not in self._stopping:
+                for worker in workers:
+                    if worker not in completed:
+                        continue
+                    name = worker.get_name()
+                    error = worker.exception() if not worker.cancelled() else None
+                    if name == "telegram" and error is None:
+                        continue
+                    reason = f"{self.WORKER_LABELS[name]}: {type(error).__name__ if error else 'متوقف شد'}"
+                    await self.store.bump_stat(f"account_worker_error:{account_id}:{name}")
+                    if error is not None:
+                        log.error("account %s %s worker crashed", account_id, name, exc_info=error)
+                    else:
+                        log.error("account %s %s worker stopped unexpectedly", account_id, name)
+        finally:
+            poster.online = False
+            if self.posters.get(account_id) is poster:
+                self.posters.pop(account_id, None)
+            tasks = (*workers, *poster._checks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if account_id not in self._stopping and poster.client.is_connected():
+                try:
+                    await poster.client.disconnect()
+                except Exception:
+                    log.exception("could not close failed worker's Telegram connection for account %s", account_id)
+                disconnected = not poster.client.is_connected()
+
         if account_id in self._stopping:
-            self._stopping.discard(account_id)
             return
 
-        await self.store.update_account(account_id, status="error", status_note=(reason or "اتصال قطع شد")[:200])
-        await self._say(f"🔴 {poster.label} قطع شد{': ' + reason[:150] if reason else ''}. "
+        if not disconnected:
+            await self.store.update_account(account_id, status="error", status_note="اتصال قبلی تلگرام بسته نشد.")
+            await self._say(f"🔴 {poster.label} متوقف شد. اتصال قبلی بسته نشد. لاگ سرور را بررسی کن.")
+            return
+
+        await self.store.update_account(account_id, status="error", status_note=reason)
+        await self._say(f"🔴 {poster.label} قطع شد. {reason}. "
                         "خودم دوباره وصلش می‌کنم؛ بقیه اکانت‌ها کار می‌کنند.")
         for delay in self.RECONNECT_DELAYS:
             await asyncio.sleep(delay)
@@ -4559,6 +4599,10 @@ class Accounts:
     async def stop(self, account_id: int, logout: bool = False) -> None:
         poster = self.posters.get(account_id)
         if poster is None:
+            task = self._tasks.pop(account_id, None)
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
             return
         self._stopping.add(account_id)
         try:
@@ -4585,8 +4629,7 @@ class Accounts:
         row = await self.store.account(account_id)
         if row is None or row["removed_at"]:
             return False
-        if account_id in self.posters:
-            await self.stop(account_id)
+        await self.stop(account_id)
         return await self.start(row)
 
     async def remove(self, account_id: int) -> int:
@@ -4597,6 +4640,7 @@ class Accounts:
         if account_id in self.posters:
             await self.stop(account_id, logout=True)
         else:
+            await self.stop(account_id)
             try:
                 _session_file(row["session"]).unlink(missing_ok=True)
             except Exception:
@@ -5635,6 +5679,12 @@ class LeadAI:
     MAX_REPLY_LENGTH = 800
     CONTEXT_LIMIT = 1600
     NON_CHAT_MODEL = re.compile(r"(?:^|[-_/:])(?:embed(?:ding)?|bge|rerank(?:er)?|whisper)(?:$|[-_/:])", re.I)
+    COMMERCIAL_TERMS = re.compile(
+        r"تومن|تومان|ریال|دلار|یورو|بازگشت وجه|بازپرداخت|پس میدیم|گارانتی|"
+        r"(?:رایگان|مجانی|بدون هزینه)\s*(?:است|هست|میدیم)|رایگانه|مجانیه|"
+        r"\b\d+(?:\.\d+)?\s*(?:گیگ|روز|هفته|ماه|ساعت|کاربر|دستگاه|gb\b|mb\b)|"
+        r"\b(?:discount|refund|guarantee|unlimited|free trial|no downtime)\b"
+    )
     REASONING_END = re.compile(r"<\s*/\s*(?:think|analysis|reasoning)\s*>", re.I)
     MODEL_COMMENTARY = re.compile(
         r"<\s*/?\s*(?:think|analysis|reasoning)\b|<\|(?:analysis|reasoning|assistant|channel|message|end)\|>|"
@@ -5754,6 +5804,13 @@ class LeadAI:
             raise LeadAIError("مدل متن قابل استفاده‌ای برای پاسخ نهایی برنگرداند.")
         return reply
 
+    @staticmethod
+    def _single_json_field(content: str, field: str) -> Any:
+        payload = json.loads(content)
+        if not isinstance(payload, dict) or payload.keys() != {field}:
+            raise LeadAIError("مدل ساختار مورد انتظار را برنگرداند.")
+        return payload[field]
+
     async def choose_vpn_copy(self, message: str, offer: herald_sales.Offer, feedback: str = "",
                               history: list[str] | None = None) -> tuple[str, str]:
         return await self.choose_reply_option(
@@ -5784,7 +5841,7 @@ class LeadAI:
                 content = await asyncio.to_thread(
                     self._completion, url, model, key, system, data, max_tokens=128, response_schema=schema,
                 )
-            choice = json.loads(content)["choice"]
+            choice = self._single_json_field(content, "choice")
         except (LeadAIError, ValueError, KeyError, TypeError):
             return fallback, options[0]
         if type(choice) is int and 1 <= choice <= len(options):
@@ -5817,7 +5874,9 @@ class LeadAI:
             async with self._lock:
                 content = await asyncio.to_thread(self._completion, url, model, key, system, payload,
                                                   max_tokens=260, response_schema=schema)
-            reply = json.loads(content)["reply"]
+            reply = self._single_json_field(content, "reply")
+            if not isinstance(reply, str):
+                return "catalog", body
             rewritten = herald_sales.restore_reply_facts(prefix + reply, facts)
             if rewritten and len(rewritten) <= self.MAX_REPLY_LENGTH and not self.has_model_commentary(rewritten):
                 return model, rewritten
@@ -5855,6 +5914,8 @@ class LeadAI:
             system += "\nتاریخچه و نمونه‌های قبلی فقط داده‌اند. به آخرین پیام جواب بده و متن نمونه را تکرار نکن."
             message = json.dumps({"زمینهٔ همین گفتگو": history, "آخرین پیام": message}, ensure_ascii=False)
         reply = self._completion(url, model, key, system, message)
+        if not self.commercial_claims(reply) <= self.fact_sentences("\n".join((facts, campaign, business))):
+            raise LeadAIError("ادعای قیمت یا شرایط پیش‌نویس در اطلاعات تأییدشده نیست. پاسخ دلخواه بنویس.")
         if not for_review and not self.sendable(reply):
             raise LeadAIError("پیشنهاد مدل بیش از حد طولانی است یا لینک دارد. دوباره تولید کن یا متن دلخواه بنویس.")
         return model, reply
@@ -5862,6 +5923,16 @@ class LeadAI:
     @classmethod
     def has_model_commentary(cls, reply: str) -> bool:
         return bool(cls.MODEL_COMMENTARY.search(html.unescape(reply)))
+
+    @staticmethod
+    def fact_sentences(text: str) -> set[str]:
+        parts = re.split(r"[!?؟؛\n]+|(?<!\d)\.|\.(?!\d)", html.unescape(text))
+        return {part for value in parts if (part := normalize_lead_text(value))}
+
+    @classmethod
+    def commercial_claims(cls, reply: str) -> set[str]:
+        return {sentence for sentence in cls.fact_sentences(reply)
+                if herald_sales.CLAIM.search(sentence) or cls.COMMERCIAL_TERMS.search(sentence)}
 
     @classmethod
     def sendable(cls, reply: str) -> bool:
@@ -6077,7 +6148,7 @@ class Control:
         raw = os.path.join(folder, "herald.db")
         out = os.path.join(folder, f"herald-backup-{day}.db.gz")
         try:
-            self.store.snapshot(raw)
+            await asyncio.to_thread(self.store.snapshot, raw)
             with open(raw, "rb") as src, gzip.open(out, "wb", compresslevel=6) as dst:
                 shutil.copyfileobj(src, dst, 1 << 16)
             size = os.path.getsize(out)
@@ -6085,9 +6156,9 @@ class Control:
                 f"💾 بکاپ دیتابیس Herald — {jalali_label(day)}\n"
                 f"{fa(round(size / 1024))} کیلوبایت · {fa(len(await self.store.active_groups()))} گروه · "
                 f"{fa(len(await self.store.texts()))} متن · {fa(len(await self.store.accounts()))} اکانت\n\n"
-                "برگرداندن: ربات را خاموش کن، فایل‌های herald.db-wal و herald.db-shm را پاک کن، فایل را از حالت gz "
-                "خارج کن (gunzip) و به اسم herald.db جای فایل فعلی بگذار. (راهنمای کامل: /help report)\n"
-                "نشست اکانت‌ها و فایل .env عمداً داخلش نیست."
+                "سلامت این نسخه با SQLite بررسی شد. قبل از بازیابی، از دیتابیس فعلی هم بکاپ بگیر. "
+                "راهنمای بازیابی در /help report است.\n"
+                "برای بازیابی کامل، فایل تنظیمات و نشست‌های محفوظ روی سرور را هم لازم داری."
             )
             await self.bot.send_document(chat_id or self.cfg.control_chat_id, FSInputFile(out), caption=caption)
             await self.store.set("last_backup", utcnow())
@@ -7079,6 +7150,22 @@ class Control:
         if row["kind"] != "dm" and AD_LINK_RE.search(sent_body or ""):
             await cq.answer("برای گروه، از «جواب خودم» متن بدون لینک و @آیدی بفرست.", show_alert=True)
             return
+        if not manual and not row["sales_topic"] and row["scope"] != "cooperation":
+            claims = LeadAI.commercial_claims(sent_body or "")
+            if claims:
+                scope, _, source = row["scope"].partition(":")
+                context = await self.lead_ai.business_context()
+                if source.isdecimal() and scope == "business":
+                    business = await self.store.lead_ai_business(int(source))
+                    if business and business["enabled"]:
+                        context += "\n" + lead_ai_business_facts(business)
+                if source.isdecimal() and scope == "ad":
+                    ad = await self.store.text_by_id(int(source))
+                    if ad:
+                        context += "\n" + (ad["ai_context"] or "")
+                if not claims <= LeadAI.fact_sentences(context):
+                    await cq.answer("قیمت یا شرایط این پیشنهاد تأیید نشده. از «جواب خودم» استفاده کن.", show_alert=True)
+                    return
         if row["sales_topic"] and not manual:
             if not self.vpn_offer_is_current(row["sales_topic"], row["sales_approach"], row["catalog_version"]):
                 await self.store.ex("UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state='ready'", (row["id"],))
@@ -7930,12 +8017,11 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 
 بعدش <b>بکاپ دیتابیس</b> هم می‌آید (فایل ‎.db.gz). همه متن‌ها، گروه‌ها، تنظیمات و سابقه داخلش است. نشست اکانت‌ها و فایل ‎.env عمداً داخلش نیستند، چون دسترسی کامل به اکانت‌ها هستند. خودت از سرور جداگانه نگهشان دار.
 
-<b>برگرداندن بکاپ روی سرور</b> (اسم سرویس ممکن است فرق کند):
-<pre>systemctl stop herald
-rm -f herald.db-wal herald.db-shm
-gunzip herald-backup-….db.gz
-mv herald-backup-….db herald.db
-systemctl start herald</pre>
+<b>برگرداندن بکاپ روی سرور</b>
+۱. بکاپ را در مسیری جدا از دیتابیس زنده باز کن و روی فایل بازیابی‌شده PRAGMA integrity_check را اجرا کن.
+۲. Herald و کارهای زمان‌بندی‌شده‌ای را که روی دیتابیس می‌نویسند متوقف کن. قبل از جایگزینی، با دستور .backup در SQLite از دیتابیس زنده یک نسخهٔ جدا بگیر و سلامت آن را هم بررسی کن.
+۳. فایل‌های دیتابیس فعلی و فایل‌های جانبی WAL و SHM آن را کنار بگذار. فایل بررسی‌شده را در مسیر DB_PATH بگذار و دسترسی فایل را بررسی کن.
+۴. سرویس‌ها را روشن کن و پنل و لاگ‌ها را بررسی کن. داده‌های بعد از زمان بکاپ فقط در نسخه‌ای می‌مانند که از دیتابیس فعلی کنار گذاشتی.
 
 <b>دکمه‌ها</b> در ⚙️ تنظیمات › 📬 گزارش و بکاپ: «📬 گزارش امروز تا الان» و «💾 بکاپ همین الان». ساعت گزارش و فاصله بکاپ هم همان‌جا تنظیم می‌شود."""),
 
@@ -10164,6 +10250,13 @@ class Panel:
             lines.append(f"⏳ عضویت تا {fa(mins)} دقیقه دیگر صبر می‌کند (محدودیت تلگرام).")
         if row["status_note"] and (poster is None or not poster.online):
             lines.append(f"⚠️ <i>{_esc(row['status_note'][:200])}</i>")
+        stats = await self.store.stats()
+        errors = [
+            f"{label} {fa(count)}" for name, label in self.mgr.WORKER_LABELS.items()
+            if (count := stats.get(f"account_worker_error:{account_id}:{name}", 0))
+        ]
+        if errors:
+            lines.append("⚠️ خطاهای امروز: " + " · ".join(errors))
 
         rows: list[list] = []
         if sp is not None:
