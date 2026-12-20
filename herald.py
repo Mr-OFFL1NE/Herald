@@ -3042,6 +3042,7 @@ class Poster:
             chat_id = full_chat_id(e)
             if not requests_checked and chat_id not in self._watched:
                 # An approved cooperation group may just have appeared in the dialogs.
+                seen.add(chat_id)  # skipped, but we are still in it
                 continue
             if not await self.may_own(chat_id):
                 continue  # another of our accounts already covers this group

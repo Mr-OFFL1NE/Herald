@@ -71,6 +71,21 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         active = {g["chat_id"] for g in await self.store.active_groups(self.account_id)}
         self.assertEqual(active, {-1, herald.full_chat_id(chats[3])})
 
+    async def test_flood_wait_on_a_join_request_does_not_drop_current_groups(self):
+        chat = supergroup(25)
+        chat_id = herald.full_chat_id(chat)
+        await self.store.upsert_group(chat_id, chat.title, None, 50, self.account_id)
+
+        async def dialogs():
+            yield SimpleNamespace(entity=chat)
+            yield SimpleNamespace(entity=supergroup(26))  # perhaps the approved cooperation group
+
+        self.client.iter_dialogs = dialogs
+        poster = self.poster()  # its group list has not been loaded yet
+        with patch.object(poster, "_check_cooperation_requests", AsyncMock(return_value=False)):
+            await poster.sync_dialogs()
+        self.assertEqual({g["chat_id"] for g in await self.store.active_groups(self.account_id)}, {chat_id})
+
     # -- joining a group we are already in -------------------------------
 
     async def test_resent_link_of_current_group_keeps_its_mute_and_join_date(self):
