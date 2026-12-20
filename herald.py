@@ -2743,7 +2743,7 @@ def mute_hold_until(until: datetime) -> datetime:
 
 # What a removal costs in the health score. A flood wait is a softer warning,
 # PeerFlood (Telegram flagged the account for spam) a harder one.
-EVENT_WEIGHT = {"kick": 1.0, "mute": 1.0, "flood": 0.5, "peerflood": 2.0}
+EVENT_WEIGHT = {"kick": 1.0, "mute": 1.0, "flood": 0.5, "peerflood": 2.0, "groupban": 1.5}
 HEALTH_LEVELS = [  # (removals per 100 posts as a share of the limit, speed, name)
     (0.5, 1.00, "عالی"),
     (1.0, 0.75, "زیر نظر"),
@@ -3646,6 +3646,7 @@ class Poster:
     # -- "I cannot write here" -------------------------------------------
 
     LIMIT_PAUSE = 6 * 3600
+    GROUP_BAN_PAUSE = 90 * 60
 
     async def _account_send_error(self, e: Exception) -> bool:
         if isinstance(e, FloodWaitError):
@@ -3653,7 +3654,7 @@ class Poster:
             kind = "flood"
             message = f"⏳ تلگرام {e.seconds} ثانیه محدودیت گذاشت؛ ارسال اکانت موقتاً متوقف شد."
         elif (
-            isinstance(e, (PeerFloodError, UserBannedInChannelError))
+            isinstance(e, PeerFloodError)
             or type(e).__name__ == "FrozenMethodInvalidError"
             or (isinstance(e, RPCError) and e.message == "FROZEN_METHOD_INVALID")
         ):
@@ -3674,7 +3675,20 @@ class Poster:
         await self._say(message)
         return True
 
+    async def _hold_account_for_group_ban(self) -> str:
+        """Pause the account when group permissions do not explain the rejection."""
+        now = time.monotonic()
+        if self.limited_until < now + self.GROUP_BAN_PAUSE - 1:
+            self.limited_until = now + self.GROUP_BAN_PAUSE
+            await self.store.hold_account_sends(self.account_id, time.time() + self.GROUP_BAN_PAUSE)
+            await self._event("groupban")
+            await self._say("⛔️ تلگرام ارسال این اکانت را رد کرد و محدودیتی در مجوز گروه پیدا نشد. "
+                            "ارسال اکانت ۹۰ دقیقه متوقف شد. اگر ادامه داشت @SpamBot را ببین.")
+        return "تلگرام ارسال را رد کرد. ارسال این اکانت موقتاً متوقف است."
+
     async def group_send_error(self, chat_id: int, e: Exception) -> str:
+        if isinstance(e, UserBannedInChannelError):
+            return await self._cannot_write(chat_id, check_account_limit=True)
         if isinstance(e, ChannelPrivateError):
             reason = "عضویت یا دسترسی به گروه از دست رفت"
             await self._group_kicked(chat_id, reason)
@@ -3719,12 +3733,14 @@ class Poster:
             return "everyone", default_until
         return "open", None
 
-    async def _cannot_write(self, chat_id: int) -> str:
+    async def _cannot_write(self, chat_id: int, *, check_account_limit: bool = False) -> str:
         """Pause sends immediately while checking the group's restriction."""
         now = datetime.now(timezone.utc)
         # Block concurrent sends while the permissions query is in flight.
         await self.store.defer_group(chat_id, self.account_id, now + timedelta(seconds=30))
         kind, until = await self._write_block(chat_id)
+        if check_account_limit and kind == "open":
+            return await self._hold_account_for_group_ban()
         if kind == "kick":
             await self._group_kicked(chat_id)
             return "عضویت یا دسترسی به گروه از دست رفت"
