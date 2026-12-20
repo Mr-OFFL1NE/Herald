@@ -906,6 +906,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("groups", "links_note", "TEXT"),
     ("groups", "links_checked", "TEXT"),
     ("groups", "deleted_posts", "INTEGER DEFAULT 0"),
+    ("post_log", "account_id", "INTEGER"),
     ("post_log", "msg_id", "INTEGER"),
     ("post_log", "with_link", "INTEGER"),
     ("post_log", "deleted", "INTEGER"),
@@ -1096,8 +1097,6 @@ class Store:
 
     async def is_vpn_approved(self, chat_id: int) -> bool:
         return chat_id in self.vpn_ok
-        rows = await self.q("SELECT 1 FROM vpn_approved WHERE chat_id=?", (chat_id,))
-        return bool(rows)
 
     async def lead_exists(self, group_id: int, msg_id: int) -> bool:
         rows = await self.q(
@@ -1348,6 +1347,14 @@ class Store:
         )
         return rows[0]["c"] if rows else 0
 
+    async def account_posts_today(self, account_id: int) -> int:
+        rows = await self.q(
+            "SELECT COUNT(*) c FROM post_log p LEFT JOIN groups g ON g.chat_id=p.group_id "
+            "WHERE p.ok=1 AND p.sent_at>=? AND COALESCE(p.account_id,g.account_id)=?",
+            (self._day_start(), account_id),
+        )
+        return rows[0]["c"]
+
     def _day_start(self) -> str:
         local = datetime.now(timezone.utc) + timedelta(hours=self.tz_offset)
         start_local = local.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1463,10 +1470,11 @@ class Store:
             return bool(expected_confirmed or matches_mute or indefinite or expired.rowcount)
 
     async def log_post(self, group_id: int, text_id: int, ok: bool, error: str = "",
-                       with_link: bool = True, msg_id: int | None = None) -> None:
+                       with_link: bool = True, msg_id: int | None = None, *,
+                       account_id: int | None = None) -> None:
         await self.ex(
-            "INSERT INTO post_log(group_id,text_id,sent_at,ok,error,with_link,msg_id) VALUES(?,?,?,?,?,?,?)",
-            (group_id, text_id, utcnow(), int(ok), error, int(with_link), msg_id),
+            "INSERT INTO post_log(group_id,text_id,sent_at,ok,error,with_link,msg_id,account_id) VALUES(?,?,?,?,?,?,?,?)",
+            (group_id, text_id, utcnow(), int(ok), error, int(with_link), msg_id, account_id),
         )
         if ok:
             await self.ex(
@@ -1713,7 +1721,6 @@ class Store:
         jobs = [
             ("DELETE FROM post_log WHERE sent_at<?", ago(30)),
             ("DELETE FROM activity WHERE day<?", local_day(30)),
-            ("DELETE FROM census WHERE day<?", local_day(14)),
             ("DELETE FROM account_events WHERE at<?", ago(7)),
             # candidate messages that were never reported or rated
             ("DELETE FROM vpn_lead_candidates WHERE created_at<? AND NOT EXISTS (SELECT 1 FROM vpn_lead_feedback f "
@@ -1796,41 +1803,6 @@ class Store:
             "SELECT hour, SUM(n) n FROM activity WHERE day>=? GROUP BY hour ORDER BY hour",
             (cutoff,),
         )
-
-    async def record_census(self, group_id: int, last_id: int) -> None:
-        await self.ex(
-            "CREATE TABLE IF NOT EXISTS census ("
-            "group_id INTEGER, day TEXT, last_id INTEGER, "
-            "PRIMARY KEY (group_id, day))"
-        )
-        local = datetime.now(timezone.utc) + timedelta(hours=self.tz_offset)
-        await self.ex(
-            "INSERT INTO census(group_id,day,last_id) VALUES(?,?,?) "
-            "ON CONFLICT(group_id,day) DO UPDATE SET last_id=excluded.last_id",
-            (group_id, local.strftime("%Y-%m-%d"), last_id),
-        )
-
-    async def census_activity(self, days: int = 7) -> dict[int, float]:
-        """میانگین پیام روزانه از روی اختلاف آیدی‌ها."""
-        await self.ex(
-            "CREATE TABLE IF NOT EXISTS census ("
-            "group_id INTEGER, day TEXT, last_id INTEGER, "
-            "PRIMARY KEY (group_id, day))"
-        )
-        cutoff = (
-            datetime.now(timezone.utc) + timedelta(hours=self.tz_offset) - timedelta(days=days)
-        ).strftime("%Y-%m-%d")
-        rows = await self.q(
-            "SELECT group_id, MIN(last_id) lo, MAX(last_id) hi, COUNT(*) n "
-            "FROM census WHERE day>=? GROUP BY group_id",
-            (cutoff,),
-        )
-        out: dict[int, float] = {}
-        for r in rows:
-            if r["n"] < 2:
-                continue  # هنوز دو نقطه نداریم، قضاوت نکن
-            out[r["group_id"]] = (r["hi"] - r["lo"]) / max(1, r["n"] - 1)
-        return out
 
     async def group_activity(self, days: int = 7) -> dict[int, float]:
         """Average messages per day for each group."""
@@ -2237,8 +2209,9 @@ class Store:
             "SELECT account_id a, COUNT(*) c FROM groups WHERE left_at IS NULL GROUP BY account_id"
         ), "groups")
         put(await self.q(
-            "SELECT g.account_id a, COUNT(*) c FROM post_log p JOIN groups g "
-            "ON g.chat_id=p.group_id WHERE p.ok=1 AND p.sent_at>=? GROUP BY g.account_id",
+            "SELECT COALESCE(p.account_id,g.account_id) a, COUNT(*) c FROM post_log p "
+            "LEFT JOIN groups g ON g.chat_id=p.group_id WHERE p.ok=1 AND p.sent_at>=? "
+            "AND COALESCE(p.account_id,g.account_id) IS NOT NULL GROUP BY a",
             (start,),
         ), "posts")
         put(await self.q(
@@ -2411,6 +2384,7 @@ class Settings:
         "ad_links": ("ارسال تبلیغ لینک‌دار", "", 0, 1, 1),
         "ad_bio": ("تغییر بایو بر اساس متن تبلیغ", "", 0, 1, 1),
         "posts_per_group": ("سقف روزانه هر گروه", "بار", 1, 20, 1),
+        "posts_per_account": ("سقف روزانه هر اکانت", "بار", 1, 1440, 1),
         "joins_per_day": ("سقف روزانه عضویت", "گروه", 0, 40, 1),
         "join_gap_min": ("فاصله کمینه عضویت", "دقیقه", 5, 240, 5),
         "join_gap_max": ("فاصله بیشینه عضویت", "دقیقه", 10, 720, 15),
@@ -2457,6 +2431,7 @@ class Settings:
             "ad_links": 1,
             "ad_bio": 0,
             "posts_per_group": self.cfg.posts_per_group,
+            "posts_per_account": 60,
             "joins_per_day": self.cfg.joins_per_day,
             "join_gap_min": self.cfg.join_gap_min,
             "join_gap_max": self.cfg.join_gap_max,
@@ -2743,7 +2718,7 @@ def mute_hold_until(until: datetime) -> datetime:
 
 # What a removal costs in the health score. A flood wait is a softer warning,
 # PeerFlood (Telegram flagged the account for spam) a harder one.
-EVENT_WEIGHT = {"kick": 1.0, "mute": 1.0, "flood": 0.5, "peerflood": 2.0}
+EVENT_WEIGHT = {"kick": 1.0, "mute": 1.0, "flood": 0.5, "peerflood": 2.0, "groupban": 1.5}
 HEALTH_LEVELS = [  # (removals per 100 posts as a share of the limit, speed, name)
     (0.5, 1.00, "عالی"),
     (1.0, 0.75, "زیر نظر"),
@@ -2996,6 +2971,7 @@ class Poster:
         self.rest_until = 0.0     # Unix timestamp; account rest survives restarts
         self._next_post_at = 0.0
         self._ad_send_lock = asyncio.Lock()
+        self._ad_bio_about: str | None = None
         self._free_next = 0.0     # monotonic; spacing of automatic free-config answers
         self.on_event: Any = None       # Accounts.refresh_speed(account_id)
         self._watched: set[int] = set()
@@ -3574,6 +3550,9 @@ class Poster:
         last = await self.store.last_account_post_since(self.account_id, now - floor)
         return max(0, math.ceil((last + floor - now).total_seconds())) if last else 0
 
+    async def ad_daily_limit_reached(self) -> bool:
+        return await self.store.account_posts_today(self.account_id) >= self.st.get("posts_per_account")
+
     async def _post_ad(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool) -> tuple[bool, str]:
         chat_id = group["chat_id"]
         if error := await self.group_send_guard(chat_id, advertisement=True):
@@ -3582,6 +3561,8 @@ class Poster:
         limit = group["daily_limit"] or self.st.get("posts_per_group")
         if await self.store.posts_today(chat_id) >= limit:
             return False, "سقف ارسال امروز این گروه پر شده."
+        if await self.ad_daily_limit_reached():
+            return False, "سقف ارسال امروز این اکانت پر شده."
         if remaining := await self.ad_gap_remaining():
             return False, f"⏳ تا ارسال تبلیغ بعدی این اکانت {fa(remaining)} ثانیه مانده."
         with_link = with_link and bool(self.st.get("ad_links"))
@@ -3616,7 +3597,9 @@ class Poster:
                 sent_text = True
                 link_used = with_link and bool(AD_LINK_RE.search(body))
             msg_id = getattr(sent, "id", None)
-            await self.store.log_post(group["chat_id"], text["id"], True, with_link=with_link, msg_id=msg_id)
+            await self.store.log_post(
+                group["chat_id"], text["id"], True, with_link=with_link, msg_id=msg_id, account_id=self.account_id,
+            )
             if isinstance(msg_id, int):
                 self._check_later(group["chat_id"], msg_id, link_used)
             await self.store.bump_stat("posts")
@@ -3636,16 +3619,26 @@ class Poster:
 
         if sent_text and self.st.get("ad_bio") and text["bio_username"] and not self.account_send_guard():
             try:
-                await self.client(functions.account.UpdateProfileRequest(about="@" + text["bio_username"]))
+                await self._set_ad_bio("@" + text["bio_username"])
             except Exception as e:
                 log.warning("ad %s sent but its bio update failed", text["id"], exc_info=True)
                 await self._account_send_error(e)
                 await self._say(f"⚠️ تبلیغ #{text['id']} ارسال شد، ولی تغییر بایو انجام نشد.")
         return True, ""
 
+    async def _set_ad_bio(self, about: str) -> None:
+        if self._ad_bio_about is None:
+            current = await self.client(functions.users.GetFullUserRequest(tl_types.InputUserSelf()))
+            self._ad_bio_about = current.full_user.about or ""
+        if self._ad_bio_about == about or self.account_send_guard():
+            return
+        await self.client(functions.account.UpdateProfileRequest(about=about))
+        self._ad_bio_about = about
+
     # -- "I cannot write here" -------------------------------------------
 
     LIMIT_PAUSE = 6 * 3600
+    GROUP_BAN_PAUSE = 90 * 60
 
     async def _account_send_error(self, e: Exception) -> bool:
         if isinstance(e, FloodWaitError):
@@ -3653,7 +3646,7 @@ class Poster:
             kind = "flood"
             message = f"⏳ تلگرام {e.seconds} ثانیه محدودیت گذاشت؛ ارسال اکانت موقتاً متوقف شد."
         elif (
-            isinstance(e, (PeerFloodError, UserBannedInChannelError))
+            isinstance(e, PeerFloodError)
             or type(e).__name__ == "FrozenMethodInvalidError"
             or (isinstance(e, RPCError) and e.message == "FROZEN_METHOD_INVALID")
         ):
@@ -3674,7 +3667,20 @@ class Poster:
         await self._say(message)
         return True
 
+    async def _hold_account_for_group_ban(self) -> str:
+        """Pause the account when group permissions do not explain the rejection."""
+        now = time.monotonic()
+        if self.limited_until < now + self.GROUP_BAN_PAUSE - 1:
+            self.limited_until = now + self.GROUP_BAN_PAUSE
+            await self.store.hold_account_sends(self.account_id, time.time() + self.GROUP_BAN_PAUSE)
+            await self._event("groupban")
+            await self._say("⛔️ تلگرام ارسال این اکانت را رد کرد و محدودیتی در مجوز گروه پیدا نشد. "
+                            "ارسال اکانت ۹۰ دقیقه متوقف شد. اگر ادامه داشت @SpamBot را ببین.")
+        return "تلگرام ارسال را رد کرد. ارسال این اکانت موقتاً متوقف است."
+
     async def group_send_error(self, chat_id: int, e: Exception) -> str:
+        if isinstance(e, UserBannedInChannelError):
+            return await self._cannot_write(chat_id, check_account_limit=True)
         if isinstance(e, ChannelPrivateError):
             reason = "عضویت یا دسترسی به گروه از دست رفت"
             await self._group_kicked(chat_id, reason)
@@ -3719,12 +3725,14 @@ class Poster:
             return "everyone", default_until
         return "open", None
 
-    async def _cannot_write(self, chat_id: int) -> str:
+    async def _cannot_write(self, chat_id: int, *, check_account_limit: bool = False) -> str:
         """Pause sends immediately while checking the group's restriction."""
         now = datetime.now(timezone.utc)
         # Block concurrent sends while the permissions query is in flight.
         await self.store.defer_group(chat_id, self.account_id, now + timedelta(seconds=30))
         kind, until = await self._write_block(chat_id)
+        if check_account_limit and kind == "open":
+            return await self._hold_account_for_group_ban()
         if kind == "kick":
             await self._group_kicked(chat_id)
             return "عضویت یا دسترسی به گروه از دست رفت"
@@ -3854,6 +3862,10 @@ class Poster:
                 )
                 if wait > 0:
                     await asyncio.sleep(min(wait, 600))
+                    continue
+
+                if await self.ad_daily_limit_reached():
+                    await asyncio.sleep(60)
                     continue
 
                 links_enabled = bool(self.st.get("ad_links"))
@@ -4128,24 +4140,6 @@ class Poster:
         await self.refresh()
         label = "↪️ از قبل عضو بودیم" if already_member else "✅ عضو شدیم"
         await self._say(f"{label}: {getattr(entity, 'title', link)}")
-
-    async def daily_census(self) -> None:
-        """روزی یک بار تعداد پیام هر گروه را از تلگرام می‌پرسد.
-        به‌جای گوش دادن به تک‌تک پیام‌ها، فقط آیدی آخرین پیام را
-        می‌گیرد. اختلافش با دیروز یعنی تعداد پیام ۲۴ ساعت."""
-        while True:
-            try:
-                for g in await self.store.active_groups(self.account_id):
-                    try:
-                        msgs = await self.client.get_messages(g["chat_id"], limit=1)
-                        last_id = msgs[0].id if msgs else 0
-                        await self.store.record_census(g["chat_id"], last_id)
-                        await asyncio.sleep(3)
-                    except Exception:
-                        log.debug("census failed for %s", g["chat_id"], exc_info=True)
-            except Exception:
-                log.exception("census loop error")
-            await asyncio.sleep(24 * 3600)
 
     PRUNE_GRACE = timedelta(hours=24)  # warning before leaving
     PRUNE_PER_DAY = 10                  # at most this many low-activity leaves per account per day
@@ -6205,11 +6199,12 @@ class Control:
         return len(rows)
 
     async def on_reply(self, m: Message) -> None:
-        """A reply in the admin chat goes back to whoever wrote in."""
+        """Forward a DM reply or handle links in other admin replies."""
         if not m.reply_to_message:
             return
         found = await self.store.user_for_control_msg(m.reply_to_message.message_id)
         if found is None:
+            await self.on_bare_link(m)
             return
         user_id, account_id = found
         if not await self.store.knows_user(user_id):
@@ -8012,7 +8007,7 @@ class Panel:
     INPUT_TTL = 600  # how long a "send me X" prompt stays open, in seconds
 
     CATEGORIES: dict[str, tuple[str, str, list[str]]] = {
-        "post": ("⏱", "زمان‌بندی ارسال", ["gap_min", "gap_max", "ad_gap_floor", "posts_per_group", "peak_boost"]),
+        "post": ("⏱", "زمان‌بندی ارسال", ["gap_min", "gap_max", "ad_gap_floor", "posts_per_group", "posts_per_account", "peak_boost"]),
         "quiet": ("🌙", "ساعات سکوت", ["quiet_start", "quiet_end"]),
         "join": ("➕", "عضویت در گروه", ["joins_per_day", "join_gap_min", "join_gap_max"]),
         "voice": ("🎤", "ارسال ویس", ["voice_pct"]),
@@ -8035,6 +8030,7 @@ class Panel:
         "ad_links": "وقتی خاموش باشد، در همهٔ گروه‌ها فقط نسخهٔ بدون لینک ارسال می‌شود. جواب خودکارِ لینک‌دار هم فرستاده نمی‌شود.",
         "ad_bio": "بعد از ارسال موفق متن، آی‌دی ثبت‌شده برای همان تبلیغ جای بایوی اکانت فرستنده را می‌گیرد.",
         "posts_per_group": "سقف پیش‌فرض ارسال در هر گروه در روز. هر گروه می‌تواند سقف جداگانه داشته باشد.",
+        "posts_per_account": "حداکثر تبلیغ موفق هر اکانت در مجموع گروه‌ها، از نیمه‌شب به وقت تنظیم‌شدهٔ ربات.",
         "peak_boost": "در ساعات پیک (۲۲ تا ۲) فاصله ارسال‌ها به همین نسبت کوتاه‌تر می‌شود.",
         "quiet_start": "از این ساعت به بعد هیچ تبلیغی ارسال نمی‌شود.",
         "quiet_end": "ارسال از این ساعت دوباره شروع می‌شود. اگر شروع و پایان یکی باشند، سکوت خاموش است.",
@@ -9603,7 +9599,7 @@ class Panel:
                 self.c.lead_ai.base_url(url)
             except LeadAIError:
                 toast, alert = "اول با «🔗 آدرس API» یک آدرس معتبر وارد کن.", True
-            if not toast and key == "lead_ai_auto" and not st.get("lead_ai"):
+            if not toast and key == "lead_ai_auto" and not self.st.get("lead_ai"):
                 toast, alert = "اول پیشنهاد پاسخ با هوش مصنوعی را روشن کن.", True
         if not toast:
             if new == current:
@@ -10131,7 +10127,7 @@ class Panel:
             _SEP,
             f"وضعیت: {icon} <b>{state}</b>",
             f"👥 گروه‌ها: <b>{fa(o.get('groups', 0))}</b> از {fa(self.cfg.max_groups)}",
-            f"📤 ارسال امروز: <b>{fa(o.get('posts', 0))}</b>",
+            f"📤 تبلیغ امروز: <b>{fa(o.get('posts', 0))}</b> از {self.fmt('posts_per_account')}",
         ]
         if row["rest_until"] > time.time():
             ends_at = datetime.fromtimestamp(row["rest_until"], timezone.utc).isoformat(timespec="seconds")
