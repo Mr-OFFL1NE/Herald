@@ -501,28 +501,42 @@ def load_env(path: Path | None = None) -> None:
         os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
 
 
-def account_api(cfg: "Config", phone: str = "", *, primary: bool = False) -> tuple[int, str]:
-    """The original setup session has no known phone until after login."""
-    digits = re.sub(r"\D", "", phone or "")
-    if not primary and not digits:
-        raise LoginError("شماره حساب برای انتخاب API مشخص نیست.")
-    prefix = "TG_PRIMARY" if primary else "TG_PHONE_" + digits
-    raw = os.getenv(prefix + "_API_ID", "").strip()
-    secret = os.getenv(prefix + "_API_HASH", "").strip().lower()
-    if (not re.fullmatch(r"[1-9][0-9]{0,9}", raw) or int(raw) > 2147483647
-            or not re.fullmatch(r"[0-9a-f]{32}", secret)):
-        raise LoginError("API اختصاصی این حساب در تنظیمات سرور ناقص یا نامعتبر است.")
-    # Keep secrets out of the database, panel, logs and exception text.
-    for key, value in os.environ.items():
-        if not re.fullmatch(r"TG_(PRIMARY|PHONE_[0-9]+)_API_(ID|HASH)", key):
-            continue
-        if key in (prefix + "_API_ID", prefix + "_API_HASH"):
-            continue
-        if value.strip().lower() == (raw if key.endswith("_ID") else secret):
-            raise LoginError("API تکراری است. برای هر حساب یک جفت مجزا تنظیم کنید.")
-    if int(raw) == cfg.api_id or secret == cfg.api_hash.strip().lower():
-        raise LoginError("API حساب باید با API ربات کنترل متفاوت باشد.")
-    return int(raw), secret
+def _api_file(session: str) -> Path:
+    return Path(str(_session_file(session)) + ".api")
+
+
+def _parse_api(body: str) -> tuple[int, str]:
+    parts = body.strip().split()
+    if (len(parts) != 2 or not re.fullmatch(r"[1-9][0-9]{0,9}", parts[0])
+            or int(parts[0]) > 2147483647 or not re.fullmatch(r"[a-fA-F0-9]{32}", parts[1])):
+        raise ValueError("Invalid API credentials")
+    return int(parts[0]), parts[1].lower()
+
+
+def account_api(cfg: "Config", session: str) -> tuple[int, str]:
+    try:
+        body = _api_file(session).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return cfg.api_id, cfg.api_hash
+    return _parse_api(body)
+
+
+def _save_api(session: str, pair: tuple[int, str] | None) -> None:
+    # Keep secrets out of the database snapshot sent to Telegram.
+    import tempfile
+    path = _api_file(session)
+    if pair is None:
+        path.unlink(missing_ok=True)
+        return
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, suffix=".session.api", delete=False) as tmp:
+        try:
+            tmp.write(f"{pair[0]} {pair[1]}\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
 
 class Config:
@@ -4510,11 +4524,11 @@ class Accounts:
         self.logins: dict[int, LoginFlow] = {}  # admin user id -> login in progress
         self.client_factory = client_factory
 
-    def _account_client(self, session: str, phone: str, *, primary: bool = False):
+    def _account_client(self, session: str):
         if self.client_factory is not None:
             return self.client_factory(session)
         return TelegramClient(
-            session, *account_api(self.cfg, phone, primary=primary), entity_cache_limit=400,
+            session, *account_api(self.cfg, session), entity_cache_limit=400,
             sequential_updates=True, flood_sleep_threshold=0,
         )
 
@@ -4593,7 +4607,7 @@ class Accounts:
             poster = None
             started = False
             try:
-                client = client or self._account_client(row["session"], row["phone"], primary=account_id == 1)
+                client = client or self._account_client(row["session"])
                 poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
                 self.posters[account_id] = poster
                 starting = self._starting[account_id] = asyncio.create_task(self._start_account(row, poster, quiet))
@@ -4935,6 +4949,7 @@ class Accounts:
             if row["status"] != "needs_login":
                 await self._say(f"⚠️ {row['label']} حذف شد، ولی خروج از تلگرام تأیید نشد. "
                                 "در گوشی از تنظیمات › دستگاه‌ها، نشست Herald را ببند.")
+        _save_api(row["session"], None)
         released = await self.store.release_account_groups(account_id)
         await self.store.update_account(account_id, removed_at=utcnow(), status="removed", enabled=0)
         return released
@@ -4957,7 +4972,7 @@ class Accounts:
             if row["phone"] and re.sub(r"\D", "", row["phone"]) == digits:
                 raise LoginError(f"این شماره قبلاً به‌عنوان «{row['label']}» اضافه شده.")
         session = self._new_session()
-        client = self._account_client(session, digits)
+        client = self._account_client(session)
         try:
             await client.connect()
         except (Exception, asyncio.CancelledError):
@@ -6676,6 +6691,20 @@ class Control:
 
     async def feed_message(self, m: Message) -> None:
         if not (self._admin_pm(m.chat, m.from_user) or self.is_custom_reply(m)):
+            return
+        # A late credential reply must never become an outgoing DM or ad.
+        if self._admin_pm(m.chat, m.from_user) and re.fullmatch(
+                r"\s*[0-9]+\s+[a-fA-F0-9]{32}\s*", m.text or ""):
+            pending = self.panel._waiting.get((m.chat.id, m.from_user.id))
+            if pending and pending[0].startswith("accountapi:") and self.panel.is_awaited(m):
+                await self.panel.on_input(m)
+            else:
+                try:
+                    await m.delete()
+                except Exception:
+                    await self.bot.send_message(m.chat.id, "پیام را دستی حذف کن. API ثبت نشد.")
+                    return
+                await self.bot.send_message(m.chat.id, "API ثبت نشد. از صفحه اکانت دوباره اقدام کن.")
             return
         for match, handler in self._routes:
             if match(m):
@@ -8547,6 +8576,7 @@ class Panel:
             "aspn": self.r_acc_speed_step,
             "awarm": self.r_acc_warm,
             "arecon": self.r_acc_reconnect,
+            "ashared": self.r_api_shared,
             "adel": self.r_acc_delete,
             "adel!": self.r_acc_delete_yes,
         }
@@ -10078,6 +10108,10 @@ class Panel:
         "radar": ("🧪 <b>تست رادار</b>",
                   "هر پیامی بفرست تا ببینی رادار چطور تشخیصش می‌دهد و گزارش می‌شود یا نه. "
                   "می‌توانی پشت سر هم چند پیام بفرستی."),
+        "accountapi": ("🔑 <b>API اختصاصی اکانت</b>",
+                       "API ID و API Hash را در یک پیام با فاصله یا در دو خط بفرست. "
+                       "این پیام از تلگرام عبور می‌کند و پیش از ذخیره حذف می‌شود. "
+                       "فقط همین اکانت دوباره متصل می‌شود."),
         "acc_phone": ("👤 <b>افزودن اکانت</b>",
                       "شماره تلفن اکانت را با کد کشور بفرست، مثلاً <code>+989121234567</code>.\n\n"
                       "پنل مرحلهٔ بعد و محل دریافت کد را طبق پاسخ تلگرام نشان می‌دهد. "
@@ -10117,7 +10151,11 @@ class Panel:
         if base not in self.PROMPTS:
             return View(toast="نامعتبر", alert=True)
         now = ""
-        if base in ("tedl", "tedn", "adfacts"):
+        if base == "accountapi":
+            row = await self.store.account(_arg([arg], 0))
+            if row is None or row["removed_at"]:
+                return View(toast="این اکانت فعال نیست.", alert=True)
+        elif base in ("tedl", "tedn", "adfacts"):
             r = await self.store.text_by_id(_arg([arg], 0))
             if r is None:
                 return View(toast="این متن دیگر وجود ندارد.", alert=True)
@@ -10139,6 +10177,8 @@ class Panel:
             mode, time.monotonic() + self.INPUT_TTL, cq.message.message_id
         )
         title, body = self.PROMPTS[base]
+        if base == "accountapi":
+            title += f" · {_esc(row['label'])} (#{row['id']})"
         text = (
             f"{title}\n{_SEP}\n{body}{current}\n\n"
             f"<i>تا {fa(self.INPUT_TTL // 60)} دقیقه منتظر می‌مانم. "
@@ -10164,6 +10204,8 @@ class Panel:
             view = await self.v_sources(kind="cooperation")
         elif mode == "voice":
             view = self.v_voices()
+        elif mode == "accountapi":
+            view = await self.v_account(_arg([arg], 0)) or await self.v_accounts()
         elif mode.startswith("acc_"):
             await self.mgr.login_cancel(cq.from_user.id)
             view = await self.v_accounts()
@@ -10207,6 +10249,7 @@ class Panel:
             "aibizterms": lambda m, a: self._take_lead_rule_field(m, a, "lead_terms"),
             "aibiztone": lambda m, a: self._take_lead_rule_field(m, a, "tone"),
             "radar": lambda m, a: self._take_radar(m),
+            "accountapi": self._take_account_api,
             "acc_phone": lambda m, a: self._take_phone(m),
             "acc_qr_phone": lambda m, a: self._take_phone(m, qr=True),
             "acc_email": lambda m, a: self._take_login_email(m),
@@ -10588,6 +10631,11 @@ class Panel:
                          else _b("▶️ ادامه این اکانت", f"h:aen:{account_id}:1")])
         elif row["status"] != "needs_login":
             rows.append([_b("🔄 اتصال دوباره", f"h:arecon:{account_id}")])
+        custom = _api_file(row["session"]).exists()
+        lines.append("🔑 API: " + ("اختصاصی" if custom else "مشترک"))
+        rows.append([_b("🔑 تغییر API اختصاصی" if custom else "🔑 افزودن API اختصاصی", f"h:in:accountapi:{account_id}")])
+        if custom:
+            rows.append([_b("↩️ بازگشت به API مشترک", f"h:ashared:{account_id}")])
         rows.append([_b("🗑 حذف اکانت", f"h:adel:{account_id}")])
         rows.append([_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
         return View("\n".join(lines), _kb(*rows))
@@ -10642,6 +10690,41 @@ class Panel:
         view = await self.v_account(account_id) or await self.v_accounts()
         view.toast = "▶️ این اکانت دوباره ارسال می‌کند" if on else "⏸ این اکانت دیگر ارسال و عضو نمی‌شود"
         return view
+
+    async def _apply_account_api(self, aid: int, pair: tuple[int, str] | None) -> View:
+        row = await self.store.account(aid)
+        if row is None or row["removed_at"]:
+            return await self.v_accounts()
+        try:
+            _save_api(row["session"], pair)
+        except OSError:
+            return View("ذخیره تنظیمات API روی سرور ممکن نشد.", _kb([_b("برگشت", f"h:acc:{aid}")]))
+        mode = "اختصاصی" if pair else "مشترک"
+        ok = await self.mgr.reconnect(aid)
+        note = "اتصال برقرار شد." if ok else "اتصال برقرار نشد. تنظیمات یا وضعیت نشست را بررسی کن."
+        return await self.v_account(aid, header=f"API {mode} ذخیره شد. {note}\n") or await self.v_accounts()
+
+    async def _take_account_api(self, m: Message, arg: str) -> tuple[View, bool]:
+        if not self.c._admin_pm(m.chat, m.from_user):
+            return View(), True
+        try:
+            await m.delete()
+        except Exception:
+            return View("پیام حذف نشد. خودت حذفش کن. چیزی ذخیره نشد."), True
+        try:
+            pair = _parse_api(m.text or "")
+        except ValueError:
+            return View("شناسه عددی و هش ۳۲ کاراکتری هگز را با فاصله دوباره بفرست."), False
+        return await self._apply_account_api(_arg([arg], 0), pair), True
+
+    async def r_api_shared(self, cq, args) -> View:
+        aid = _arg(args, 0)
+        if not self.c._admin_pm(cq.message.chat, cq.from_user):
+            return View(toast="دسترسی ندارید", alert=True)
+        if args[1:] != ["yes"]:
+            return View("کلید اختصاصی حذف و این اکانت با API مشترک دوباره متصل شود؟",
+                        _kb([_b("بله", f"h:ashared:{aid}:yes"), _b("انصراف", f"h:acc:{aid}")]))
+        return await self._apply_account_api(aid, None)
 
     async def r_acc_reconnect(self, cq, args) -> View:
         account_id = _arg(args, 0)
@@ -11005,7 +11088,7 @@ async def maintenance_loop(store: Store) -> None:
 
 
 async def cmd_setup(cfg: Config) -> None:
-    client = TelegramClient(cfg.session, *account_api(cfg, primary=True), entity_cache_limit=400)
+    client = TelegramClient(cfg.session, *account_api(cfg, cfg.session), entity_cache_limit=400)
     await client.start()
     me = await client.get_me()
     print(f"وارد شدیم به عنوان {me.username or me.id}")
