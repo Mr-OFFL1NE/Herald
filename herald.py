@@ -501,6 +501,30 @@ def load_env(path: Path | None = None) -> None:
         os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
 
 
+def account_api(cfg: "Config", phone: str = "", *, primary: bool = False) -> tuple[int, str]:
+    """The original setup session has no known phone until after login."""
+    digits = re.sub(r"\D", "", phone or "")
+    if not primary and not digits:
+        raise LoginError("شماره حساب برای انتخاب API مشخص نیست.")
+    prefix = "TG_PRIMARY" if primary else "TG_PHONE_" + digits
+    raw = os.getenv(prefix + "_API_ID", "").strip()
+    secret = os.getenv(prefix + "_API_HASH", "").strip().lower()
+    if (not re.fullmatch(r"[1-9][0-9]{0,9}", raw) or int(raw) > 2147483647
+            or not re.fullmatch(r"[0-9a-f]{32}", secret)):
+        raise LoginError("API اختصاصی این حساب در تنظیمات سرور ناقص یا نامعتبر است.")
+    # Keep secrets out of the database, panel, logs and exception text.
+    for key, value in os.environ.items():
+        if not re.fullmatch(r"TG_(PRIMARY|PHONE_[0-9]+)_API_(ID|HASH)", key):
+            continue
+        if key in (prefix + "_API_ID", prefix + "_API_HASH"):
+            continue
+        if value.strip().lower() == (raw if key.endswith("_ID") else secret):
+            raise LoginError("API تکراری است. برای هر حساب یک جفت مجزا تنظیم کنید.")
+    if int(raw) == cfg.api_id or secret == cfg.api_hash.strip().lower():
+        raise LoginError("API حساب باید با API ربات کنترل متفاوت باشد.")
+    return int(raw), secret
+
+
 class Config:
     def __init__(self) -> None:
         self.api_id = int(os.getenv("TG_API_ID", "0"))
@@ -4484,13 +4508,14 @@ class Accounts:
         self.send_lead: Any = None  # Control.send_lead(html, keyboard) -> message id
         self.own_ids: set[int] = set()  # user ids of our accounts: never a lead
         self.logins: dict[int, LoginFlow] = {}  # admin user id -> login in progress
-        self.client_factory = client_factory or (
-            # sequential_updates: one update at a time instead of a task per
-            # update - bursts in busy groups no longer pile up in memory
-            lambda session: TelegramClient(
-                session, cfg.api_id, cfg.api_hash, entity_cache_limit=400,
-                sequential_updates=True, flood_sleep_threshold=0,
-            )
+        self.client_factory = client_factory
+
+    def _account_client(self, session: str, phone: str, *, primary: bool = False):
+        if self.client_factory is not None:
+            return self.client_factory(session)
+        return TelegramClient(
+            session, *account_api(self.cfg, phone, primary=primary), entity_cache_limit=400,
+            sequential_updates=True, flood_sleep_threshold=0,
         )
 
     # -- pause ------------------------------------------------------------
@@ -4568,7 +4593,7 @@ class Accounts:
             poster = None
             started = False
             try:
-                client = client or self.client_factory(row["session"])
+                client = client or self._account_client(row["session"], row["phone"], primary=account_id == 1)
                 poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
                 self.posters[account_id] = poster
                 starting = self._starting[account_id] = asyncio.create_task(self._start_account(row, poster, quiet))
@@ -4932,7 +4957,7 @@ class Accounts:
             if row["phone"] and re.sub(r"\D", "", row["phone"]) == digits:
                 raise LoginError(f"این شماره قبلاً به‌عنوان «{row['label']}» اضافه شده.")
         session = self._new_session()
-        client = self.client_factory(session)
+        client = self._account_client(session, digits)
         try:
             await client.connect()
         except (Exception, asyncio.CancelledError):
@@ -10980,7 +11005,7 @@ async def maintenance_loop(store: Store) -> None:
 
 
 async def cmd_setup(cfg: Config) -> None:
-    client = TelegramClient(cfg.session, cfg.api_id, cfg.api_hash, entity_cache_limit=400)
+    client = TelegramClient(cfg.session, *account_api(cfg, primary=True), entity_cache_limit=400)
     await client.start()
     me = await client.get_me()
     print(f"وارد شدیم به عنوان {me.username or me.id}")
