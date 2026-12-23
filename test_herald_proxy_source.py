@@ -349,9 +349,11 @@ class SourceLoopTests(ProxyCase):
         self.assertNotIn("secret", "".join(logs.output))
 
     async def test_nothing_happens_without_an_address_or_with_proxies_off(self):
-        for name, value in (("proxy_subscription_url", ""), ("proxy_enabled", False)):
-            with self.subTest(name=name), patch.object(self.cfg, name, value):
-                await asyncio.wait_for(self.mgr.source_loop(), 1)
+        with patch.object(self.cfg, "proxy_subscription_url", ""):
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.mgr.source_loop(), 0.2)
+        with patch.object(self.cfg, "proxy_enabled", False):
+            await asyncio.wait_for(self.mgr.source_loop(), 1)
         self.fetched.assert_not_called()
 
     async def test_the_service_starts_the_loop(self):

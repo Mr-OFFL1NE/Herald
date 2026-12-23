@@ -3173,6 +3173,8 @@ DEVICE_MODELS = (
     "Samsung SM-G991B", "Samsung SM-A536B", "Xiaomi 2201116SG", "Xiaomi M2101K6G",
     "Google Pixel 7", "Google Pixel 6a", "OnePlus CPH2451", "motorola moto g(60)",
     "HUAWEI ELS-NX9", "OPPO CPH2385", "realme RMX3472", "vivo V2207",
+    "Samsung SM-G998B", "Samsung SM-A546B", "Xiaomi 23021RAAEG", "Xiaomi 22111317G",
+    "Google Pixel 8", "OnePlus CPH2581", "motorola moto g84 5G", "HONOR ALI-NX1",
 )
 SYSTEM_VERSIONS = ("SDK 34", "SDK 33", "SDK 32", "SDK 31", "SDK 30", "SDK 29")
 APP_VERSIONS = ("11.12.1 (5432)", "11.11.2 (5310)", "11.10.0 (5204)", "11.9.1 (5152)", "11.8.0 (5071)")
@@ -6238,7 +6240,7 @@ class Accounts:
         switched = await self._replace_port_from_source(account_id, row, old_ip)
         if not switched:
             switched = await self._failover_to_next_proxy(account_id, old_url, old_ip)
-        if not switched and self.cfg.proxy_subscription_url:
+        if not switched and await self.proxy_source_url():
             await self.source_round()
             # The first attempt may have moved the account, or the panel changed it.
             row = await self.store.account_proxy(account_id)
@@ -6289,8 +6291,15 @@ class Accounts:
                 log.error("proxy round failed (%s)", type(error).__name__)
             await asyncio.sleep(self.cfg.proxy_health_interval)
 
+    async def proxy_source_url(self) -> str:
+        """The subscription address from the panel, else from the environment."""
+        return ((await self.store.get("proxy_subscription_url")) or self.cfg.proxy_subscription_url or "").strip()
+
     async def source_round(self) -> None:
         """Read the subscription again when its time has come or few proxies are free."""
+        url = await self.proxy_source_url()
+        if not url:
+            return
         now = time.monotonic()
         interval = self.cfg.proxy_source_interval
         if now - self._source_tried < min(PROXY_SOURCE_RETRY, interval):
@@ -6298,7 +6307,7 @@ class Accounts:
         if now - self._source_done < interval and len(await self._free_proxies()) >= self.cfg.proxy_pool_min:
             return
         self._source_tried = now
-        configs = await asyncio.to_thread(fetch_subscription, self.cfg.proxy_subscription_url)
+        configs = await asyncio.to_thread(fetch_subscription, url)
         answered = bool(configs)
         if not configs and self.cfg.proxy_jarvis_db and Path(self.cfg.proxy_jarvis_db).is_file():
             raw = await asyncio.to_thread(fetch_jarvis_configs, self.cfg.proxy_jarvis_db)
@@ -6312,9 +6321,10 @@ class Accounts:
         log.info("proxy %s: %s configs, %s new", "subscription" if answered else "second source", len(configs), added)
 
     async def source_loop(self) -> None:
-        while self.cfg.proxy_enabled and self.cfg.proxy_subscription_url:
+        while self.cfg.proxy_enabled:
             try:
-                await self.source_round()
+                if await self.proxy_source_url():
+                    await self.source_round()
             except Exception as error:
                 log.error("proxy subscription round failed (%s)", type(error).__name__)
             await asyncio.sleep(PROXY_SOURCE_TICK)
@@ -10271,6 +10281,8 @@ class Panel:
             "arecon": self.r_acc_reconnect,
             "ashared": self.r_api_shared,
             "aproxy": self.r_acc_proxy,
+            "proxycfg": self.r_proxy_cfg,
+            "proxyfetch": self.r_proxy_fetch,
             "photos": self.r_photos,
             "photo": self.r_photo,
             "photoshow": self.r_photo_show,
@@ -10575,7 +10587,7 @@ class Panel:
         **dict.fromkeys(("groups", "grp", "glim", "gvpn", "gleave", "gleave!", "gkeep", "gone",
                          "prune", "prunex", "queue", "qretry"), "groups"),
         **dict.fromkeys(("accs", "acc", "aen", "aspd", "aspn", "awarm", "arecon", "adel", "adel!",
-                         "aproxy", "photos", "photo", "photodel", "photodel!", "photonow"), "accounts"),
+                         "aproxy", "proxycfg", "proxyfetch", "photos", "photo", "photodel", "photodel!", "photonow"), "accounts"),
         **dict.fromkeys(("leads", "tpls", "tpl", "tpldel", "ltog", "leadcsv"), "leads"),
         **dict.fromkeys(("stats", "peak"), "home"),
         "set": "settings",
@@ -11352,6 +11364,59 @@ class Panel:
         rows.append([_b("🔙 این اکانت", f"h:acc:{owner}") if owner else _b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
         return View("\n".join(lines), _kb(*rows))
 
+    async def v_proxy_cfg(self, header: str = "") -> View:
+        configs = await self.store.live_proxy_configs()
+        url = await self.mgr.proxy_source_url()
+        lines = [header] if header else []
+        lines += ["🔌 <b>کانفیگ‌های پروکسی</b>", _SEP,
+                  f"{fa(len(configs))} کانفیگ زنده",
+                  "لینک اشتراک: تنظیم شده ✅" if url else "لینک اشتراک: تنظیم نشده"]
+        spots: dict[str, int] = {}
+        for row in configs:
+            name = row["location"] or row["host"] or "?"
+            spots[str(name)] = spots.get(str(name), 0) + 1
+        if spots:
+            lines.append("")
+            lines += [f"• {_esc(name[:48])} — {fa(count)}" for name, count in list(spots.items())[:25]]
+        lines += ["", "<i>می‌توانی چند لینک vless (هر خط یکی) یا یک لینک اشتراک https بفرستی؛ "
+                      "کانفیگ تازه خودش تشخیص داده می‌شود.</i>"]
+        kb = _kb([_b("➕ افزودن کانفیگ / لینک ساب", "h:in:proxycfg"), _b("🔄 دریافت از ساب", "h:proxyfetch")],
+                 [_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
+        return View("\n".join(lines), kb)
+
+    async def r_proxy_cfg(self, cq, args) -> View:
+        return await self.v_proxy_cfg()
+
+    async def r_proxy_fetch(self, cq, args) -> View:
+        if not await self.mgr.proxy_source_url():
+            view = await self.v_proxy_cfg("⚠️ اول یک لینک اشتراک بده.")
+            view.toast, view.alert = "لینک اشتراک تنظیم نشده", True
+            return view
+        self.mgr._source_tried = 0
+        self.mgr._source_done = 0
+        await self.mgr.source_round()
+        live = len(await self.store.live_proxy_configs())
+        view = await self.v_proxy_cfg(f"🔄 دریافت انجام شد؛ {fa(live)} کانفیگ زنده.")
+        view.toast = "🔄 دریافت شد"
+        return view
+
+    async def _take_proxy_cfg(self, m: Message) -> tuple[View, bool]:
+        body = (m.text or "").strip()
+        if not body:
+            return View("⚠️ این پیام متنی نداشت؛ دوباره بفرست."), False
+        if body.startswith(("http://", "https://")):
+            await self.store.set("proxy_subscription_url", body)
+            self.mgr._source_tried = 0
+            self.mgr._source_done = 0
+            await self.mgr.source_round()
+            live = len(await self.store.live_proxy_configs())
+            return await self.v_proxy_cfg(f"✅ لینک اشتراک ذخیره شد؛ {fa(live)} کانفیگ زنده."), True
+        configs = parse_subscription(body)
+        if not configs:
+            return View("⚠️ کانفیگ معتبری پیدا نشد؛ چند لینک vless یا لینک اشتراک بفرست."), False
+        added = await self.store.save_proxy_configs(configs, keep_others=True)
+        return await self.v_proxy_cfg(f"✅ {fa(added)} کانفیگ تازه اضافه شد ({fa(len(configs))} معتبر)."), True
+
     async def _photos_or_accounts(self, args: list[str], toast: str = "", alert: bool = False) -> View:
         view = await self.v_photos(_arg(args, 0, -1), _arg(args, 1))
         if view is None:
@@ -11840,6 +11905,9 @@ class Panel:
                   "برای حفظ کیفیت، عکس را به‌صورت فایل بفرست."),
         "voice": ("🎤 <b>افزودن ویس</b>",
                   "یک ویس یا فایل صوتی بفرست."),
+        "proxycfg": ("🔌 <b>افزودن کانفیگ پروکسی</b>",
+                     "چند لینک <code>vless://</code> (هر خط یکی) یا یک لینک اشتراک <code>https://</code> بفرست؛ "
+                     "خودش تشخیص می‌دهد. کانفیگ‌های تازه به فهرست زنده اضافه می‌شوند."),
         "text": ("📝 <b>افزودن متن جدید</b>",
                  "متن تبلیغ را <b>بدون لینک و آیدی @</b> بفرست؛ مثلاً به‌جای آیدی بنویس «پیوی پیام بدید»."),
         "tedl": ("✏️ <b>ویرایش متن</b>",
@@ -12001,6 +12069,8 @@ class Panel:
             view = await self.v_photos(_arg([arg], 0)) or await self.v_accounts()
             view.toast = "✔️ تمام شد"
             return view
+        elif mode == "proxycfg":
+            view = await self.v_proxy_cfg()
         elif mode == "accountapi":
             view = await self.v_account(_arg([arg], 0)) or await self.v_accounts()
         elif mode.startswith("acc_"):
@@ -12038,6 +12108,7 @@ class Panel:
             "source": lambda m, a: self._take_sources(m),
             "coopgroup": lambda m, a: self._take_sources(m, kind="cooperation"),
             "voice": lambda m, a: self._take_voice(m),
+            "proxycfg": lambda m, a: self._take_proxy_cfg(m),
             "tpl": lambda m, a: self._take_template(m),
             "freetxt": lambda m, a: self._take_free_text(m),
             "leadapi": self._take_lead_ai_url,
@@ -12418,7 +12489,7 @@ class Panel:
                 f"h:acc:{r['id']}",
             )])
         kb = _kb(*buttons, [_b("➕ افزودن اکانت", "h:in:acc_phone"), _b("📷 ورود با QR", "h:in:acc_qr_phone")],
-                 [_b("📷 عکس‌های همگانی", "h:photos:0")],
+                 [_b("📷 عکس‌های همگانی", "h:photos:0"), _b("🔌 کانفیگ‌های پروکسی", "h:proxycfg")],
                  [_b("🔄 بروزرسانی", "h:accs"), _b(*HOME_BTN)])
         return View("\n".join(lines), kb)
 

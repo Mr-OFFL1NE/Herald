@@ -108,6 +108,12 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.vary_ad_body(body, seed), varied)
         self.assertNotEqual(varied, body)
 
+    def test_twenty_device_models_are_unique(self):
+        self.assertGreaterEqual(len(h.DEVICE_MODELS), 20)
+        self.assertEqual(len(set(h.DEVICE_MODELS)), len(h.DEVICE_MODELS))
+        fp = h.new_fingerprint()
+        self.assertIn(fp["device_model"], h.DEVICE_MODELS)
+
     def test_short_body_or_at_sign_spaces_stay_unchanged(self):
         self.assertEqual(h.vary_ad_body("کوتاه", 1), "کوتاه")
         body = "سلام @user عزیز، این متن برای تست کافی است"

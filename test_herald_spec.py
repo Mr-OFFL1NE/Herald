@@ -746,7 +746,7 @@ class SmallFixTests(SpecCase):
                     (h, "free_memory", Mock()), (h.gc, "freeze", Mock()), (h, "memory_loop", done),
                     (h, "maintenance_loop", done), (h, "_watch_control_bot", done), (self.mgr, "start_all", done),
                     (self.mgr, "retry_pending_leads_loop", done), (self.mgr, "join_loop", done),
-                    (self.mgr, "source_scan_loop", done), (self.mgr, "speed_loop", done), (self.mgr, "proxy_loop", done), (self.mgr, "photo_loop", done), (self.mgr, "spambot_loop", done),
+                    (self.mgr, "source_scan_loop", done), (self.mgr, "speed_loop", done), (self.mgr, "proxy_loop", done), (self.mgr, "source_loop", done), (self.mgr, "photo_loop", done), (self.mgr, "spambot_loop", done),
                     (h.Control, "ai_review_loop", done), (h.Control, "report_loop", done),
                 ):
                     stack.enter_context(patch.object(owner, name, value))
