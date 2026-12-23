@@ -1029,7 +1029,8 @@ CREATE TABLE IF NOT EXISTS proxy_configs (
     config_json TEXT,
     added_at    TEXT,
     last_seen   TEXT,
-    dead        INTEGER DEFAULT 0
+    dead        INTEGER DEFAULT 0,
+    source      TEXT DEFAULT 'sub'
 );
 
 -- proxy_url, old_proxy and new_proxy are written like account_proxies.proxy_url, without a password.
@@ -1933,6 +1934,7 @@ class Store:
             dst.execute("PRAGMA journal_mode=DELETE")
             for table in ("proxy_configs", "proxy_port_configs"):
                 dst.execute(f"DELETE FROM {table}")
+            dst.execute("DELETE FROM settings WHERE key='proxy_subscription_url'")
             dst.commit()
             # Deleted rows stay readable in the file until then, also those deleted before the copy.
             dst.execute("VACUUM")
@@ -2622,19 +2624,23 @@ class Store:
 
     # -- proxy pool --------------------------------------------------------
 
-    async def save_proxy_configs(self, configs: list[dict[str, Any]], *, keep_others: bool = False) -> int:
-        """Make these the live configs; the others are marked dead unless keep_others. Returns how many are new."""
+    async def save_proxy_configs(self, configs: list[dict[str, Any]], *, keep_others: bool = False,
+                                 source: str = "sub") -> int:
+        """Make these the live configs; other subscription configs are marked dead unless keep_others.
+        Manual configs are never marked dead by a subscription refresh. Returns how many are new."""
         now = utcnow()
         with self._lock, self._conn:
             known = {row["url"] for row in self._conn.execute("SELECT url FROM proxy_configs")}
             rows = {vless_url(config): config for config in configs}
             if not keep_others:
-                self._conn.execute("UPDATE proxy_configs SET dead=1")
+                self._conn.execute("UPDATE proxy_configs SET dead=1 WHERE source='sub'")
             self._conn.executemany(
-                "INSERT INTO proxy_configs(url,host,port,location,config_json,added_at,last_seen) VALUES(?,?,?,?,?,?,?) "
+                "INSERT INTO proxy_configs(url,host,port,location,config_json,added_at,last_seen,source) "
+                "VALUES(?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(url) DO UPDATE SET location=excluded.location, config_json=excluded.config_json, "
-                "last_seen=excluded.last_seen, dead=0",
-                [(url, c["host"], c["port"], c["location"], json.dumps(c, ensure_ascii=False), now, now)
+                "last_seen=excluded.last_seen, dead=0, "
+                "source=CASE WHEN proxy_configs.source='manual' THEN 'manual' ELSE excluded.source END",
+                [(url, c["host"], c["port"], c["location"], json.dumps(c, ensure_ascii=False), now, now, source)
                  for url, c in rows.items()],
             )
         return len(rows.keys() - known)
@@ -6157,7 +6163,9 @@ class Accounts:
             await self.store.record_port_config(port, url)
             reachable = await check_proxy(entry)
             new_ip = await proxy_exit_ip(entry) if reachable else ""
-            if reachable and (not new_ip or (new_ip != old_ip and not await self._ip_used_elsewhere(account_id, new_ip))):
+            blocked = (await self.store.proxy_info(account_id)).get("blocked_ip") or ""
+            if reachable and (not new_ip or (new_ip != old_ip and new_ip != blocked
+                                             and not await self._ip_used_elsewhere(account_id, new_ip))):
                 await self.store.unban_proxy(row["proxy_url"])
                 await self.store.update_account_proxy(account_id, state="ok", fail_count=0, ok_count=0, last_ok=utcnow())
                 await self.store.set_proxy_info(account_id, ip=new_ip, direct=False, direct_since=0, failing_since=0,
@@ -6174,6 +6182,7 @@ class Accounts:
     async def _failover_to_next_proxy(self, account_id: int, old_url: str, old_ip: str) -> bool:
         """Give the account the next free working proxy and keep it only when the exit IP changed."""
         tried: list[str] = []
+        blocked = (await self.store.proxy_info(account_id)).get("blocked_ip") or ""
         for _ in range(3):
             result = await self.change_account_proxy(account_id, "new", tried=tried)
             if result in ("restored", "offline") and not self._shutting_down:
@@ -6188,21 +6197,26 @@ class Accounts:
             row = await self.store.account_proxy(account_id)
             entry = self.proxy_pool().get(row["proxy_url"]) if row is not None else None
             new_ip = await proxy_exit_ip(entry) if entry is not None else ""
-            changed = bool(new_ip) and new_ip != old_ip and not await self._ip_used_elsewhere(account_id, new_ip)
-            if changed or (entry is not None and not new_ip):
+            changed = (bool(new_ip) and new_ip != old_ip and new_ip != blocked
+                       and not await self._ip_used_elsewhere(account_id, new_ip))
+            if changed or entry is None or not new_ip:
                 if not changed:  # reachable, but none of the IP services answered: keep it
                     new_ip = ""
+                    blocked_now = blocked
+                else:
+                    blocked_now = ""
                 await self.store.set_proxy_info(account_id, ip=new_ip, direct=False, direct_since=0, failing_since=0,
-                                                blocked_ip="")
+                                                blocked_ip=blocked_now)
                 await self.store.update_account_proxy(account_id, state="ok")
                 await self.store.log_proxy_switch(account_id, old_url, row["proxy_url"], "failover")
                 await self._say(f"🟠 {await self._proxy_label(account_id)}: پروکسی خراب کنار گذاشته شد و اکانت "
                                 f"به پروکسی بعدی با IP خروجی {new_ip or 'نامعلوم'} رفت.")
                 return True
-            if row is not None:
+            if row is not None and new_ip:
                 await self.store.ban_proxy(row["proxy_url"], self._proxy_ban_end())
-                await self.store.set_proxy_info(account_id, blocked_ip=new_ip)  # rejected: never come back to it
-                old_url, old_ip = row["proxy_url"], new_ip or old_ip
+                blocked = new_ip
+                await self.store.set_proxy_info(account_id, blocked_ip=blocked)  # rejected: never come back to it
+                old_url, old_ip = row["proxy_url"], new_ip
         return False
 
     async def _go_direct(self, account_id: int, since: float) -> bool:
@@ -6295,17 +6309,18 @@ class Accounts:
         """The subscription address from the panel, else from the environment."""
         return ((await self.store.get("proxy_subscription_url")) or self.cfg.proxy_subscription_url or "").strip()
 
-    async def source_round(self) -> None:
-        """Read the subscription again when its time has come or few proxies are free."""
+    async def source_round(self) -> int:
+        """Read the subscription again when its time has come or few proxies are free.
+        Returns how many configs were fetched (0 when skipped or empty)."""
         url = await self.proxy_source_url()
         if not url:
-            return
+            return 0
         now = time.monotonic()
         interval = self.cfg.proxy_source_interval
         if now - self._source_tried < min(PROXY_SOURCE_RETRY, interval):
-            return
+            return 0
         if now - self._source_done < interval and len(await self._free_proxies()) >= self.cfg.proxy_pool_min:
-            return
+            return 0
         self._source_tried = now
         configs = await asyncio.to_thread(fetch_subscription, url)
         answered = bool(configs)
@@ -6314,11 +6329,13 @@ class Accounts:
             configs = parse_subscription("\n".join(raw)) if raw else []
         if not configs:  # a broken answer must not mark every config dead
             log.warning("proxy subscription gave no configs; the saved ones stay")
-            return
-        added = await self.store.save_proxy_configs(configs, keep_others=not answered)
+            return 0
+        added = await self.store.save_proxy_configs(configs, keep_others=not answered,
+                                                    source="sub" if answered else "jarvis")
         if answered:
             self._source_done = now
         log.info("proxy %s: %s configs, %s new", "subscription" if answered else "second source", len(configs), added)
+        return len(configs)
 
     async def source_loop(self) -> None:
         while self.cfg.proxy_enabled:
@@ -11392,30 +11409,47 @@ class Panel:
             view = await self.v_proxy_cfg("⚠️ اول یک لینک اشتراک بده.")
             view.toast, view.alert = "لینک اشتراک تنظیم نشده", True
             return view
-        self.mgr._source_tried = 0
-        self.mgr._source_done = 0
-        await self.mgr.source_round()
+        self.mgr._source_tried = float("-inf")
+        self.mgr._source_done = float("-inf")
+        fetched = await self.mgr.source_round()
         live = len(await self.store.live_proxy_configs())
-        view = await self.v_proxy_cfg(f"🔄 دریافت انجام شد؛ {fa(live)} کانفیگ زنده.")
-        view.toast = "🔄 دریافت شد"
+        if fetched:
+            view = await self.v_proxy_cfg(f"🔄 دریافت انجام شد: {fa(fetched)} کانفیگ ({fa(live)} زنده).")
+            view.toast = "🔄 دریافت شد"
+        else:
+            view = await self.v_proxy_cfg(f"⚠️ دریافت از ساب جواب نداد؛ {fa(live)} کانفیگ قبلی سر جایشان‌اند.")
+            view.toast, view.alert = "⚠️ دریافتی انجام نشد", True
         return view
 
     async def _take_proxy_cfg(self, m: Message) -> tuple[View, bool]:
         body = (m.text or "").strip()
         if not body:
             return View("⚠️ این پیام متنی نداشت؛ دوباره بفرست."), False
-        if body.startswith(("http://", "https://")):
-            await self.store.set("proxy_subscription_url", body)
-            self.mgr._source_tried = 0
-            self.mgr._source_done = 0
-            await self.mgr.source_round()
+        if body == "-":
+            await self.store.set("proxy_subscription_url", "")
+            return await self.v_proxy_cfg("✅ لینک اشتراک پاک شد."), True
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        urls = [line for line in lines if line.startswith(("http://", "https://"))]
+        vless = [line for line in lines if line.startswith("vless://")]
+        if len(urls) > 1 or any(any(ch.isspace() for ch in line) for line in urls):
+            return View("⚠️ لینک اشتراک باید یک خط بدون فاصله باشد؛ خط‌های vless را جدا بفرست."), False
+        added = 0
+        if vless:
+            configs = parse_subscription("\n".join(vless))
+            if not configs:
+                return View("⚠️ کانفیگ معتبری پیدا نشد؛ چند لینک vless یا لینک اشتراک بفرست."), False
+            added = await self.store.save_proxy_configs(configs, keep_others=True, source="manual")
+        if urls:
+            await self.store.set("proxy_subscription_url", urls[0])
+            self.mgr._source_tried = float("-inf")
+            self.mgr._source_done = float("-inf")
+            fetched = await self.mgr.source_round()
             live = len(await self.store.live_proxy_configs())
-            return await self.v_proxy_cfg(f"✅ لینک اشتراک ذخیره شد؛ {fa(live)} کانفیگ زنده."), True
-        configs = parse_subscription(body)
-        if not configs:
-            return View("⚠️ کانفیگ معتبری پیدا نشد؛ چند لینک vless یا لینک اشتراک بفرست."), False
-        added = await self.store.save_proxy_configs(configs, keep_others=True)
-        return await self.v_proxy_cfg(f"✅ {fa(added)} کانفیگ تازه اضافه شد ({fa(len(configs))} معتبر)."), True
+            head = f"✅ لینک اشتراک ذخیره شد ({fa(fetched)} کانفیگ دریافت شد، {fa(live)} زنده)."
+            if added:
+                head += f"\n✅ {fa(added)} کانفیگ دستی هم اضافه شد."
+            return await self.v_proxy_cfg(head), True
+        return await self.v_proxy_cfg(f"✅ {fa(added)} کانفیگ تازه اضافه شد."), True
 
     async def _photos_or_accounts(self, args: list[str], toast: str = "", alert: bool = False) -> View:
         view = await self.v_photos(_arg(args, 0, -1), _arg(args, 1))
