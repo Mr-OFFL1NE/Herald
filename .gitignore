@@ -3,3 +3,5 @@
 *.session-*
 *.session.api
 __pycache__/
+proxies.json
+photos/

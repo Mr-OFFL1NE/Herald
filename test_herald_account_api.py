@@ -31,6 +31,7 @@ class AccountAPITests(unittest.IsolatedAsyncioTestCase):
         self.mgr.stop = self.stop
         c = NS(cfg=self.cfg, store=self.store, mgr=self.mgr, st=st, bot=AsyncMock())
         c._admin_pm = lambda chat, user: h.Control._admin_pm(c, chat, user)
+        c.limited_perms = lambda chat, user: h.Control.limited_perms(c, chat, user)
         self.panel = h.Panel(c)
         self.msg = NS(chat=NS(id=42, type="private"), from_user=NS(id=42),
                       message_id=100, text="20\n"+"b"*32, delete=AsyncMock(),

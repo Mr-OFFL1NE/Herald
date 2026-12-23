@@ -87,6 +87,14 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_entity.assert_not_called()
         self.client.send_message.assert_not_called()
 
+    async def test_closed_topic_waits_a_day_instead_of_retrying_every_hour(self):
+        self.client.send_message.side_effect = herald.RPCError(None, "TOPIC_CLOSED", 400)
+        self.assertFalse((await self.poster.post_once(self.stale_group, self.text))[0])
+        group = await self.store.group(self.stale_group["chat_id"])
+        wait = datetime.fromisoformat(group["muted_until"]) - datetime.now(timezone.utc)
+        self.assertGreater(wait, timedelta(hours=23))
+        self.assertEqual(self.poster.advertise_guard(), "")
+
     async def test_slow_mode_only_defers_the_affected_group(self):
         self.client.send_message.side_effect = SlowModeWaitError(request=None, capture=60)
         self.assertFalse((await self.poster.post_once(self.stale_group, self.text))[0])
@@ -185,6 +193,8 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.send_message.await_count, 1)
 
     async def test_bio_follows_each_successfully_sent_text_and_can_be_disabled(self):
+        self.poster.ad_limiter = herald.AdLimiter(0, 0)
+        await self.store.set_group_limit(self.chat_id, 3)
         await self.settings.set("ad_gap_floor", 0)
         await self.settings.set("ad_bio", 1)
         second_id = await self.store.add_text("Second ad")
@@ -196,8 +206,9 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         for text_id, channel in ((self.text["id"], "FreeVpnChannel"), (second_id, "OtherChannel")):
             text = await self.store.text_by_id(text_id)
             self.assertTrue((await self.poster.post_once(self.stale_group, text))[0])
-            request, = self.poster.client.await_args.args
+            request, typing = (item.args[0] for item in self.poster.client.await_args_list[-2:])
             self.assertIsInstance(request, herald.functions.account.UpdateProfileRequest)
+            self.assertIsInstance(typing, herald.functions.messages.SetTypingRequest)
             self.assertEqual(request.about, "@" + channel)
 
         await self.settings.set("ad_bio", 0)
@@ -236,6 +247,7 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_daily_limit_still_applies_when_minimum_gap_is_disabled(self):
         await self.settings.set("ad_gap_floor", 0)
+        self.poster.ad_limiter = herald.AdLimiter(0, 0)
         await self.store.set_group_limit(self.chat_id, 3)
         for _ in range(3):
             self.assertTrue((await self.poster.post_once(self.stale_group, self.text))[0])
