@@ -618,11 +618,13 @@ class Config:
         self.judge_after_days = int(os.getenv("JUDGE_AFTER_DAYS", "3"))
         self.auto_leave = os.getenv("AUTO_LEAVE", "1") == "1"
 
-        # Telegram allows ~500 groups per account; keep a margin.
-        self.max_groups = int(os.getenv("MAX_GROUPS_PER_ACCOUNT", "480"))
+        # Telegram allows ~500 groups per account; fewer keep memory and traffic low.
+        self.max_groups = int(os.getenv("MAX_GROUPS_PER_ACCOUNT", "200"))
 
         self.paused = os.getenv("START_PAUSED", "1") == "1"
-        self.log_level = os.getenv("LOG_LEVEL", "INFO")
+        self.log_level = os.getenv("LOG_LEVEL", "WARNING")
+        # Automatic work slows down near this much memory; 0 turns the check off.
+        self.memory_limit_mb = int(os.getenv("MEMORY_LIMIT_MB", "300"))
 
     def check(self, need_telegram: bool = True) -> None:
         missing = []
@@ -1039,7 +1041,7 @@ class Store:
         # WAL + NORMAL: a write is no longer a disk flush; the file is
         # checkpointed in the background. Small page cache, temp tables in RAM.
         for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "temp_store=MEMORY",
-                       "cache_size=-2048", "busy_timeout=5000", "journal_size_limit=8388608"):
+                       "cache_size=-1024", "busy_timeout=5000", "journal_size_limit=4194304"):
             try:
                 self._conn.execute(f"PRAGMA {pragma}")
             except sqlite3.DatabaseError:
@@ -1703,7 +1705,7 @@ class Store:
             (chat_id, since),
         )
 
-    async def text_results(self, days: int = 30) -> dict[int, dict[str, int]]:
+    async def text_results(self, days: int = 14) -> dict[int, dict[str, int]]:
         """{text id: {sent, deleted, kicked}} over the last N days."""
         since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
         rows = await self.q(
@@ -1806,8 +1808,8 @@ class Store:
             return (now + timedelta(seconds=self._tz_s) - timedelta(days=days)).strftime("%Y-%m-%d")
 
         jobs = [
-            ("DELETE FROM post_log WHERE sent_at<?", ago(30)),
-            ("DELETE FROM activity WHERE day<?", local_day(30)),
+            ("DELETE FROM post_log WHERE sent_at<?", ago(14)),
+            ("DELETE FROM activity WHERE day<?", local_day(14)),
             ("DELETE FROM account_events WHERE at<?", ago(7)),
             # candidate messages that were never reported or rated
             ("DELETE FROM vpn_lead_candidates WHERE created_at<? AND NOT EXISTS (SELECT 1 FROM vpn_lead_feedback f "
@@ -3056,6 +3058,7 @@ class Poster:
         self.enabled = True          # per-account switch from the panel
         self.online = False
         self.api_sensitive = False
+        self.memory = MemoryGuard(cfg.memory_limit_mb)  # Accounts shares one between all accounts
         self.full = False            # Telegram said: too many groups
         self.join_blocked_until = 0.0  # monotonic time; set by a join flood wait
         self.notify: Any = None  # set by the control bot
@@ -3116,6 +3119,8 @@ class Poster:
     async def sync_dialogs(self) -> int:
         count = 0
         seen: set[int] = set()
+        # This runs beside the join loop: a group joined meanwhile may be missing from the list.
+        before = {g["chat_id"] for g in await self.store.active_groups(self.account_id)}
         requests_checked = await self._check_cooperation_requests()
         async for dialog in self.client.iter_dialogs():
             e = dialog.entity
@@ -3155,11 +3160,33 @@ class Poster:
         # basic group was upgraded to a supergroup and Telegram issued a new
         # one. Without this they linger forever and get posted to.
         for g in await self.store.active_groups(self.account_id):
-            if g["chat_id"] not in seen:
+            if g["chat_id"] in before and g["chat_id"] not in seen:
                 await self.store.mark_left(g["chat_id"], "دیگر عضو نیستیم")
 
         await self.refresh()
         return count
+
+    DIALOG_SYNC_EVERY = 24 * 3600
+    DIALOG_SYNC_JITTER = 90 * 60
+    DIALOG_SYNC_AT_START = 0.3  # chance; live updates cover the rest
+
+    async def dialog_sync_loop(self) -> None:
+        """Compare our groups with Telegram's list once a day. An account
+        without any registered group (just added) is read right away."""
+        due = not self._watched or random.random() < self.DIALOG_SYNC_AT_START
+        while True:
+            if due:
+                while self.memory.level == "hard":
+                    await asyncio.sleep(60)
+                try:
+                    await self.sync_dialogs()
+                except Exception:
+                    if self.api_sensitive:
+                        log.warning("dialog sync failed for account %s", self.account_id)
+                    else:
+                        log.exception("dialog sync failed for account %s", self.account_id)
+            due = True
+            await asyncio.sleep(self.DIALOG_SYNC_EVERY + random.uniform(0, self.DIALOG_SYNC_JITTER))
 
     async def refresh(self) -> None:
         rows = await self.store.active_groups(self.account_id)
@@ -3178,7 +3205,7 @@ class Poster:
             if kind in ("UpdateChannelParticipant", "UpdateChannel"):
                 await self._on_channel_update(update)
                 return
-            if kind in ("UpdateNewChannelMessage", "UpdateEditChannelMessage", "UpdateNewMessage"):
+            if kind in ("UpdateNewChannelMessage", "UpdateNewMessage"):
                 msg = update.message
                 mtype = type(msg).__name__
                 if mtype == "MessageService":
@@ -3199,8 +3226,6 @@ class Poster:
                         if links:
                             # Leave the history cursor to the catch-up scan in case updates were missed.
                             await self.store.enqueue_channel_posts(source, links, source["last_post_id"])
-                if kind == "UpdateEditChannelMessage":
-                    return
             elif kind == "UpdateShortMessage":
                 if not update.out and self.on_private:
                     await self.on_private(update.user_id, update.message or "", update.id)
@@ -3588,6 +3613,8 @@ class Poster:
     FREE_MAX_WAIT = 600    # an answer that would wait longer than this is dropped
 
     async def _schedule_free_reply(self, chat_id: int, msg_id: int, text: str, first_name: str) -> None:
+        if self.memory.level == "hard":
+            return
         g = await self.store.group(chat_id)
         if g is None or self.paused or await self.group_send_guard(chat_id) or self.advertise_guard():
             return
@@ -3609,7 +3636,7 @@ class Poster:
     async def _free_reply(self, chat_id: int, msg_id: int, body: str, delay: float) -> None:
         try:
             await asyncio.sleep(delay)
-            if not self.online or self.paused or await self.group_send_guard(chat_id) or self.advertise_guard():
+            if self.memory.level == "hard" or not self.online or self.paused or await self.group_send_guard(chat_id) or self.advertise_guard():
                 return
             if AD_LINK_RE.search(body):
                 return
@@ -3928,7 +3955,7 @@ class Poster:
     async def posting_loop(self) -> None:
         while True:
             try:
-                if self.paused:
+                if self.paused or self.memory.level != "ok":
                     await asyncio.sleep(60)
                     continue
                 if self.st.in_quiet_hours():
@@ -4322,7 +4349,7 @@ class Poster:
             await asyncio.sleep(6 * 3600)
 
     async def _prune_round(self) -> None:
-        if self.limited_until > time.monotonic():
+        if self.memory.level != "ok" or self.limited_until > time.monotonic():
             return
         if not self.st.get("auto_leave"):
             await self.store.clear_prunes(self.account_id)
@@ -4428,8 +4455,10 @@ def mask_phone(phone: str | None) -> str:
 
 class Accounts:
     RECONNECT_DELAYS = (60, 300, 900, 1800)
+    START_GAP = (45, 90)  # seconds between two accounts when the bot starts
     API_RECONNECT_TIMEOUT = 35
-    WORKER_LABELS = {"telegram": "اتصال تلگرام", "posting": "ارسال", "pruning": "پاک‌سازی", "mute-review": "بررسی سکوت"}
+    WORKER_LABELS = {"telegram": "اتصال تلگرام", "posting": "ارسال", "pruning": "پاک‌سازی", "mute-review": "بررسی سکوت",
+                     "dialog-sync": "همگام‌سازی گروه‌ها"}
 
     def __init__(self, store: Store, cfg: Config, st: "Settings", client_factory: Any = None) -> None:
         self.store = store
@@ -4438,7 +4467,7 @@ class Accounts:
         self.posters: dict[int, Poster] = {}
         self._tasks: dict[int, asyncio.Task] = {}
         self._start_locks: dict[int, asyncio.Lock] = {}
-        self._starting: dict[int, asyncio.Task] = {}  # so stop() need not wait for a long dialog sync
+        self._starting: dict[int, asyncio.Task] = {}  # so stop() need not wait for a slow connection
         self._stop_tasks: dict[int, asyncio.Task] = {}
         self._stopping: dict[int, bool] = {}  # account id -> log out as part of stopping
         self._account_changes: dict[int, asyncio.Lock] = {}
@@ -4452,12 +4481,13 @@ class Accounts:
         self.own_ids: set[int] = set()  # user ids of our accounts: never a lead
         self.logins: dict[int, LoginFlow] = {}  # admin user id -> login in progress
         self.client_factory = client_factory
+        self.memory = MemoryGuard(cfg.memory_limit_mb)
 
     def _account_client(self, session: str, pair: tuple[int, str] | None = None):
         if self.client_factory is not None:
             return self.client_factory(session)
         return TelegramClient(
-            session, *(pair if pair is not None else account_api(self.cfg, session)), entity_cache_limit=400,
+            session, *(pair if pair is not None else account_api(self.cfg, session)), entity_cache_limit=80,
             sequential_updates=True, flood_sleep_threshold=0,
         )
 
@@ -4502,7 +4532,9 @@ class Accounts:
 
     async def start_all(self) -> None:
         await self.store.ensure_first_account(self.cfg.session)
-        for row in await self.store.accounts():
+        for number, row in enumerate(await self.store.accounts()):
+            if number:
+                await asyncio.sleep(random.uniform(*self.START_GAP))
             account_id = row["id"]
             if await self.start(row):
                 continue
@@ -4541,6 +4573,7 @@ class Accounts:
             try:
                 client = client or self._account_client(row["session"], pair)
                 poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
+                poster.memory = self.memory
                 poster.api_sensitive = api_change or _api_file(row["session"]).exists()
                 self.posters[account_id] = poster
                 if api_change:
@@ -4628,17 +4661,9 @@ class Accounts:
         await poster.refresh()
         client.add_event_handler(poster.on_raw, events.Raw(types=[
             tl_types.UpdateNewChannelMessage, tl_types.UpdateNewMessage,
-            tl_types.UpdateEditChannelMessage,
             tl_types.UpdateShortMessage, tl_types.UpdateShortChatMessage,
             tl_types.UpdateChannel, tl_types.UpdateChannelParticipant,
         ]))
-        try:
-            await poster.sync_dialogs()
-        except Exception:
-            if poster.api_sensitive:
-                log.warning("dialog sync failed for account %s", account_id)
-            else:
-                log.exception("dialog sync failed for account %s", account_id)
         if account_id in self._stopping or self._shutting_down:
             return False
         poster.online = True
@@ -4717,6 +4742,7 @@ class Accounts:
             asyncio.create_task(poster.posting_loop(), name="posting"),
             asyncio.create_task(poster.prune_loop(), name="pruning"),
             asyncio.create_task(poster.mute_review_loop(), name="mute-review"),
+            asyncio.create_task(poster.dialog_sync_loop(), name="dialog-sync"),
         )
         reason = "اتصال قطع شد"
         try:
@@ -5197,6 +5223,9 @@ class Accounts:
     async def join_loop(self) -> None:
         while True:
             try:
+                if self.memory.level != "ok":
+                    await asyncio.sleep(60)
+                    continue
                 sources = await self.store.channel_sources("pending", kind=None)
                 job = await self.store.next_join()
                 if not sources and job is None:
@@ -6486,7 +6515,7 @@ class Control:
         ranked, _ = await self.best_texts()
         if ranked:
             rate, dele, tid, r = ranked[0]
-            lines += ["", f"🏆 کم‌دردسرترین متن (۳۰ روز): #{fa(tid)} — "
+            lines += ["", f"🏆 کم‌دردسرترین متن (۱۴ روز): #{fa(tid)} — "
                           f"{fa(rate, 1)}٪ اخراج · {fa(dele, 1)}٪ پاک‌شده از {fa(r['sent'])} ارسال"]
         texts = await self.store.texts()
         if not texts:
@@ -8305,7 +8334,9 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
     ("home", "🏠 صفحه اصلی و توقف", """🏠 <b>صفحه اصلی</b>
 
 <b>وضعیت:</b>
-🟢 در حال ارسال · ⏸ متوقف · 🌙 ساعت سکوت (تبلیغ نمی‌شود)
+🟢 در حال ارسال · ⏸ متوقف · 🌙 ساعت سکوت (تبلیغ نمی‌شود) · 💾 توقف موقت (رم ربات پر است)
+
+<b>💾 رم:</b> وقتی رم به سقف نزدیک شود، تبلیغ، عضویت و پاک‌سازی خودکار می‌ایستند و وقتی رم ۵ دقیقه پایین بماند خودکار ادامه پیدا می‌کنند. پنل و جواب دستی همیشه کار می‌کنند.
 
 <b>ریتم هر اکانت</b>: هر چند دقیقه یک ارسال. اکانت تازه یا اکانتی که زیاد اخراج شده کندتر است.
 
@@ -8327,7 +8358,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 <b>ویرایش:</b> روی متن بزن ← «✏️ ویرایش». متن فعلی نشان داده می‌شود؛ با یک ضربه کپی‌اش کن، اصلاحش کن و بفرست.
 <b>حذف:</b> «🗑 حذف متن». قبلش تأیید می‌خواهد.
 
-<b>عددها:</b> «۱۲×» یعنی چند بار فرستاده شده. «🛑۳» یعنی بعد از این متن چند بار اخراج یا سکوت شدیم (۳۰ روز اخیر).
+<b>عددها:</b> «۱۲×» یعنی چند بار فرستاده شده. «🛑۳» یعنی بعد از این متن چند بار اخراج یا سکوت شدیم (۱۴ روز اخیر).
 <b>🏆 مقایسه متن‌ها</b>: متن‌ها را از کم‌دردسرترین مرتب می‌کند. متنی که زیاد اخراج می‌آورد را عوض کن.
 
 🎤 <b>ویس:</b> «🎤 ویس‌ها» › «➕ افزودن ویس» و یک ویس بفرست. «⚙️ درصد ویس» تعیین می‌کند چند درصد ارسال‌ها ویس باشد؛ پیش‌فرض خاموش است. در گروهی که ویس را بسته، متن فرستاده می‌شود."""),
@@ -8788,6 +8819,8 @@ class Panel:
 
         if self.mgr.paused:
             state = "⏸ <b>متوقف</b>"
+        elif self.mgr.memory.level != "ok":
+            state = "💾 <b>توقف موقت</b> — رم ربات پر است"
         elif st.in_quiet_hours():
             state = f"🌙 <b>ساعت سکوت</b> — تا {fa_hour(st.get('quiet_end'))}"
         else:
@@ -8818,6 +8851,7 @@ class Panel:
             f"   🚪 خروج {fa(s.get('left_groups', 0))}",
             f"✉️ پیام خصوصی {fa(s.get('dm_in', 0))}   ↩️ پاسخ {fa(s.get('dm_out', 0))}",
         ]
+        lines += ["", self.mgr.memory.status()]
         if s.get("flood_waits"):
             lines.append(f"⚠️ محدودیت تلگرام: {fa(s['flood_waits'])} بار")
         if down:
@@ -9129,7 +9163,7 @@ class Panel:
                 lines += ["", "⚠️ لینک یا آیدی @ دارند و ارسال نمی‌شوند: "
                           + "، ".join(f"#{fa(r['id'])}" for r in linked[:10])]
             lines += ["", "<i>روی هر متن بزن تا ببینی، ویرایش یا حذفش کنی. "
-                          "🛑 = اخراج/سکوت بعد از ارسال همین متن (۳۰ روز اخیر).</i>"]
+                          "🛑 = اخراج/سکوت بعد از ارسال همین متن (۱۴ روز اخیر).</i>"]
         else:
             lines.append("هنوز متنی نیست. با «➕ افزودن متن جدید» اولین را بساز.")
         results = await self.store.text_results()
@@ -9150,15 +9184,15 @@ class Panel:
 
     def _numbers(self, r: dict[str, int] | None) -> str:
         if not r or not r["sent"]:
-            return "   <i>۳۰ روز اخیر: هنوز ارسالی نداشته</i>"
+            return "   <i>۱۴ روز اخیر: هنوز ارسالی نداشته</i>"
         rate = 100 * r["kicked"] / r["sent"]
-        return (f"   <i>۳۰ روز اخیر: {fa(r['sent'])} ارسال · 🗑 {fa(r['deleted'])} پاک‌شده · "
+        return (f"   <i>۱۴ روز اخیر: {fa(r['sent'])} ارسال · 🗑 {fa(r['deleted'])} پاک‌شده · "
                 f"🛑 {fa(r['kicked'])} اخراج/سکوت ({fa(rate, 1)}٪)</i>")
 
     async def v_text_rank(self) -> View:
         ranked, thin = await self.c.best_texts()
         lines = [
-            "🏆 <b>مقایسه متن‌ها</b>  <i>(۳۰ روز اخیر)</i>",
+            "🏆 <b>مقایسه متن‌ها</b>  <i>(۱۴ روز اخیر)</i>",
             _SEP,
             "هرچه درصد اخراج/سکوت و پاک‌شدن کمتر، متن کم‌دردسرتر. "
             "فقط متن‌هایی با حداقل ۲۰ ارسال رتبه می‌گیرند.",
@@ -11036,6 +11070,77 @@ def free_memory() -> None:
             pass
 
 
+class MemoryGuard:
+    """How close the process is to its memory limit.
+
+    ok: everything runs. soft: ads, joins and pruning wait. hard: automatic
+    free answers and the dialog sync wait too. The panel and answers sent by
+    hand never look at this. Only a while below the calm mark leads back to ok.
+    """
+    CALM, SOFT, HARD = 0.7, 0.8, 1.0
+    CALM_SECONDS = 300
+    ORDER = ("ok", "soft", "hard")
+    LABELS = {
+        "ok": "عادی",
+        "soft": "⚠️ تبلیغ، عضویت و پاک‌سازی متوقف",
+        "hard": "🔴 همهٔ کارهای خودکار سنگین متوقف",
+    }
+
+    def __init__(self, limit_mb: int) -> None:
+        self.limit_mb = limit_mb
+        self.level = "ok"
+        self._calm_since: float | None = None
+
+    def update(self, used_mb: float, now: float) -> bool:
+        """Take one measurement; True when the level changed."""
+        if self.limit_mb <= 0:
+            return False
+        before, share = self.level, used_mb / self.limit_mb
+        if share >= self.CALM:
+            self._calm_since = None
+            reached = "hard" if share >= self.HARD else "soft" if share >= self.SOFT else "ok"
+            self.level = max(self.level, reached, key=self.ORDER.index)
+        elif self.level != "ok":
+            if self._calm_since is None:
+                self._calm_since = now
+            if now - self._calm_since >= self.CALM_SECONDS:
+                self.level, self._calm_since = "ok", None
+        return self.level != before
+
+    def status(self) -> str:
+        used = f"💾 رم: {fa(round(rss_mb()))}"
+        if self.limit_mb <= 0:
+            return f"{used} مگابایت"
+        return f"{used} از {fa(self.limit_mb)} مگابایت  ·  {self.LABELS[self.level]}"
+
+
+MEMORY_NOTICES = {
+    "ok": "✅ رم ربات {used} از {limit} مگابایت شد؛ همهٔ کارهای خودکار ادامه پیدا می‌کنند.",
+    "soft": "⚠️ رم ربات به {used} از {limit} مگابایت رسید؛ تبلیغ، عضویت و پاک‌سازی موقتاً متوقف شد. "
+            "پنل و پاسخ‌ها کار می‌کنند.",
+    "hard": "🔴 رم ربات به {used} از {limit} مگابایت رسید؛ تبلیغ، عضویت، پاک‌سازی، جواب خودکار رایگان و "
+            "همگام‌سازی گروه‌ها موقتاً متوقف شد. پنل و پاسخ دستی کار می‌کنند.",
+}
+
+
+async def memory_loop(mgr: Accounts) -> None:
+    """Every 30 seconds: measure, and say so once whenever the level changes."""
+    guard, freed_at = mgr.memory, float("-inf")
+    while True:
+        try:
+            used, now = rss_mb(), time.monotonic()
+            changed = guard.update(used, now)
+            if guard.level == "hard" and now - freed_at >= 60:
+                free_memory()
+                freed_at = now
+            if changed:
+                log.warning("memory level %s: %.0f of %s MB", guard.level, used, guard.limit_mb)
+                await mgr._say(MEMORY_NOTICES[guard.level].format(used=fa(round(used)), limit=fa(guard.limit_mb)))
+        except Exception:
+            log.exception("memory check failed")
+        await asyncio.sleep(30)
+
+
 async def maintenance_loop(store: Store) -> None:
     """Every 5 minutes: write buffered counters. Hourly: return free memory.
     Daily (first time ~15 minutes after start): delete old rows."""
@@ -11061,7 +11166,7 @@ async def maintenance_loop(store: Store) -> None:
 
 
 async def cmd_setup(cfg: Config) -> None:
-    client = TelegramClient(cfg.session, *account_api(cfg, cfg.session), entity_cache_limit=400)
+    client = TelegramClient(cfg.session, *account_api(cfg, cfg.session), entity_cache_limit=80)
     await client.start()
     me = await client.get_me()
     print(f"وارد شدیم به عنوان {me.username or me.id}")
@@ -11167,38 +11272,51 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
     bot_client.add_event_handler(control.on_tg_message, events.NewMessage(incoming=True))
     bot_client.add_event_handler(control.on_tg_callback, events.CallbackQuery())
 
-    # Every account connects on its own. One with a broken session is
-    # reported in the panel instead of stopping the whole bot.
-    await mgr.start_all()
-    await control.setup_commands()
+    booted = asyncio.Event()
 
-    texts = await store.texts()
-    accounts = await store.accounts()
-    state = "⏸ متوقف" if paused else "▶️ فعال"
-    await control.say(
-        f"Herald روشن شد.\n"
-        f"{len(mgr.online())} از {len(accounts)} اکانت وصل · "
-        f"{len(await store.active_groups())} گروه · {len(texts)} متن تبلیغ\n"
-        f"{state}"
-        + ("\n\n⚠️ هنوز متن تبلیغی ثبت نشده — از پنل اضافه کن." if not texts else ""),
-        reply_markup=_kb([_b("🛰 باز کردن پنل مدیریت", "h:home")]),
-    )
+    async def boot() -> None:
+        # Every account connects on its own. One with a broken session is
+        # reported in the panel instead of stopping the whole bot.
+        await mgr.start_all()
+        await control.setup_commands()
 
-    # Everything loaded so far lives until exit: take it out of the garbage
-    # collector's rounds, then give back what start-up used temporarily.
-    free_memory()
-    gc.freeze()
-    log.info("running, RSS %.0f MB", rss_mb())
+        texts = await store.texts()
+        accounts = await store.accounts()
+        state = "⏸ متوقف" if mgr.paused else "▶️ فعال"
+        await control.say(
+            f"Herald روشن شد.\n"
+            f"{len(mgr.online())} از {len(accounts)} اکانت وصل · "
+            f"{len(await store.active_groups())} گروه · {len(texts)} متن تبلیغ\n"
+            f"{state}"
+            + ("\n\n⚠️ هنوز متن تبلیغی ثبت نشده — از پنل اضافه کن." if not texts else ""),
+            reply_markup=_kb([_b("🛰 باز کردن پنل مدیریت", "h:home")]),
+        )
+
+        # Everything loaded so far lives until exit: take it out of the garbage
+        # collector's rounds, then give back what start-up used temporarily.
+        free_memory()
+        gc.freeze()
+        log.info("running, RSS %.0f MB", rss_mb())
+        booted.set()
+
+    async def after_boot(service: Any) -> None:
+        await booted.wait()
+        await service()
+
+    # Accounts start minutes apart. What the first ones need meanwhile, and the
+    # watch over memory and the panel, must not wait for the last one.
     services = [
         asyncio.create_task(service) for service in (
+            boot(),
+            memory_loop(mgr),
             mgr.retry_pending_leads_loop(),
             control.ai_review_loop(),
-            mgr.join_loop(),  # user-submitted management links are approved join requests
-            mgr.source_scan_loop(),
-            mgr.speed_loop(),
             maintenance_loop(store),
-            control.report_loop(),
             _watch_control_bot(bot_client),
+            after_boot(mgr.join_loop),  # user-submitted management links are approved join requests
+            after_boot(mgr.source_scan_loop),
+            after_boot(mgr.speed_loop),
+            after_boot(control.report_loop),
         )
     ]
     try:
@@ -11219,7 +11337,7 @@ def main() -> int:
 
     cfg = Config()
     logging.basicConfig(
-        level=getattr(logging, cfg.log_level, logging.INFO),
+        level=getattr(logging, cfg.log_level, logging.WARNING),
         format="%(asctime)s %(levelname)-7s %(name)s | %(message)s",
     )
     logging.getLogger("telethon").setLevel(logging.WARNING)  # its INFO lines are noise in the journal

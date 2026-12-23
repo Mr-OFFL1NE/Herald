@@ -376,13 +376,13 @@ class ChannelSourceTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.scan_channel_sources()
         self.assertEqual(self.client.iter_messages.call_count, 2)
 
-    async def test_live_edit_adds_a_link_without_advancing_the_history_cursor(self):
+    async def test_live_post_adds_a_link_without_advancing_the_history_cursor(self):
         source = await self.add_source()
         await self.store.activate_channel_source(source, self.channel_id, "Source", self.account_id)
         post = types.Message(
             99, types.PeerChannel(self.channel.id), message="https://t.me/NewGroup", post=True,
         )
-        await self.poster.on_raw(types.UpdateEditChannelMessage(post, pts=1, pts_count=1))
+        await self.poster.on_raw(types.UpdateNewChannelMessage(post, pts=1, pts_count=1))
         self.assertEqual((await self.store.next_join())["link"], "https://t.me/newgroup")
         active, = await self.store.channel_sources()
         self.assertEqual(active["last_post_id"], 0)
