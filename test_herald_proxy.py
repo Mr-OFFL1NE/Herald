@@ -387,11 +387,11 @@ class HealthTests(ProxyCase):
                 change.assert_awaited_once()
         self.assertEqual(await self.store.proxy_bans(), {})
 
-    async def test_failover_does_not_ban_a_proxy_with_an_unknown_ip(self):
+    async def test_failover_keeps_a_working_proxy_with_an_unknown_ip(self):
         self.pool(1001, 1002, 1003)
         with patch.object(h, "proxy_exit_ip", AsyncMock(side_effect=["", "203.0.113.9"])):
             self.assertTrue(await self.mgr._failover_to_next_proxy(self.aid, key(1001), ""))
-        self.assertEqual((self.route(), await self.store.proxy_bans()), (1003, {}))
+        self.assertEqual((self.route(), await self.store.proxy_bans()), (1002, {}))
 
     async def test_the_second_attempt_uses_the_saved_row(self):
         second = await self.account("two", 20)

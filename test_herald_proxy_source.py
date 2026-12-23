@@ -445,13 +445,20 @@ class JarvisAndRefillTests(ProxyCase):
         await self.start()
         second = await self.account("two", 20)
         await self.store.set_proxy_info(second, ip="198.51.100.9")
-        # unknown, shared with another account, and the old one
-        self.assertEqual(await self.refill("", "198.51.100.9", "198.51.100.1"), (False, ["a", "b", "c"]))
-        self.assertEqual(len(await self.store.proxy_config_bans()), 3)
+        # shared with another account and the old one are rejected and set aside
+        self.assertEqual(await self.refill("198.51.100.9", "198.51.100.1", "198.51.100.2"),
+                         (True, ["a", "b", "c"]))
+        self.assertEqual(len(await self.store.proxy_config_bans()), 2)
         ends = [r["banned_until"] for r in await self.store.q("SELECT banned_until FROM proxy_config_bans")]
         self.assertAlmostEqual(min(ends), time.time() + self.cfg.proxy_ban_hours * 3600, delta=30)
-        self.assertEqual(await self.refill("198.51.100.2"), (True, ["d"]))
-        self.assertEqual(len(await self.store.proxy_config_bans()), 3)
+        self.assertEqual(await self.refill("198.51.100.3"), (True, ["d"]))
+        self.assertEqual(len(await self.store.proxy_config_bans()), 2)
+
+    async def test_unknown_exit_ip_keeps_the_working_config(self):
+        self.pool(1001)
+        await self.start()
+        self.assertEqual(await self.refill(""), (True, ["a"]))
+        self.assertEqual(len(await self.store.proxy_config_bans()), 0)
 
     async def test_no_config_is_applied_without_the_pool_entry(self):
         self.pool(1001)

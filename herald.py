@@ -4214,7 +4214,7 @@ class Poster:
                 return
             with self.sending():
                 await self._simulate_typing(chat_id, body)
-                if self.paused or not self.enabled:  # stopped from the panel meanwhile
+                if self.paused or not self.enabled or self.limited_until > time.monotonic():  # stopped meanwhile
                     return
                 await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False, parse_mode=None)
             await self.store.log_reply(chat_id, msg_id, actor_id=0, actor_name="🤖 جواب خودکار", mode="g",
@@ -6086,6 +6086,8 @@ class Accounts:
             works = await check_proxy(entry)
             ip = await proxy_exit_ip(entry) if works else ""  # an unknown address is no failure
             shared = await self._ip_used_elsewhere(account_id, ip)
+            if ip and (await self.store.proxy_info(account_id)).get("blocked_ip") == ip:
+                shared = True  # the same address this account already rejected
             works = works and not shared
             now = await self.store.account_proxy(account_id)
             if now is None or not now["enabled"] or now["proxy_url"] != row["proxy_url"]:
@@ -6151,14 +6153,17 @@ class Accounts:
             if not await asyncio.to_thread(apply_proxy_outbound, port, url, self.cfg):
                 return False
             await self.store.record_port_config(port, url)
-            new_ip = await proxy_exit_ip(entry)
-            if new_ip and new_ip != old_ip and not await self._ip_used_elsewhere(account_id, new_ip):
+            reachable = await check_proxy(entry)
+            new_ip = await proxy_exit_ip(entry) if reachable else ""
+            if reachable and (not new_ip or (new_ip != old_ip and not await self._ip_used_elsewhere(account_id, new_ip))):
                 await self.store.unban_proxy(row["proxy_url"])
                 await self.store.update_account_proxy(account_id, state="ok", fail_count=0, ok_count=0, last_ok=utcnow())
-                await self.store.set_proxy_info(account_id, ip=new_ip, direct=False, direct_since=0, failing_since=0)
+                await self.store.set_proxy_info(account_id, ip=new_ip, direct=False, direct_since=0, failing_since=0,
+                                                blocked_ip="")
                 await self.store.log_proxy_switch(account_id, row["proxy_url"], row["proxy_url"], "source-refill")
+                shown = new_ip or "نامعلوم"
                 await self._say(f"🟠 {await self._proxy_label(account_id)}: کانفیگ خراب کنار گذاشته شد و پورت "
-                                f"{fa(port)} با کانفیگ تازه و IP خروجی {new_ip} جایگزین شد.")
+                                f"{fa(port)} با کانفیگ تازه و IP خروجی {shown} جایگزین شد.")
                 return True
             # The next refill must reach the configs behind this one.
             await self.store.ban_proxy_config(url, self._proxy_ban_end())
@@ -6182,16 +6187,19 @@ class Accounts:
             entry = self.proxy_pool().get(row["proxy_url"]) if row is not None else None
             new_ip = await proxy_exit_ip(entry) if entry is not None else ""
             changed = bool(new_ip) and new_ip != old_ip and not await self._ip_used_elsewhere(account_id, new_ip)
-            if changed:
-                await self.store.set_proxy_info(account_id, ip=new_ip, direct=False, direct_since=0, failing_since=0)
+            if changed or (entry is not None and not new_ip):
+                if not changed:  # reachable, but none of the IP services answered: keep it
+                    new_ip = ""
+                await self.store.set_proxy_info(account_id, ip=new_ip, direct=False, direct_since=0, failing_since=0,
+                                                blocked_ip="")
                 await self.store.update_account_proxy(account_id, state="ok")
                 await self.store.log_proxy_switch(account_id, old_url, row["proxy_url"], "failover")
                 await self._say(f"🟠 {await self._proxy_label(account_id)}: پروکسی خراب کنار گذاشته شد و اکانت "
-                                f"به پروکسی بعدی با IP خروجی {new_ip} رفت.")
+                                f"به پروکسی بعدی با IP خروجی {new_ip or 'نامعلوم'} رفت.")
                 return True
             if row is not None:
-                if new_ip:  # an unknown address proves nothing against the proxy
-                    await self.store.ban_proxy(row["proxy_url"], self._proxy_ban_end())
+                await self.store.ban_proxy(row["proxy_url"], self._proxy_ban_end())
+                await self.store.set_proxy_info(account_id, blocked_ip=new_ip)  # rejected: never come back to it
                 old_url, old_ip = row["proxy_url"], new_ip or old_ip
         return False
 
