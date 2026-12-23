@@ -1548,10 +1548,10 @@ class Store:
             # notification or a new account health event.
             return previous_until is not None or previous_hold != hold
 
-    async def groups_for_mute_review(self, account_id: int) -> list[sqlite3.Row]:
+    async def groups_for_mute_review(self, account_id: int, exit_age: timedelta) -> list[sqlite3.Row]:
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
-        deadline = (now - MUTE_EXIT_AGE).isoformat(timespec="seconds")
+        deadline = (now - exit_age).isoformat(timespec="seconds")
         return await self.q(
             "SELECT * FROM groups WHERE account_id=? AND enabled=1 AND left_at IS NULL AND muted_until>? "
             "AND (confirmed_mute_started_at IS NULL OR "
@@ -2573,6 +2573,7 @@ class Settings:
         "min_msgs_per_day": ("حداقل پیام روزانه گروه", "پیام", 0, 5000, 250),
         "min_members": ("حداقل اعضای گروه", "نفر", 0, 20000, 250),
         "auto_leave": ("خروج خودکار", "", 0, 1, 1),
+        "mute_exit_days": ("مدت سکوت تا خروج", "روز", 1, 14, 1),
         "warmup_days": ("مدت گرم‌کردن اکانت جدید", "روز", 0, 60, 1),
         "warmup_start": ("سرعت روز اول", "درصد", 5, 100, 5),
         "auto_brake": ("ترمز خودکار با اخراج", "", 0, 1, 1),
@@ -2620,6 +2621,7 @@ class Settings:
             "min_msgs_per_day": self.cfg.min_msgs_per_day,
             "min_members": self.cfg.min_members,
             "auto_leave": 1 if self.cfg.auto_leave else 0,
+            "mute_exit_days": MUTE_EXIT_AGE.days,
             "warmup_days": int(os.getenv("WARMUP_DAYS", "14")),
             "warmup_start": 20,
             "auto_brake": 1,
@@ -2644,6 +2646,13 @@ class Settings:
     async def load(self) -> None:
         for key, default in self.defaults().items():
             raw = await self.store.get(f"set:{key}")
+            if key == "mute_exit_days" and raw is not None:
+                # Leaving a group cannot be undone, so a damaged value means the default.
+                _, _, lo, hi, _ = self.FIELDS[key]
+                try:
+                    raw = raw if lo <= int(raw) <= hi else None
+                except ValueError:
+                    raw = None
             self._cache[key] = int(raw) if raw is not None else int(default)
 
     def get(self, key: str) -> int:
@@ -2666,6 +2675,10 @@ class Settings:
     async def nudge(self, key: str, direction: int) -> int:
         step = self.FIELDS[key][4]
         return await self.set(key, self.get(key) + direction * step)
+
+    def mute_exit_age(self) -> timedelta:
+        """How long a confirmed mute has to last before the group is left."""
+        return timedelta(days=self.get("mute_exit_days")) or MUTE_EXIT_AGE
 
     def in_quiet_hours(self) -> bool:
         h = (datetime.now(timezone.utc) + timedelta(hours=self.cfg.tz_offset)).hour
@@ -2693,8 +2706,8 @@ def full_chat_id(chat: Any) -> int:
 
 AD_MEMBERSHIP_MIN_AGE = timedelta(hours=12)
 GROUP_REMOVAL_LIMIT = 3  # removals from one group, over all accounts, before we stop joining it
-MUTE_EXIT_AGE = timedelta(days=2)
-MUTE_EXIT_REASON = "سکوت تأییدشده برای دو روز"
+MUTE_EXIT_AGE = timedelta(days=2)  # default of the mute_exit_days setting
+MUTE_EXIT_REASON = "سکوت تأییدشده برای"  # stored reasons start with this and end with the number of days
 
 
 def channel_member_since(chat: Any) -> datetime | None:
@@ -3407,12 +3420,14 @@ class Poster:
             expiry = local_until.strftime("%Y-%m-%d %H:%M")
             await self._say(f"🔇 ارسال این اکانت در «{title}» تا {expiry} به وقت هرالد متوقف است.")
         else:
-            await self._say(f"🔇 ارسال در «{title}» محدود است. اگر سکوت دو روز ادامه داشته باشد دوباره بررسی می‌شود.")
+            await self._say(f"🔇 ارسال در «{title}» محدود است. اگر سکوت {fa(self.st.mute_exit_age().days)} روز "
+                            "ادامه داشته باشد دوباره بررسی می‌شود.")
 
     async def review_muted_groups(self) -> None:
         if not self.enabled or self.limited_until > time.monotonic():
             return
-        for group in await self.store.groups_for_mute_review(self.account_id):
+        exit_age = self.st.mute_exit_age()
+        for group in await self.store.groups_for_mute_review(self.account_id, exit_age):
             if self.limited_until > time.monotonic():
                 return
             chat_id = group["chat_id"]
@@ -3437,10 +3452,11 @@ class Poster:
             now = datetime.now(timezone.utc)
             if (current and current["account_id"] == self.account_id and current["left_at"] is None
                     and current["confirmed_mute_started_at"]
-                    and current["confirmed_mute_started_at"] <= (now - MUTE_EXIT_AGE).isoformat(timespec="seconds")
+                    and current["confirmed_mute_started_at"] <= (now - exit_age).isoformat(timespec="seconds")
                     and current["confirmed_mute_until"] == until.isoformat(timespec="seconds")
                     and until > now and self.st.get("auto_leave") and self.limited_until <= time.monotonic()):
-                await self.leave(chat_id, MUTE_EXIT_REASON, blocked=True, require_confirmation=True)
+                await self.leave(chat_id, f"{MUTE_EXIT_REASON} {fa(exit_age.days)} روز", blocked=True,
+                                 require_confirmation=True)
 
     async def mute_review_loop(self) -> None:
         while True:
@@ -5562,7 +5578,7 @@ class Accounts:
         if group is None or group["account_id"] != account_id:
             return False
         if group["left_at"]:
-            return group["left_reason"] == MUTE_EXIT_REASON
+            return (group["left_reason"] or "").startswith(MUTE_EXIT_REASON)
         return bool(group["confirmed_mute_until"] and group["confirmed_mute_until"] > utcnow())
 
     async def send_reply(self, lead: Any, text: str, mode: str, *, plain: bool = False,
@@ -7354,7 +7370,7 @@ class Control:
         if not group or group["account_id"] != account_id:
             return "g"
         if group["left_at"]:
-            return "p" if group["left_reason"] == MUTE_EXIT_REASON else "g"
+            return "p" if (group["left_reason"] or "").startswith(MUTE_EXIT_REASON) else "g"
         now = utcnow()
         cached = group["confirmed_mute_until"]
         if not verify:
@@ -8667,7 +8683,7 @@ class Panel:
         "quiet": ("🌙", "ساعات سکوت", ["quiet_start", "quiet_end"]),
         "join": ("➕", "عضویت در گروه", ["joins_per_day", "join_gap_min", "join_gap_max"]),
         "voice": ("🎤", "ارسال ویس", ["voice_pct"]),
-        "prune": ("🧹", "پاکسازی گروه‌ها", ["auto_leave", "min_msgs_per_day", "min_members"]),
+        "prune": ("🧹", "پاکسازی گروه‌ها", ["auto_leave", "mute_exit_days", "min_msgs_per_day", "min_members"]),
         "lead": ("🔎", "لیدها", ["lead_cooldown_h", "lead_proxy", "lead_free", "lead_reply_pv"]),
         "ai": ("🤖", "هوش مصنوعی لید", ["lead_ai", "lead_ai_auto"]),
         "warm": ("🌱", "گرم‌کردن و ترمز", ["warmup_days", "warmup_start", "auto_brake", "kick_limit"]),
@@ -8694,7 +8710,8 @@ class Panel:
         "join_gap_min": "کمترین فاصله بین دو عضویت.",
         "join_gap_max": "بیشترین فاصله بین دو عضویت.",
         "voice_pct": "چند درصد ارسال‌ها به‌جای متن، یکی از ویس‌ها باشد.",
-        "auto_leave": "خروج از گروهی که ارسال در آن دو روز محدود مانده، پس از بررسی دوباره. گروه‌های کوچک یا کم‌پیام بعد از ۲۴ ساعت مهلت و خبر قبلی بررسی می‌شوند.",
+        "auto_leave": "خروج از گروهی که ارسال در آن به اندازهٔ «مدت سکوت تا خروج» محدود مانده، پس از بررسی دوباره. گروه‌های کوچک یا کم‌پیام بعد از ۲۴ ساعت مهلت و خبر قبلی بررسی می‌شوند.",
+        "mute_exit_days": "اگر سکوت تأییدشدهٔ گروه این تعداد روز ادامه داشته باشد و خروج خودکار روشن باشد، اکانت از آن خارج می‌شود.",
         "min_msgs_per_day": "گروهی که کمتر از این پیام در روز داشته باشد، مرده حساب می‌شود.",
         "min_members": "گروهی که کمتر از این عضو داشته باشد، ترک می‌شود.",
         "glim": "سقف ارسال روزانه فقط برای همین گروه. با ➖ و ➕ عوضش کن.",
