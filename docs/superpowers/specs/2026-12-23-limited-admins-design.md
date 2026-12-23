@@ -41,13 +41,21 @@ an unapproved answer shaping replies to other customers; two answers to one lead
   answered it. Other private messages need the private messages permission.
 - Own answer: typed as a reply to the prompt and sent at once. The existing
   safety checks (length, links in groups, account limits) still apply.
-- Every admin answer is reported to the owner: customer message, model
-  suggestion, what was sent, by whom, where, and whether delivery worked.
-  When the text is the admin's own, the report has: learn tone / store exact
-  text (only when reusable) / do not store.
+- Every admin answer shows up on the owner's own lead card: the card is edited in
+  place to say who answered, what was sent, where, and whether delivery worked.
+  When the text is the admin's own, the card asks whether the model should keep
+  it: learn tone / store exact text (only when reusable) / do not store.
+  A reply to a forwarded private message that has no card is sent to the owner
+  as a reply under that forwarded message, with the same buttons.
 - Until approved, the text is used only as history in the same customer's
   conversation, so the model does not contradict it.
 - The panel has a paged log of all admin answers, filterable by admin.
+- Results per admin: customers answered, buyers, conversion rate, and the list of
+  buyers, for 7 days / 30 days / all time. Buyers come from the confirmed
+  purchases Herald already syncs. A purchase counts for one admin only: the last
+  one who answered that customer in the 7 days before the payment.
+- If the model fails to draft for a lead, admins still get the lead, with only
+  the own-answer button.
 
 ## Left to the builder
 Table layout, wording, page sizes, handling of blocked bots.

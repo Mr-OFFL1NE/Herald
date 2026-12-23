@@ -572,6 +572,36 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         next_draft = await self.group_review(question + "؟", 2)
         self.assertEqual((next_draft["model"], next_draft["draft"]), ("manual-template", body))
 
+    async def test_limited_admin_answer_is_credited_with_the_synced_purchase_but_not_learned(self):
+        self.control.cfg.lead_chat_id = 10
+        self.assertTrue(await self.store.redeem_admin_invite(await self.store.create_admin_invite(), 20, "سارا", None))
+        question = "کانفیگ VPN می‌خوام"
+        with self.mock_chat_completion('{"choice": 1}'):
+            row = await self.group_review(question, 1)
+        body = "اگه کانفیگ می‌خوای یه سر به «Ravens_robot» بزن، همون‌جا بگیر."
+        self.bot.send_message.return_value = SimpleNamespace(message_id=305)
+        user = herald.TgUser(20, "سارا")
+        press = herald.CallbackQuery(f"ar:manual:{row['id']}", user, herald.Message(self.bot, 300, herald.TgChat(20)))
+        await self.control.feed_callback(press)
+        await self.control.feed_message(herald.Message(self.bot, 410, herald.TgChat(20), user, body, reply_to=305))
+        self.assertEqual(self.mgr.send_reply.await_args.args[1], body)
+        with self.mock_chat_completion('{"choice": 1}'):
+            unlearned = await self.group_review(question, 2)
+        self.assertNotEqual(unlearned["draft"], body)
+
+        paid = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(tzinfo=None).isoformat()
+        with patch.object(sync, "first_confirmed_purchases", return_value=[{"buyer": 201, "payment_id": 7, "paid_at": paid}]):
+            self.assertEqual(sync.sync_outcomes(self.sync_db, herald.utcnow()), (1, 1))
+        result, = await self.store.admin_performance(30)
+        self.assertEqual((result["name"], result["customers"], result["buyers"]), ("سارا", 1, 1))
+
+        answer, = await self.store.q("SELECT id FROM admin_answers")
+        owner = herald.TgUser(10, "owner")
+        await self.control.feed_callback(herald.CallbackQuery(
+            f"aa:exact:{answer['id']}", owner, herald.Message(self.bot, row["admin_msg_id"], herald.TgChat(10))))
+        learned = await self.group_review(question, 3)
+        self.assertEqual((learned["model"], learned["draft"]), ("manual-template", body))
+
     async def test_style_learning_uses_traits_without_copying_private_example(self):
         await self.store.ex(
             "INSERT INTO ai_reply_examples VALUES(1,1,'lead','interest','سوال',?,'tone',?)",

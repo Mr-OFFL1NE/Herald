@@ -53,6 +53,7 @@ import math
 import os
 import random
 import re
+import secrets
 import signal
 import sqlite3
 import stat
@@ -65,7 +66,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import herald_sales
@@ -924,6 +925,51 @@ CREATE TABLE IF NOT EXISTS ai_vpn_acquisitions (
 
 CREATE TABLE IF NOT EXISTS ai_vpn_prior_customers (review_id INTEGER PRIMARY KEY);
 
+-- People the owner lets use a part of the bot. ADMIN_IDS keep full access and
+-- are not listed here.
+CREATE TABLE IF NOT EXISTS panel_admins (
+    user_id  INTEGER PRIMARY KEY,
+    name     TEXT NOT NULL,
+    username TEXT,
+    perms    TEXT NOT NULL,
+    added_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS panel_admin_invites (
+    token      TEXT PRIMARY KEY,
+    expires_at TEXT NOT NULL,
+    used_by    INTEGER
+);
+-- The copy of a draft card that each limited admin received.
+CREATE TABLE IF NOT EXISTS ai_review_cards (
+    review_id INTEGER NOT NULL,
+    chat_id   INTEGER NOT NULL,
+    msg_id    INTEGER NOT NULL,
+    PRIMARY KEY (review_id, chat_id)
+);
+-- Everything limited admins sent to customers. learning: none / pending / tone / exact / no
+CREATE TABLE IF NOT EXISTS admin_answers (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    review_id   INTEGER,
+    admin_id    INTEGER NOT NULL,
+    admin_name  TEXT NOT NULL,
+    account_id  INTEGER NOT NULL,
+    kind        TEXT NOT NULL,
+    sender_id   INTEGER NOT NULL,
+    sender_name TEXT,
+    topic       TEXT NOT NULL,
+    incoming    TEXT NOT NULL,
+    draft       TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    own         INTEGER NOT NULL,
+    mode        TEXT NOT NULL,
+    ok          INTEGER NOT NULL,
+    error       TEXT,
+    learning    TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_admin_answers_sender ON admin_answers(sender_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_admin_answers_admin ON admin_answers(admin_id, id);
+
 -- The Telegram accounts that post. Each group belongs to exactly one of them.
 CREATE TABLE IF NOT EXISTS accounts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -968,6 +1014,10 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("join_queue", "groups_only", "INTEGER NOT NULL DEFAULT 0"),  # 1 = found in a source channel
     ("join_queue", "chat_id", "INTEGER"),  # the group behind the link, once known
     ("dm_map", "account_id", "INTEGER DEFAULT 1"),
+    # set only on the copies limited admins receive
+    ("dm_map", "chat_id", "INTEGER"),
+    ("dm_map", "incoming", "TEXT"),
+    ("dm_map", "owner_msg_id", "INTEGER"),
     # lead reports v2: everything needed to re-draw a report and to answer it
     ("vpn_leads", "fmt", "INTEGER DEFAULT 1"),
     ("vpn_leads", "account_id", "INTEGER"),
@@ -1027,6 +1077,36 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     # a kick / mute right after a post is blamed on that post's text
     ("post_log", "kicked", "INTEGER"),
 ]
+
+
+# What the owner can allow a limited admin to do. Accounts, settings, backups,
+# saved answers and admin management are never on this list.
+ADMIN_PERMS = {
+    "leads": "🔎 لیدها",
+    "dms": "✉️ همهٔ پیام‌های خصوصی",
+    "stats": "📊 آمار",
+    "texts": "📝 متن‌های تبلیغ",
+    "groups": "👥 گروه‌ها و صف عضویت",
+    "power": "⏯ شروع و توقف ارسال",
+}
+LIMITED_ROUTES = {
+    **dict.fromkeys(("home", "noop", "hint"), ""),
+    **dict.fromkeys(("stats", "peak"), "stats"),
+    **dict.fromkeys(("texts", "text", "trank", "tdel", "tdel!", "tdeln", "tdeln!"), "texts"),
+    **dict.fromkeys(("groups", "gone", "grp", "glim", "glink", "gkeep", "gleave", "gleave!",
+                     "queue", "qretry", "prune", "prunex"), "groups"),
+    "toggle": "power",
+}
+LIMITED_INPUTS = {**dict.fromkeys(("text", "tnl", "tedl", "tedn", "tbio"), "texts"), "join": "groups"}
+
+
+def limited_allows(data: str, perms: frozenset[str]) -> bool:
+    """May a limited admin with these permissions use this panel button?"""
+    prefix, route, base = (data.split(":") + ["", ""])[:3]
+    if prefix != "h":
+        return False
+    need = LIMITED_INPUTS.get(base) if route in ("in", "cancel") else LIMITED_ROUTES.get(route)
+    return need is not None and (not need or need in perms)
 
 
 def account_label(account_id: int) -> str:
@@ -1098,6 +1178,11 @@ class Store:
             self._conn.commit()
             # groups the radar watches: checked for every incoming message, so kept in a set
             self.vpn_ok: set[int] = {r[0] for r in self._conn.execute("SELECT chat_id FROM vpn_approved")}
+            # checked for every private message to the bot
+            self.panel_admins: dict[int, frozenset[str]] = {
+                r["user_id"]: frozenset(filter(None, r["perms"].split(",")))
+                for r in self._conn.execute("SELECT user_id,perms FROM panel_admins")
+            }
         self._refresh_lead_patterns()
 
     def local_day(self) -> str:
@@ -2307,14 +2392,15 @@ class Store:
         return root, history
 
     async def finish_ai_review(self, row: Any, state: str, outgoing: int | None,
-                               body: str, manual: str = "") -> None:
+                               body: str, manual: str = "", *, own: bool = False) -> None:
+        """`own` marks a limited admin's own text: sent, but not an example for the model."""
         now = utcnow()
         sent = state == "sent"
         with self._lock, self._conn:
             changed = self._conn.execute(
                 "UPDATE ai_reply_reviews SET state=?,feedback=?,reviewed_at=?,outgoing_msg_id=?,sent_body=? "
                 "WHERE id=? AND state='sending'",
-                (state, ("manual" if manual else "approved") if sent else None, now, outgoing,
+                (state, ("manual" if manual or own else "approved") if sent else None, now, outgoing,
                  body if sent else None, row["id"]),
             )
             if changed.rowcount and sent and manual:
@@ -2325,6 +2411,124 @@ class Store:
                     (row["id"], row["account_id"], row["kind"], row["sales_topic"] or "manual", request_key,
                      body, manual, now),
                 )
+
+    # -- limited admins --------------------------------------------------
+
+    async def create_admin_invite(self, hours: int = 24) -> str:
+        now = datetime.now(timezone.utc)
+        await self.ex("DELETE FROM panel_admin_invites WHERE used_by IS NOT NULL OR expires_at<?",
+                      (now.isoformat(timespec="seconds"),))
+        token = secrets.token_urlsafe(18)
+        await self.ex("INSERT INTO panel_admin_invites(token,expires_at) VALUES(?,?)",
+                      (token, (now + timedelta(hours=hours)).isoformat(timespec="seconds")))
+        return token
+
+    async def redeem_admin_invite(self, token: str, user_id: int, name: str, username: str | None) -> bool:
+        with self._lock, self._conn:
+            used = self._conn.execute(
+                "UPDATE panel_admin_invites SET used_by=? WHERE token=? AND used_by IS NULL AND expires_at>?",
+                (user_id, token, utcnow()),
+            )
+            if not used.rowcount:
+                return False
+            self._conn.execute(
+                "INSERT OR REPLACE INTO panel_admins(user_id,name,username,perms,added_at) VALUES(?,?,?,'leads',?)",
+                (user_id, name, username, utcnow()),
+            )
+        self.panel_admins[user_id] = frozenset({"leads"})
+        return True
+
+    async def limited_admins(self) -> list[sqlite3.Row]:
+        return await self.q("SELECT * FROM panel_admins ORDER BY added_at,user_id")
+
+    async def limited_admin(self, user_id: int) -> sqlite3.Row | None:
+        rows = await self.q("SELECT * FROM panel_admins WHERE user_id=?", (user_id,))
+        return rows[0] if rows else None
+
+    async def set_admin_perms(self, user_id: int, perms: Any) -> None:
+        if user_id not in self.panel_admins:
+            return
+        kept = [key for key in ADMIN_PERMS if key in perms]
+        await self.ex("UPDATE panel_admins SET perms=? WHERE user_id=?", (",".join(kept), user_id))
+        self.panel_admins[user_id] = frozenset(kept)
+
+    async def remove_admin(self, user_id: int) -> None:
+        self.panel_admins.pop(user_id, None)
+        await self.ex("DELETE FROM panel_admins WHERE user_id=?", (user_id,))
+
+    async def review_card(self, review_id: int, chat_id: int) -> int | None:
+        rows = await self.q("SELECT msg_id FROM ai_review_cards WHERE review_id=? AND chat_id=?", (review_id, chat_id))
+        return rows[0]["msg_id"] if rows else None
+
+    async def admin_followed(self, admin_id: int, sender_id: int) -> bool:
+        return bool(await self.q(
+            "SELECT 1 FROM admin_answers WHERE admin_id=? AND sender_id=? AND ok=1 LIMIT 1", (admin_id, sender_id),
+        ))
+
+    async def add_admin_answer(self, **f: Any) -> sqlite3.Row:
+        f["learning"] = "pending" if f["own"] and f["ok"] else "none"
+        f["created_at"] = utcnow()
+        cur = await self.ex(
+            f"INSERT INTO admin_answers({','.join(f)}) VALUES({','.join('?' * len(f))})", tuple(f.values()),
+        )
+        return await self.admin_answer(int(cur.lastrowid or 0))
+
+    async def admin_answer(self, answer_id: int) -> sqlite3.Row | None:
+        rows = await self.q("SELECT * FROM admin_answers WHERE id=?", (answer_id,))
+        return rows[0] if rows else None
+
+    async def decide_admin_answer(self, answer_id: int, decision: str) -> bool:
+        """The owner's word on an admin's own text: 'tone', 'exact' or 'no'. Only once."""
+        with self._lock, self._conn:
+            changed = self._conn.execute(
+                "UPDATE admin_answers SET learning=? WHERE id=? AND learning='pending'", (decision, answer_id),
+            )
+            if not changed.rowcount:
+                return False
+            if decision in ("tone", "exact"):
+                row = self._conn.execute("SELECT * FROM admin_answers WHERE id=?", (answer_id,)).fetchone()
+                # A reply that had no draft card gets a negative id, which no review uses.
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO ai_reply_examples(review_id,account_id,kind,topic,request_key,body,mode,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (row["review_id"] or -answer_id, row["account_id"], row["kind"], row["topic"],
+                     normalize_lead_text(row["incoming"]).strip(" ?!.,"), row["body"], decision, utcnow()),
+                )
+            return True
+
+    # A buyer belongs to one admin: the last one who answered in the week before the payment.
+    _ADMIN_SALES = (
+        "SELECT a.admin_id,a.created_at AS answered_at,r.sender_id,r.sender_name,s.outcome,s.at FROM ("
+        "SELECT review_id,'purchase' AS outcome,paid_at AS at FROM ai_vpn_purchases "
+        "UNION ALL SELECT review_id,outcome,occurred_at FROM ai_vpn_funnel_events WHERE outcome='reseller_sale') s "
+        "JOIN ai_reply_reviews r ON r.id=s.review_id "
+        "JOIN admin_answers a ON a.id=(SELECT x.id FROM admin_answers x WHERE x.sender_id=r.sender_id AND x.ok=1 "
+        "AND julianday(s.at)-julianday(x.created_at) BETWEEN 0 AND %d ORDER BY x.created_at DESC,x.id DESC LIMIT 1) "
+        "WHERE a.created_at>=?" % herald_sales.WINDOW_DAYS
+    )
+
+    @staticmethod
+    def _since(days: int) -> str:
+        return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds") if days else ""
+
+    async def admin_performance(self, days: int = 0) -> list[dict[str, Any]]:
+        """Answers, customers and buyers of each admin, best seller first. days=0 is all time."""
+        since = self._since(days)
+        # MAX(id) makes SQLite take the name from the newest row.
+        rows = await self.q(
+            "SELECT admin_id,admin_name,MAX(id),COUNT(*) AS answers,COUNT(DISTINCT sender_id) AS customers "
+            "FROM admin_answers WHERE ok=1 AND created_at>=? GROUP BY admin_id", (since,),
+        )
+        buyers = {r["admin_id"]: r["n"] for r in await self.q(
+            f"SELECT admin_id,COUNT(DISTINCT sender_id) AS n FROM ({self._ADMIN_SALES}) GROUP BY admin_id", (since,),
+        )}
+        result = [{"admin_id": r["admin_id"], "name": r["admin_name"], "answers": r["answers"],
+                   "customers": r["customers"], "buyers": buyers.get(r["admin_id"], 0)} for r in rows]
+        return sorted(result, key=lambda r: (-r["buyers"], -r["customers"], r["admin_id"]))
+
+    async def admin_sales(self, admin_id: int, days: int = 0) -> list[sqlite3.Row]:
+        return await self.q(f"SELECT * FROM ({self._ADMIN_SALES}) WHERE admin_id=? ORDER BY at DESC",
+                            (self._since(days), admin_id))
 
     async def knows_user(self, user_id: int) -> bool:
         """Replies only go to people who wrote first. Never cold-message."""
@@ -6482,6 +6686,8 @@ class Control:
         self.vpn_desk = herald_sales.SalesDesk(catalog) if catalog else None
         self._ai_drafts: dict[tuple[int, int], LeadAIDraft] = {}
         self._manual_ai_prompts: dict[int, tuple[int, int, float]] = {}
+        # (admin chat, prompt message) -> (review, card message, expiry)
+        self._limited_prompts: dict[tuple[int, int], tuple[int, int, float]] = {}
         self._ai_sending: set[tuple[int, int]] = set()
         self._lead_delivering: set[tuple[int, int]] = set()
         self._dm_delivering: set[tuple[int, int]] = set()
@@ -6685,7 +6891,7 @@ class Control:
                 await self.store.record_ai_dm(
                     account_id, message_id, sender, name, incoming,
                     queue_ai=self.ai_review_enabled() and sender.id not in self.cfg.admin_ids
-                    and sender.id not in self.mgr.own_ids and not getattr(sender, "is_self", False),
+                    and sender.id not in self.store.panel_admins and sender.id not in self.mgr.own_ids and not getattr(sender, "is_self", False),
                 )
 
             head = _esc(name) or "بدون نام"
@@ -6698,15 +6904,25 @@ class Control:
             shown = incoming.encode("utf-16-le")[:7000].decode("utf-16-le", "ignore")
             if shown != incoming:
                 shown += "… (ادامه در خود گفتگو)"
+            text = (f"📩 <b>{head}</b>  <code>{sender.id}</code>{to}\n\n"
+                    f"{_esc(shown or '[بدون متن]')}\n\n"
+                    f"<i>برای جواب دادن، روی همین پیام ریپلای کن</i>")
             msg = await self.bot.send_message(
-                self.cfg.control_chat_id,
-                f"📩 <b>{head}</b>  <code>{sender.id}</code>{to}\n\n"
-                f"{_esc(shown or '[بدون متن]')}\n\n"
-                f"<i>برای جواب دادن، روی همین پیام ریپلای کن</i>",
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
+                self.cfg.control_chat_id, text, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
             )
             await self.store.map_control_msg(msg.message_id, sender.id, account_id)
+            for admin_id in list(self.store.panel_admins):
+                if not await self.admin_sees_dm(admin_id, sender.id):
+                    continue
+                try:
+                    copy = await self.bot.send_message(admin_id, text, parse_mode=ParseMode.HTML,
+                                                       disable_web_page_preview=True)
+                except Exception:
+                    log.warning("could not pass a private message to admin %s", admin_id, exc_info=True)
+                    continue
+                await self.store.map_control_msg(copy.message_id, sender.id, account_id)
+                await self.store.ex("UPDATE dm_map SET chat_id=?,incoming=?,owner_msg_id=? WHERE control_msg_id=?",
+                                    (admin_id, incoming[:1500], msg.message_id, copy.message_id))
         except Exception:
             log.exception("dm bridge failed")
 
@@ -6738,29 +6954,36 @@ class Control:
         if not await self.store.knows_user(user_id):
             await m.reply("این کاربر را نمی‌شناسم.")
             return
+        await self._send_dm_answer(m, user_id, account_id)
+
+    async def _send_dm_answer(self, m: Message, user_id: int, account_id: int) -> str | None:
+        """None: refused before sending, "": delivered, anything else: why it failed."""
         # the answer goes out from the same account the person wrote to
         poster = self.mgr.poster(account_id)
         if poster is None or not poster.online:
             await m.reply("❌ اکانتی که این پیام را گرفته الان وصل نیست.")
-            return
+            return None
         if error := poster.reply_send_guard():
             await m.reply(error)
-            return
+            return None
 
         thread = (account_id, user_id)
         if thread in self._dm_delivering:
             await m.reply("یک پاسخ برای این گفتگو در حال ارسال است.")
-            return
+            return None
         self._dm_delivering.add(thread)
         try:
             await poster.client.send_message(user_id, m.text or "")
             await self.store.bump_stat("dm_out")
             await m.reply("✅ فرستاده شد")
+            return ""
         except Exception as e:  # noqa: BLE001
             if await poster._account_send_error(e):
-                await m.reply(poster.account_send_guard() or reply_error_text(e))
+                error = poster.account_send_guard() or reply_error_text(e)
             else:
-                await m.reply(f"❌ نرسید: {str(e)[:120]}")
+                error = f"❌ نرسید: {str(e)[:120]}"
+            await m.reply(error)
+            return error
         finally:
             self._dm_delivering.discard(thread)
 
@@ -6823,6 +7046,7 @@ class Control:
         ]
         self._callbacks: list[tuple[str, Any]] = [
             ("ar:", self.on_ai_review),
+            ("aa:", self.on_admin_answer),
             ("vf:", self.on_lead_feedback),
             ("ld:", self.on_lead_action),
             ("h:", p.on_callback),
@@ -6831,6 +7055,12 @@ class Control:
 
     def _admin_pm(self, chat: TgChat, user: TgUser | None) -> bool:
         return chat.type == "private" and user is not None and user.id in self.cfg.admin_ids
+
+    def limited_perms(self, chat: TgChat, user: TgUser | None) -> frozenset[str] | None:
+        """What this person may do as a limited admin; None if they are not one."""
+        if user is None or chat.type != "private" or user.id in self.cfg.admin_ids:
+            return None
+        return self.store.panel_admins.get(user.id)
 
     async def feed_message(self, m: Message) -> None:
         admin = self._admin_pm(m.chat, m.from_user)
@@ -6849,6 +7079,14 @@ class Control:
                     if admin:
                         await self.bot.send_message(m.chat.id, "API ثبت نشد. از صفحه اکانت دوباره اقدام کن.")
             return
+        if m.chat.type == "private" and m.from_user is not None and m.from_user.id not in self.cfg.admin_ids:
+            if (m.text or "").startswith(self.INVITE_COMMAND) and m.from_user.id not in self.store.panel_admins:
+                await self.on_admin_invite(m)
+                return
+            perms = self.limited_perms(m.chat, m.from_user)
+            if perms is not None:
+                await self.on_limited_message(m, perms)
+                return
         if not (admin or self.is_custom_reply(m)):
             return
         for match, handler in self._routes:
@@ -6859,6 +7097,13 @@ class Control:
     async def feed_callback(self, cq: CallbackQuery) -> None:
         data = cq.data or ""
         team = cq.message.chat.id == self.cfg.lead_chat_id and data.startswith(("vf:", "ld:"))
+        limited = self.limited_perms(cq.message.chat, cq.from_user)
+        if limited is not None and not team:
+            if data.startswith("ar:"):
+                await self.on_limited_review(cq)
+            else:
+                await self.panel.on_callback(cq)
+            return
         if not (self._admin_pm(cq.message.chat, cq.from_user) or team):
             return
         for prefix, handler in self._callbacks:
@@ -6876,7 +7121,8 @@ class Control:
             pending = self.panel._waiting.get((event.chat_id, event.sender_id))
             api_prompt = pending and pending[0].startswith("accountapi:")
             if (event.is_private and event.sender_id not in self.cfg.admin_ids
-                    and not secret_input):
+                    and event.sender_id not in self.store.panel_admins and not secret_input
+                    and not (getattr(event.message, "message", "") or "").startswith(self.INVITE_COMMAND)):
                 return
             if not event.is_private and event.chat_id != self.cfg.lead_chat_id:
                 return
@@ -6931,6 +7177,265 @@ class Control:
                 await self.bot.set_my_commands(commands, scope=BotCommandScopeChat(chat_id=admin))
             except Exception:
                 log.warning("could not set bot commands for %s", admin, exc_info=True)
+
+    # -- limited admins --------------------------------------------------
+
+    INVITE_COMMAND = "/start adm_"
+
+    async def on_admin_invite(self, m: Message) -> None:
+        user = m.from_user
+        token = (m.text or "")[len(self.INVITE_COMMAND):].strip()
+        name = self._actor(user)
+        if not await self.store.redeem_admin_invite(token, user.id, name, user.username):
+            return  # a stranger or a used link: do not reveal that this is a panel
+        await self.say(
+            f"👮 <b>{_esc(name)}</b> · <code>{user.id}</code> به‌عنوان ادمین اضافه شد.\nفعلاً فقط لیدها را می‌بیند.",
+            reply_markup=_kb([_b("تنظیم دسترسی‌ها", f"h:adm:{user.id}")]),
+        )
+        try:
+            await self.bot.set_my_commands([BotCommand(command="panel", description="پنل"),
+                                            BotCommand(command="cancel", description="لغو")],
+                                           scope=BotCommandScopeChat(chat_id=user.id))
+        except Exception:
+            log.warning("could not set bot commands for %s", user.id, exc_info=True)
+        await self.panel._send(m, self.panel.v_limited_home(self.store.panel_admins[user.id]))
+
+    async def on_limited_message(self, m: Message, perms: frozenset[str]) -> None:
+        text = (m.text or "").strip()
+        key = (m.chat.id, m.reply_to_message.message_id if m.reply_to_message else 0)
+        if self._is_cancel(text):
+            self.panel._waiting.pop((m.chat.id, m.from_user.id), None)
+            self._limited_prompts = {k: v for k, v in self._limited_prompts.items() if k[0] != m.chat.id}
+            await m.reply("✖️ لغو شد.")
+        elif text.startswith("/"):
+            await self.panel._send(m, self.panel.v_limited_home(perms))
+        elif key in self._limited_prompts:
+            await self.on_limited_answer(m, key)
+        elif self.panel.is_awaited(m):
+            waiting = (m.chat.id, m.from_user.id)
+            if limited_allows(f"h:in:{self.panel._waiting[waiting][0]}", perms):
+                await self.panel.on_input(m)
+            else:
+                self.panel._waiting.pop(waiting, None)
+                await m.reply("دسترسی این بخش برایت بسته شده.")
+        elif m.reply_to_message:
+            await self.on_limited_dm_reply(m)
+        else:
+            await m.reply("برای جواب دادن به لید، زیر کارتش «✍️ جواب خودم» را بزن. برای پیام خصوصی، روی خود پیام ریپلای کن.")
+
+    async def admin_sees_dm(self, admin_id: int, sender_id: int) -> bool:
+        """All private messages, or only those of customers whose lead this admin answered."""
+        perms = self.store.panel_admins.get(admin_id, frozenset())
+        return "dms" in perms or ("leads" in perms and await self.store.admin_followed(admin_id, sender_id))
+
+    async def admin_sees_review(self, admin_id: int, row: Any) -> bool:
+        if row["kind"] == "dm":
+            return await self.admin_sees_dm(admin_id, row["sender_id"])
+        if "leads" not in self.store.panel_admins.get(admin_id, frozenset()):
+            return False
+        follow_up = row["conversation_id"] and row["conversation_id"] != row["id"]
+        return not follow_up or await self.store.admin_followed(admin_id, row["sender_id"])
+
+    async def send_review_cards(self, row: Any, text: str, *, sendable: bool) -> None:
+        """The same draft card for every limited admin who may answer it."""
+        buttons = self.ai_review_buttons(row, sendable=sendable, limited=True)
+        for admin_id in list(self.store.panel_admins):
+            if not await self.admin_sees_review(admin_id, row):
+                continue
+            try:
+                sent = await self.bot.send_message(admin_id, text, parse_mode=ParseMode.HTML, reply_markup=_kb(*buttons))
+            except Exception:
+                log.warning("could not send a draft to admin %s", admin_id, exc_info=True)
+                continue
+            await self.store.ex("INSERT OR REPLACE INTO ai_review_cards(review_id,chat_id,msg_id) VALUES(?,?,?)",
+                                (row["id"], admin_id, sent.message_id))
+
+    async def close_review_cards(self, row: Any, status: str, skip: int = 0) -> None:
+        """Take the buttons off the other admins' cards once a draft is settled."""
+        for card in await self.store.q("SELECT * FROM ai_review_cards WHERE review_id=?", (row["id"],)):
+            if card["chat_id"] == skip or card["chat_id"] not in self.store.panel_admins:
+                continue
+            try:
+                await self.bot.edit_message_text(f"{self.ai_review_header(row)}\n\n{_esc(status)}", card["chat_id"],
+                                                 card["msg_id"], parse_mode=ParseMode.HTML, reply_markup=None)
+            except Exception:
+                log.debug("could not close an admin's card", exc_info=True)
+
+    async def show_undrafted_lead(self, row: Any) -> bool:
+        """The model failed. If limited admins wait for this lead, show it without a suggestion."""
+        if row["kind"] != "lead":
+            return False
+        if not any([await self.admin_sees_review(admin_id, row) for admin_id in list(self.store.panel_admins)]):
+            return False
+        changed = await self.store.ex("UPDATE ai_reply_reviews SET draft='' WHERE id=? AND state='queued'", (row["id"],))
+        if not changed.rowcount:
+            return False
+        try:
+            await self.show_queued_ai_review(row, "", [], None)
+        except Exception:
+            log.warning("could not show a lead without a draft", exc_info=True)
+            return False
+        return True
+
+    async def on_limited_review(self, cq: CallbackQuery) -> None:
+        _, action, *args = (cq.data or "").split(":")
+        chat_id = cq.message.chat.id
+        rows = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (_arg(args, 0),))
+        card = await self.store.review_card(rows[0]["id"], chat_id) if rows else None
+        if card is None or not await self.admin_sees_review(cq.from_user.id, rows[0]):
+            await cq.answer("به این مورد دسترسی نداری.", show_alert=True)
+            return
+        row = rows[0]
+        if action == "history" and row["kind"] == "dm":
+            await self.show_ai_review_history(cq, row, _arg(args, 1, row["message_id"] + 1))
+        elif card != cq.message.message_id or action not in ("send", "private", "manual"):
+            await cq.answer("این دکمه قدیمی است.", show_alert=True)
+        elif row["state"] != "ready" or not self.ai_review_enabled():
+            await cq.answer("این لید قبلاً جواب گرفته یا دیگر قابل جواب نیست.", show_alert=True)
+        elif action == "manual":
+            await cq.answer("جوابت را بنویس.")
+            prompt = await self.bot.send_message(
+                chat_id, "جوابت را روی همین پیام ریپلای کن. بلافاصله برای مشتری فرستاده می‌شود.", reply_to=card,
+            )
+            now = time.monotonic()
+            self._limited_prompts = {k: v for k, v in self._limited_prompts.items()
+                                     if v[2] > now and not (k[0] == chat_id and v[0] == row["id"])}
+            self._limited_prompts[(chat_id, prompt.message_id)] = (row["id"], card, now + 600)
+        elif not self.ai_review_sendable(row["draft"], bool(row["sales_topic"])) or (
+                action == "private" and row["kind"] != "lead"):
+            await cq.answer("این متن قابل ارسال نیست. از «جواب خودم» استفاده کن.", show_alert=True)
+        else:
+            await self.approve_ai_review(cq, row, private=action == "private", limited=True)
+
+    async def on_limited_answer(self, m: Message, key: tuple[int, int]) -> None:
+        review_id, card, expiry = self._limited_prompts[key]
+        if expiry <= time.monotonic():
+            self._limited_prompts.pop(key, None)
+            await m.reply("مهلت این پاسخ گذشته. دوباره «جواب خودم» را بزن.")
+            return
+        rows = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (review_id,))
+        if not rows or not await self.admin_sees_review(m.from_user.id, rows[0]):
+            self._limited_prompts.pop(key, None)
+            await m.reply("به این مورد دسترسی نداری.")
+            return
+        body = (m.text or "").strip()
+        if not body or len(body) > LeadAI.MAX_REPLY_LENGTH:
+            await m.reply("یک متن کوتاه تا ۸۰۰ کاراکتر روی همان پیام ریپلای کن.")
+            return
+        if not self.ai_review_enabled():
+            await m.reply("پاسخ‌گویی به لیدها فعلاً خاموش است.")
+            return
+
+        async def answer(text: str | None, alert: bool) -> None:
+            if text and alert:
+                await m.reply(text)
+
+        cq = CallbackQuery("", m.from_user, Message(self.bot, card, m.chat), answer)
+        status = await self.approve_ai_review(cq, rows[0], own_body=body, limited=True)
+        if status:
+            self._limited_prompts.pop(key, None)
+            await m.reply(status)
+
+    async def on_limited_dm_reply(self, m: Message) -> None:
+        rows = await self.store.q("SELECT * FROM dm_map WHERE control_msg_id=? AND chat_id=?",
+                                  (m.reply_to_message.message_id, m.chat.id))
+        if not rows or not await self.admin_sees_dm(m.from_user.id, rows[0]["user_id"]):
+            await m.reply("برای لید «✍️ جواب خودم» را بزن و روی پیامی که می‌آید ریپلای کن.")
+            return
+        mapped, body = rows[0], (m.text or "").strip()
+        if not body:
+            await m.reply("فقط متن قابل ارسال است.")
+            return
+        account_id = mapped["account_id"] or 1
+        error = await self._send_dm_answer(m, mapped["user_id"], account_id)
+        if error is None:
+            return
+        drafts = await self.store.q(
+            "SELECT * FROM ai_reply_reviews WHERE kind='dm' AND account_id=? AND peer_id=? AND incoming=? "
+            "ORDER BY id DESC LIMIT 1", (account_id, mapped["user_id"], mapped["incoming"]),
+        )
+        draft = drafts[0] if drafts else None
+        thread, = await self.store.q("SELECT name FROM dm_threads WHERE user_id=?", (mapped["user_id"],)) or [None]
+        answer = await self.store.add_admin_answer(
+            review_id=None, admin_id=m.from_user.id, admin_name=self._actor(m.from_user), account_id=account_id,
+            kind="dm", sender_id=mapped["user_id"], sender_name=thread["name"] if thread else None,
+            topic=(draft["sales_topic"] if draft else None) or "manual", incoming=mapped["incoming"] or "",
+            draft=(draft["draft"] if draft else None) or "", body=body, own=1, mode="dm", ok=int(not error),
+            error=error or None,
+        )
+        card = None
+        if draft and not error:
+            # The customer has an answer now, so the draft for the same message is over.
+            settled = await self.store.ex(
+                "UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state IN ('queued','ready')", (draft["id"],),
+            )
+            if settled.rowcount:
+                card = draft["admin_msg_id"]
+                await self.close_review_cards(draft, f"✅ {self._actor(m.from_user)} جواب داد.")
+        await self.show_admin_answer(answer, card, reply_to=mapped["owner_msg_id"])
+
+    def render_admin_answer(self, answer: Any, review: Any = None) -> tuple[str, list]:
+        """What the owner sees: the lead, who answered it, what they said, and the learning choice."""
+        if review is not None:
+            text = self.ai_review_header(review)
+        else:
+            text = (f"📩 <b>{_esc(answer['sender_name'] or 'بدون نام')}</b> · <code>{answer['sender_id']}</code>\n"
+                    f"<blockquote>{_esc(answer['incoming'][:850])}</blockquote>")
+        if answer["own"] and answer["draft"]:
+            text += f"\n<b>پیشنهاد مدل</b>\n<blockquote>{_esc(answer['draft'][:600])}</blockquote>"
+        what = "جواب خودش را" if answer["own"] else "پیشنهاد مدل را"
+        where = {"g": "در گروه", "p": "در پیوی"}.get(answer["mode"], "در گفتگوی خصوصی")
+        text += (f"\n👮 <b>{_esc(answer['admin_name'])}</b> {what} {where} فرستاد\n"
+                 f"<blockquote>{_esc(answer['body'][:1000])}</blockquote>")
+        if not answer["ok"]:
+            return f"{text}\n⚠️ {_esc(answer['error'] or 'نرسید.')}", []
+        if answer["learning"] != "pending":
+            return text + {"tone": "\n🎨 لحن این جواب برای مدل ذخیره شد.", "exact": "\n📌 عین این متن برای مدل ذخیره شد.",
+                           "no": "\n🚫 برای مدل ذخیره نشد."}.get(answer["learning"], "\n✅ ارسال شد."), []
+        text += "\n✅ ارسال شد.\n\n🧠 <b>می‌خواهی مدل این جواب را ذخیره کند و از آن یاد بگیرد؟</b>"
+        buttons = [[_b("🎨 یادگیری لحن", f"aa:tone:{answer['id']}")]]
+        if self.reusable_ai_example(answer["body"]):
+            buttons.append([_b("📌 ذخیرهٔ عین متن", f"aa:exact:{answer['id']}")])
+        buttons.append([_b("🚫 ذخیره نکن", f"aa:no:{answer['id']}")])
+        return text, buttons
+
+    async def _review_of(self, answer: Any) -> Any:
+        rows = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (answer["review_id"],))
+        return rows[0] if rows else None
+
+    async def show_admin_answer(self, answer: Any, card: int | None, reply_to: int | None = None) -> None:
+        """Edit the owner's own card of this lead; without one, send a message."""
+        text, buttons = self.render_admin_answer(answer, await self._review_of(answer))
+        markup = _kb(*buttons) if buttons else None
+        if card:
+            try:
+                await self.bot.edit_message_text(text, self.cfg.control_chat_id, card, parse_mode=ParseMode.HTML,
+                                                 reply_markup=markup)
+                return
+            except Exception:
+                log.warning("could not edit the owner's card, sending a message", exc_info=True)
+        try:
+            await self.bot.send_message(self.cfg.control_chat_id, text, parse_mode=ParseMode.HTML, reply_markup=markup,
+                                        reply_to=reply_to)
+        except Exception:
+            log.warning("could not show an admin's answer to the owner", exc_info=True)
+
+    async def on_admin_answer(self, cq: CallbackQuery) -> None:
+        if cq.from_user.id != self.cfg.control_chat_id or cq.message.chat.id != self.cfg.control_chat_id:
+            return
+        _, decision, *args = (cq.data or "").split(":")
+        answer = await self.store.admin_answer(_arg(args, 0))
+        if answer is None or decision not in ("tone", "exact", "no"):
+            await cq.answer("این جواب پیدا نشد.", show_alert=True)
+            return
+        if decision == "exact" and not self.reusable_ai_example(answer["body"]):
+            await cq.answer("این متن برای بازپخش مناسب نیست. می‌توانی فقط لحن را ذخیره کنی.", show_alert=True)
+            return
+        if not await self.store.decide_admin_answer(answer["id"], decision):
+            await cq.answer("دربارهٔ این جواب قبلاً تصمیم گرفته‌ای.", show_alert=True)
+            return
+        await cq.answer("ذخیره نشد." if decision == "no" else "برای مدل ذخیره شد.")
+        await self.show_admin_answer(await self.store.admin_answer(answer["id"]), cq.message.message_id)
 
     @staticmethod
     def _actor(user: Any) -> str:
@@ -7412,16 +7917,19 @@ class Control:
         return scope, model, draft
 
     @staticmethod
-    def ai_review_buttons(row: Any, *, sendable: bool) -> list:
+    def ai_review_buttons(row: Any, *, sendable: bool, limited: bool = False) -> list:
         review_id = row["id"]
-        buttons = [[_b("👎 نامناسب", f"ar:reject:{review_id}")], [_b("✍️ جواب خودم", f"ar:manual:{review_id}")]]
+        # Rejecting a draft steers the model, so limited admins do not get that button.
+        buttons = [[] if limited else [_b("👎 نامناسب", f"ar:reject:{review_id}")], [_b("✍️ جواب خودم", f"ar:manual:{review_id}")]]
         if sendable:
             group = row["kind"] == "lead"
             label = "✅ پاسخ در گروه" if group else "✅ تأیید و ارسال"
             buttons[0].insert(0, _b(label, f"ar:send:{review_id}"))
             if group:
                 buttons.insert(1, [_b("✉️ پاسخ در پیوی", f"ar:private:{review_id}")])
-        return buttons
+        if limited and row["kind"] == "dm":
+            buttons.append([_b("📜 تاریخچهٔ کامل", f"ar:history:{review_id}")])
+        return [line for line in buttons if line]
 
     async def show_queued_ai_review(self, row: Any, draft: str, history_lines: list[str],
                                     offer: herald_sales.Offer | None, *, turn: int = 1) -> None:
@@ -7432,11 +7940,16 @@ class Control:
                 text += "\n🤝 <b>پیشنهاد همکاری فروش VPN</b>"
         if history_lines:
             text += "\n<i>پیام‌های قبلی</i>\n" + _esc("\n".join(history_lines))
-        text += f"\n\n<b>پیشنهاد مدل</b>\n<blockquote>{_esc(draft[:1000])}</blockquote>"
+        if draft:
+            text += f"\n\n<b>پیشنهاد مدل</b>\n<blockquote>{_esc(draft[:1000])}</blockquote>"
+        else:
+            text += "\n\n⚠️ مدل برای این لید پیشنهادی نساخت. از «جواب خودم» استفاده کن."
         review_id = row["id"]
-        sendable = self.ai_review_sendable(draft, offer is not None)
+        sendable = bool(draft) and self.ai_review_sendable(draft, offer is not None)
+        limited_text = text if sendable or not draft else (
+            text + "\n⚠️ این متن لینک دارد یا برای ارسال بیش از حد بلند است. از «جواب خودم» استفاده کن.")
         buttons = self.ai_review_buttons(row, sendable=sendable)
-        if not sendable:
+        if draft and not sendable:
             text += "\n⚠️ این متن لینک دارد یا برای ارسال بیش از حد بلند است. می‌توانی آن را رد کنی."
         if row["kind"] == "dm":
             buttons.append([_b("📜 تاریخچهٔ کامل", f"ar:history:{review_id}")])
@@ -7456,6 +7969,7 @@ class Control:
             "UPDATE ai_reply_reviews SET state='ready',admin_msg_id=? WHERE id=? AND state='queued'",
             (admin_msg_id, review_id),
         )
+        await self.send_review_cards(row, limited_text, sendable=sendable)
 
     async def ai_review_loop(self) -> None:
         # A restart during a Telegram send leaves an uncertain outcome. Avoid
@@ -7474,11 +7988,12 @@ class Control:
                 log.warning("automatic draft failed: %s", type(exc).__name__)
                 if queued:
                     row = queued[0]
-                    changed = await self.store.ex(
-                        "UPDATE ai_reply_reviews SET state='failed' WHERE id=? AND state='queued'", (row["id"],),
-                    )
-                    if changed.rowcount:
-                        await self.say(f"⚠️ پیش‌نویس برای کاربر {row['sender_id']} آماده نشد. پیام را دستی بررسی کن.")
+                    if not await self.show_undrafted_lead(row):
+                        changed = await self.store.ex(
+                            "UPDATE ai_reply_reviews SET state='failed' WHERE id=? AND state='queued'", (row["id"],),
+                        )
+                        if changed.rowcount:
+                            await self.say(f"⚠️ پیش‌نویس برای کاربر {row['sender_id']} آماده نشد. پیام را دستی بررسی کن.")
             await asyncio.sleep(2)
 
     async def send_ai_review_dm(self, row: Any, delivery_ids: list[int] | None = None) -> str | None:
@@ -7614,6 +8129,7 @@ class Control:
             if changed.rowcount:
                 reasons = [[_b(label, f"ar:reason:{review_id}:{key}")] for key, (label, _) in AI_FEEDBACK_REASONS.items()]
                 await self.show_ai_review_result(cq, row, "👎 رد شد و متن ذخیره شد. علت را هم می‌توانی مشخص کنی.", reasons)
+                await self.close_review_cards(row, "این لید بسته شد.")
         elif (action in ("send", "private") and (action == "send" or row["kind"] == "lead")
               and row["state"] == "ready" and not row["manual_body"] and self.ai_review_enabled()
               and self.ai_review_sendable(row["draft"], bool(row["sales_topic"]))):
@@ -7621,17 +8137,22 @@ class Control:
         else:
             await cq.answer("این پیشنهاد قبلاً بررسی شده، قدیمی است یا ساخت خودکار خاموش است.", show_alert=True)
 
-    async def approve_ai_review(self, cq: CallbackQuery, row: Any, manual: str = "", *, private: bool = False) -> None:
-        sent_body = row["manual_body"] if manual else row["draft"]
-        if not manual and (LeadAI.has_model_commentary(sent_body or "") or (
+    async def approve_ai_review(self, cq: CallbackQuery, row: Any, manual: str = "", *, private: bool = False,
+                                own_body: str | None = None, limited: bool = False) -> str | None:
+        """Send a reviewed reply. `limited`: pressed by a limited admin, whose own
+        text comes as `own_body`. Returns the outcome, or None if nothing was tried."""
+        own = bool(manual) or own_body is not None
+        sent_body = own_body if own_body is not None else row["manual_body"] if manual else row["draft"]
+        chat_id, card_id = cq.message.chat.id, cq.message.message_id
+        if not own and (LeadAI.has_model_commentary(sent_body or "") or (
             row["scope"] == "cooperation" and sent_body not in cooperation_replies(row["incoming"])
         )):
             await cq.answer("این پیش‌نویس قدیمی قابل ارسال نیست.", show_alert=True)
-            return
+            return None
         if row["kind"] != "dm" and AD_LINK_RE.search(sent_body or ""):
             await cq.answer("برای گروه، از «جواب خودم» متن بدون لینک و @آیدی بفرست.", show_alert=True)
-            return
-        if not manual and not row["sales_topic"] and row["scope"] != "cooperation":
+            return None
+        if not own and not row["sales_topic"] and row["scope"] != "cooperation":
             claims = LeadAI.commercial_claims(sent_body or "")
             if claims:
                 scope, _, source = row["scope"].partition(":")
@@ -7646,26 +8167,26 @@ class Control:
                         context += "\n" + (ad["ai_context"] or "")
                 if not claims <= LeadAI.fact_sentences(context):
                     await cq.answer("قیمت یا شرایط این پیشنهاد تأیید نشده. از «جواب خودم» استفاده کن.", show_alert=True)
-                    return
-        if row["sales_topic"] and not manual:
+                    return None
+        if row["sales_topic"] and not own:
             if not self.vpn_offer_is_current(row["sales_topic"], row["sales_approach"], row["catalog_version"]):
                 await self.store.ex("UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state='ready'", (row["id"],))
                 await cq.answer("قیمت یا شرایط تغییر کرده. این پیشنهاد دیگر قابل ارسال نیست.", show_alert=True)
-                return
+                return None
         account = await self.store.account(row["account_id"])
         if account is not None and not account["enabled"]:
             await cq.answer(ACCOUNT_REPLY_PAUSED, show_alert=True)
-            return
+            return None
         if row["kind"] == "lead" and not private and (
             await self._approved_group_reply_mode(row["account_id"], row["peer_id"], verify=True) == "p"
         ):
             await cq.answer("ارسال در این گروه محدود است.", show_alert=True)
-            if not manual:
+            if not own:
                 await self.show_ai_review_result(
                     cq, row, "برای پاسخ در پیوی، فرستنده باید درخواست داده باشه یا قبلاً به همین اکانت پیام داده باشه.",
-                    self.ai_review_buttons(row, sendable=True), answer=False,
+                    self.ai_review_buttons(row, sendable=True, limited=limited), answer=False,
                 )
-            return
+            return None
         changed = await self.store.ex(
             "UPDATE ai_reply_reviews SET state='sending',reviewer_id=? WHERE id=? AND state='ready' "
             "AND manual_input_id IS ? "
@@ -7675,11 +8196,11 @@ class Control:
             "WHERE pending.conversation_id=ai_reply_reviews.conversation_id AND pending.state='sending') "
             "AND (SELECT COUNT(*) FROM ai_reply_reviews prior WHERE prior.conversation_id=ai_reply_reviews.conversation_id "
             "AND prior.state IN ('sent','uncertain')) < ?))",
-            (cq.from_user.id, row["id"], row["manual_input_id"] if manual else None, herald_sales.MAX_TURNS),
+            (cq.from_user.id, row["id"], row["manual_input_id"] if manual or limited else None, herald_sales.MAX_TURNS),
         )
         if not changed.rowcount:
             await cq.answer("این پیشنهاد قبلاً بررسی شده یا گفت‌وگو بسته است.", show_alert=True)
-            return
+            return None
         await cq.answer("در حال ارسال…")
         delivery_ids = [] if row["sales_topic"] and not private else None
         uncertain = False
@@ -7697,9 +8218,9 @@ class Control:
                     )
                     if reopened.rowcount:
                         await self.bot.send_message(
-                            self.cfg.control_chat_id, f"⚠️ {error}", reply_to=row["admin_msg_id"],
+                            chat_id, f"⚠️ {error}", reply_to=card_id,
                         )
-                        return
+                        return None
             else:
                 lead = await self.ai_review_lead(row)
                 error = await self._ai_reply_unavailable(lead) if lead is not None else "لید دیگر موجود نیست."
@@ -7715,16 +8236,36 @@ class Control:
                 "UPDATE ai_reply_reviews SET state='ready',reviewer_id=NULL WHERE id=? AND state='sending'", (row["id"],),
             )
             if reopened.rowcount:
-                await self.bot.send_message(self.cfg.control_chat_id, f"⚠️ {error}", reply_to=row["admin_msg_id"])
-                return
+                await self.bot.send_message(chat_id, f"⚠️ {error}", reply_to=card_id)
+                return None
         await self.store.finish_ai_review(
             row, "uncertain" if uncertain else "failed" if error else "sent", delivery_ids[0] if delivery_ids else None,
-            sent_body, manual,
+            sent_body, manual, own=own_body is not None,
         )
-        status = "✅ جواب تو ارسال و ذخیره شد." if manual else "✅ تأیید، ارسال و ثبت شد."
+        status = "✅ جواب تو ارسال شد." if own_body is not None else "✅ جواب تو ارسال و ذخیره شد." if manual else "✅ تأیید، ارسال و ثبت شد."
         if mode == "p":
             status = "✅ پاسخ تأییدشده در پیوی فرستنده ارسال شد."
-        await self.show_ai_review_result(cq, dict(row, draft=sent_body), f"⚠️ {error}" if error else status, answer=False)
+        status = f"⚠️ {error}" if error else status
+        name = self._actor(cq.from_user)
+        if limited:
+            answer = await self.store.add_admin_answer(
+                review_id=row["id"], admin_id=cq.from_user.id, admin_name=name, account_id=row["account_id"],
+                kind=row["kind"], sender_id=row["sender_id"], sender_name=row["sender_name"],
+                topic=row["sales_topic"] or "manual", incoming=row["incoming"], draft=row["draft"] or "",
+                body=sent_body, own=int(own_body is not None), mode="dm" if row["kind"] == "dm" else mode,
+                ok=int(not error), error=error or None,
+            )
+            await self.show_admin_answer(answer, row["admin_msg_id"])
+        try:
+            await self.show_ai_review_result(cq, dict(row, draft=sent_body), status, answer=False)
+        except Exception:
+            if not limited:
+                raise
+            log.warning("could not update an admin's card", exc_info=True)
+        await self.close_review_cards(
+            row, f"⚠️ جواب {name} نرسید." if error else f"✅ {name if limited else 'مدیر'} جواب داد.", skip=chat_id,
+        )
+        return status
 
     async def show_ai_review_result(self, cq: CallbackQuery, row: Any, status: str,
                                     buttons: list | None = None, *, answer: bool = True) -> None:
@@ -7735,7 +8276,7 @@ class Control:
             buttons.append([_b("📜 تاریخچهٔ کامل", f"ar:history:{row['id']}")])
         await self.bot.edit_message_text(
             f"{self.ai_review_header(row)}\n\n<blockquote>{_esc(row['draft'][:1000])}</blockquote>\n{_esc(status)}",
-            self.cfg.control_chat_id, cq.message.message_id, parse_mode=ParseMode.HTML,
+            cq.message.chat.id, cq.message.message_id, parse_mode=ParseMode.HTML,
             reply_markup=_kb(*buttons) if buttons else None,
         )
 
@@ -7759,10 +8300,10 @@ class Control:
         while len(history) > 1800:
             end = history.rfind("\n", 900, 1800)
             end = 1800 if end < 0 else end + 1
-            await self.bot.send_message(self.cfg.control_chat_id, history[:end])
+            await self.bot.send_message(cq.message.chat.id, history[:end])
             history = history[end:]
         await self.bot.send_message(
-            self.cfg.control_chat_id, history, reply_markup=buttons,
+            cq.message.chat.id, history, reply_markup=buttons,
         )
 
     async def _make_ai_draft(self, cq: CallbackQuery, lead: Any, ad_id: int | None = None,
@@ -8422,6 +8963,18 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 
 <b>🧹 گروه‌های کم‌فعالیت</b> (خیلی کوچک یا کم‌پیام؛ حدش در ⚙️ تنظیمات): اول خبر می‌دهد، ۲۴ ساعت صبر می‌کند و بعد خارج می‌شود. گروه 📌 نگه‌داشته‌شده و گروهی که سرنخ داده دست نمی‌خورد. فهرستشان در «🧹 در صف خروج» است و آن‌جا لغو می‌شود."""),
 
+    ("admins", "👮 ادمین‌ها", """👮 <b>ادمین‌ها</b>
+
+<b>افزودن:</b> «➕ دعوت ادمین» یک لینک یک‌بارمصرف ۲۴ ساعته می‌سازد. لینک را فقط برای همان نفر بفرست. ادمین تازه فقط لیدها را می‌بیند و بقیهٔ دسترسی‌ها را خودت روشن می‌کنی.
+
+<b>جواب دادن به لید:</b> ادمین هر لید را با پیشنهاد مدل می‌گیرد و می‌تواند همان را بفرستد یا جواب خودش را بنویسد. اولین جواب ارسال می‌شود و کارت بقیه بسته می‌شود. ادامهٔ گفتگو در پیوی فقط به همان ادمین و تو می‌رسد.
+
+<b>یادگیری مدل:</b> جواب ادمین روی کارت لید خودت دیده می‌شود. اگر متن از خودش باشد، تو انتخاب می‌کنی که مدل از آن یاد بگیرد یا نه. ارسال جواب منتظر تو نمی‌ماند.
+
+<b>🏆 نتیجه‌ها:</b> خرید تأییدشدهٔ هر مشتری به نام آخرین ادمینی ثبت می‌شود که در ۷ روز قبل از خرید به او جواب داده.
+
+اکانت‌ها، تنظیمات، بکاپ و مدیریت ادمین‌ها همیشه فقط دست خودت است."""),
+
     ("accounts", "👤 اکانت‌ها", """👤 <b>اکانت‌ها</b>
 
 <b>وضعیت:</b>
@@ -8732,6 +9285,16 @@ class Panel:
             "ashared": self.r_api_shared,
             "adel": self.r_acc_delete,
             "adel!": self.r_acc_delete_yes,
+            "admins": self._owner_only(self.r_admins),
+            "admnew": self._owner_only(self.r_admin_invite),
+            "adm": self._owner_only(self.r_admin),
+            "admp": self._owner_only(self.r_admin_perm),
+            "admdel": self._owner_only(self.r_admin_delete),
+            "admdel!": self._owner_only(self.r_admin_delete_yes),
+            "admlog": self._owner_only(self.r_admin_log),
+            "admans": self._owner_only(self.r_admin_answer),
+            "admtop": self._owner_only(self.r_admin_results),
+            "admsales": self._owner_only(self.r_admin_sales),
         }
 
     # -- plumbing -------------------------------------------------------
@@ -8739,7 +9302,16 @@ class Panel:
     async def _send(self, m: Message, view: View, help: str = "") -> None:
         view.help = view.help or help
         self._decorate(view)
+        self._fit(view, self.c.limited_perms(m.chat, m.from_user))
         await m.answer(view.text, parse_mode=ParseMode.HTML, reply_markup=view.kb)
+
+    @staticmethod
+    def _fit(view: View, perms: frozenset[str] | None) -> None:
+        """Leave out the buttons a limited admin may not press."""
+        if perms is not None and view.kb is not None:
+            view.kb = _kb(*[
+                [b for b in row if b.url or limited_allows(b.callback_data or "", perms)] for row in view.kb.inline_keyboard
+            ])
 
     async def _show(self, cq: CallbackQuery, view: View) -> None:
         """Edit the panel in place; fall back to a fresh message if that fails."""
@@ -8770,8 +9342,18 @@ class Panel:
         if route is None:
             await self.on_stale(cq)
             return
+        perms = self.c.limited_perms(cq.message.chat, cq.from_user)
+        if perms is not None and not limited_allows(cq.data or "", perms):
+            await self._answer(cq, "به این بخش دسترسی نداری.", True)
+            return
         try:
-            view = await route(cq, parts[2:])
+            if perms is not None and parts[1] == "home":
+                view = self.v_limited_home(perms)
+            else:
+                view = await route(cq, parts[2:])
+                if perms is not None and parts[1] == "toggle" and view.text:
+                    toast, view = view.toast, self.v_limited_home(perms)
+                    view.toast = toast
         except Exception:
             log.exception("panel action failed: %s", cq.data)
             await self._answer(cq, "❌ خطا رخ داد. جزئیات در لاگ سرور است.", True)
@@ -8779,6 +9361,7 @@ class Panel:
         if view.text:
             view.help = view.help or self._help_for(parts[1] if len(parts) > 1 else "home", parts[2:])
             self._decorate(view)
+            self._fit(view, perms)
             await self._show(cq, view)
         await self._answer(cq, view.toast, view.alert)
 
@@ -8849,6 +9432,171 @@ class Panel:
             await m.answer("✖️ لغو شد.", reply_markup=_kb([_b(*HOME_BTN)]))
         else:
             await m.answer("چیزی در انتظار نبود.", reply_markup=_kb([_b(*HOME_BTN)]))
+
+    # -- limited admins -------------------------------------------------
+
+    def _owner_only(self, route: Any) -> Any:
+        async def guarded(cq: CallbackQuery, args: list[str]) -> View:
+            if cq.from_user.id != self.cfg.control_chat_id:
+                return View(toast="این بخش فقط برای مدیر اصلی است.", alert=True)
+            return await route(cq, args)
+        return guarded
+
+    def v_limited_home(self, perms: frozenset[str]) -> View:
+        lines = ["👮 <b>پنل ادمین Herald</b>", _SEP]
+        if "leads" in perms:
+            lines.append("لیدهای تازه همین‌جا برایت می‌آیند. پیشنهاد مدل را تأیید کن یا «✍️ جواب خودم» را بزن.")
+        if "dms" in perms:
+            lines.append("برای جواب پیام خصوصی، روی همان پیام ریپلای کن.")
+        if "power" in perms:
+            lines.append("وضعیت ارسال: " + ("⏸ متوقف" if self.mgr.paused else "🟢 روشن"))
+        if not perms:
+            lines.append("فعلاً هیچ دسترسی‌ای برایت روشن نیست.")
+        return View("\n".join(lines), _kb(
+            [_b("▶️ شروع ارسال" if self.mgr.paused else "⏸ توقف ارسال", "h:toggle")],
+            [_b("📝 متن‌ها", "h:texts:0"), _b("👥 گروه‌ها", "h:groups:0")],
+            [_b("📥 صف عضویت", "h:queue"), _b("📊 آمار", "h:stats")],
+        ))
+
+    async def r_admins(self, cq, args) -> View:
+        admins = await self.store.limited_admins()
+        lines = ["👮 <b>ادمین‌ها</b>", _SEP]
+        if not admins:
+            lines.append("هنوز ادمینی نداری. با «➕ دعوت ادمین» یک لینک بساز و برایش بفرست.")
+        for admin in admins:
+            perms = [label for key, label in ADMIN_PERMS.items() if key in admin["perms"].split(",")]
+            lines.append(f"• <b>{_esc(admin['name'])}</b> — {'، '.join(perms) or 'بدون دسترسی'}")
+        if not self.c.ai_review_enabled():
+            lines += ["", "⚠️ ساخت خودکار پیشنهاد مدل خاموش است، پس لید برای ادمین‌ها نمی‌رود. "
+                          "از ⚙️ تنظیمات › 🤖 هوش مصنوعی لید روشنش کن."]
+        return View("\n".join(lines), _kb(
+            *[[_b(f"👮 {_short(admin['name'], 30)}", f"h:adm:{admin['user_id']}")] for admin in admins],
+            [_b("➕ دعوت ادمین", "h:admnew")],
+            [_b("🏆 نتیجهٔ ادمین‌ها", "h:admtop:30"), _b("🗂 همهٔ جواب‌ها", "h:admlog:0:0")],
+            [_b(*HOME_BTN)],
+        ))
+
+    async def r_admin_invite(self, cq, args) -> View:
+        if not self.bot.username:
+            return View(toast="آی‌دی ربات هنوز مشخص نیست. کمی بعد دوباره بزن.", alert=True)
+        link = f"https://t.me/{self.bot.username}?{urlencode({'start': 'adm_' + await self.store.create_admin_invite()})}"
+        return View(
+            f"➕ <b>دعوت ادمین</b>\n{_SEP}\nاین لینک را فقط برای همان نفر بفرست:\n<code>{_esc(link)}</code>\n\n"
+            "یک بار و تا ۲۴ ساعت کار می‌کند. وقتی بازش کرد، به تو خبر می‌دهم.",
+            _kb([_b("🔙 ادمین‌ها", "h:admins"), _b(*HOME_BTN)]),
+        )
+
+    async def r_admin(self, cq, args) -> View:
+        admin = await self.store.limited_admin(_arg(args, 0))
+        if admin is None:
+            view = await self.r_admins(cq, [])
+            view.toast, view.alert = "این ادمین دیگر در فهرست نیست.", True
+            return view
+        uid = admin["user_id"]
+        handle = f" · @{_esc(admin['username'])}" if admin["username"] else ""
+        lines = [f"👮 <b>{_esc(admin['name'])}</b>{handle} · <code>{uid}</code>", f"اضافه‌شده {ago(admin['added_at'])}", _SEP]
+        result = next((r for r in await self.store.admin_performance() if r["admin_id"] == uid), None)
+        lines.append(self._admin_numbers(result) if result else "هنوز جوابی نداده.")
+        lines += ["", "<b>دسترسی‌ها</b> — برای روشن یا خاموش کردن بزن:"]
+        perms = self.store.panel_admins.get(uid, frozenset())
+        lines += [f"{'✅' if key in perms else '▫️'} {label}" for key, label in ADMIN_PERMS.items()]
+        return View("\n".join(lines), _kb(
+            *[[_b(f"{'✅' if key in perms else '▫️'} {label}", f"h:admp:{uid}:{key}")] for key, label in ADMIN_PERMS.items()],
+            [_b("🗂 جواب‌هایش", f"h:admlog:0:{uid}"), _b("🛒 خریدارهایش", f"h:admsales:{uid}:0")],
+            [_b("🗑 حذف ادمین", f"h:admdel:{uid}")],
+            [_b("🔙 ادمین‌ها", "h:admins"), _b(*HOME_BTN)],
+        ))
+
+    async def r_admin_perm(self, cq, args) -> View:
+        uid, key = _arg(args, 0), args[1] if len(args) > 1 else ""
+        if key in ADMIN_PERMS and uid in self.store.panel_admins:
+            await self.store.set_admin_perms(uid, self.store.panel_admins[uid] ^ {key})
+        return await self.r_admin(cq, args)
+
+    async def r_admin_delete(self, cq, args) -> View:
+        admin = await self.store.limited_admin(_arg(args, 0))
+        if admin is None:
+            return await self.r_admin(cq, args)
+        return View(f"🗑 <b>حذف ادمین</b>\n\nدسترسی «{_esc(admin['name'])}» همین حالا قطع شود؟\n"
+                    "<i>جواب‌ها و نتیجه‌هایش می‌ماند.</i>",
+                    _kb([_b("✅ بله، حذف کن", f"h:admdel!:{admin['user_id']}"), _b("✖️ انصراف", f"h:adm:{admin['user_id']}")]))
+
+    async def r_admin_delete_yes(self, cq, args) -> View:
+        await self.store.remove_admin(_arg(args, 0))
+        view = await self.r_admins(cq, [])
+        view.toast = "🗑 ادمین حذف شد"
+        return view
+
+    async def r_admin_log(self, cq, args) -> View:
+        page, uid = _arg(args, 0), _arg(args, 1)
+        per = 5
+        total = (await self.store.q("SELECT COUNT(*) AS n FROM admin_answers WHERE ?=0 OR admin_id=?", (uid, uid)))[0]["n"]
+        pages = max(1, -(-total // per))
+        page = max(0, min(page, pages - 1))
+        rows = await self.store.q("SELECT * FROM admin_answers WHERE ?=0 OR admin_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+                                  (uid, uid, per, page * per))
+        lines = [f"🗂 <b>جواب‌های ادمین‌ها</b> · {fa(total)}", _SEP]
+        if not rows:
+            lines.append("هنوز جوابی ثبت نشده.")
+        for r in rows:
+            mark = "⚠️ نرسید" if not r["ok"] else "🧠 منتظر تصمیم تو" if r["learning"] == "pending" else "✅"
+            lines.append(f"#{fa(r['id'])} · <b>{_esc(r['admin_name'])}</b> · {ago(r['created_at'])} · {mark}\n"
+                         f"👤 {_esc(_short(r['incoming'], 120))}\n<blockquote>{_esc(_short(r['body'], 250))}</blockquote>")
+        back = _b("🔙 ادمین", f"h:adm:{uid}") if uid in self.store.panel_admins else _b("🔙 ادمین‌ها", "h:admins")
+        return View("\n".join(lines), _kb(
+            [_b(f"#{fa(r['id'])}", f"h:admans:{r['id']}") for r in rows],
+            self._pager("admlog", page, pages, f":{uid}"), [back, _b(*HOME_BTN)],
+        ))
+
+    async def r_admin_answer(self, cq, args) -> View:
+        answer = await self.store.admin_answer(_arg(args, 0))
+        if answer is None:
+            return View(toast="این جواب پیدا نشد.", alert=True)
+        text, buttons = self.c.render_admin_answer(answer, await self.c._review_of(answer))
+        return View(text, _kb(*buttons, [_b("🔙 همهٔ جواب‌ها", "h:admlog:0:0"), _b(*HOME_BTN)]))
+
+    @staticmethod
+    def _admin_numbers(r: dict[str, Any]) -> str:
+        rate = fa(round(100 * r["buyers"] / r["customers"])) if r["customers"] else fa(0)
+        return (f"💬 {fa(r['answers'])} جواب · 👤 {fa(r['customers'])} مشتری · "
+                f"🛒 <b>{fa(r['buyers'])}</b> خریدار ({rate}٪)")
+
+    async def r_admin_results(self, cq, args) -> View:
+        days = _arg(args, 0)
+        days = days if days in (7, 30) else 0
+        rows = await self.store.admin_performance(days)
+        lines = [f"🏆 <b>نتیجهٔ ادمین‌ها</b> · {f'{fa(days)} روز اخیر' if days else 'از اول'}", _SEP]
+        for place, r in enumerate(rows, 1):
+            lines.append(f"{fa(place)}. <b>{_esc(r['name'])}</b>\n{self._admin_numbers(r)}")
+        if not rows:
+            lines.append("در این بازه جوابی ثبت نشده.")
+        synced = await self.store.get("vpn_sales_observed_through", "")
+        lines += ["", f"<i>خریدها: آخرین همگام‌سازی {ago(synced)}. هر خرید به نام آخرین ادمینی است که تا "
+                      f"{fa(herald_sales.WINDOW_DAYS)} روز قبل از آن جواب داده.</i>"]
+        return View("\n".join(lines), _kb(
+            [_b(("● " if days == d else "") + label, f"h:admtop:{d}") for d, label in ((7, "۷ روز"), (30, "۳۰ روز"), (0, "از اول"))],
+            *[[_b(f"🛒 خریدارهای {_short(r['name'], 25)}", f"h:admsales:{r['admin_id']}:0")] for r in rows[:20] if r["buyers"]],
+            [_b("🔙 ادمین‌ها", "h:admins"), _b(*HOME_BTN)],
+        ))
+
+    async def r_admin_sales(self, cq, args) -> View:
+        uid, page, per = _arg(args, 0), _arg(args, 1), 10
+        sales = await self.store.admin_sales(uid)
+        pages = max(1, -(-len(sales) // per))
+        page = max(0, min(page, pages - 1))
+        names = await self.store.q("SELECT admin_name FROM admin_answers WHERE admin_id=? ORDER BY id DESC LIMIT 1", (uid,))
+        lines = [f"🛒 <b>خریدارهای {_esc(names[0]['admin_name'] if names else 'این ادمین')}</b> · {fa(len(sales))}", _SEP]
+        if not sales:
+            lines.append("هنوز خریدی به نام این ادمین ثبت نشده.")
+        for r in sales[page * per:(page + 1) * per]:
+            kind = "اولین فروش همکار" if r["outcome"] == "reseller_sale" else "خرید سرویس"
+            lines.append(f"• <b>{_esc(r['sender_name'] or 'بدون نام')}</b> · <code>{r['sender_id']}</code> · {kind} {ago(r['at'])}")
+        nav = []
+        if page:
+            nav.append(_b("« قبلی", f"h:admsales:{uid}:{page - 1}"))
+        if page < pages - 1:
+            nav.append(_b("بعدی »", f"h:admsales:{uid}:{page + 1}"))
+        return View("\n".join(lines), _kb(nav, [_b("🔙 نتیجهٔ ادمین‌ها", "h:admtop:0"), _b(*HOME_BTN)]))
 
     # -- home -----------------------------------------------------------
 
@@ -8921,7 +9669,8 @@ class Panel:
             [_b("📡 کانال‌های منبع", "h:sources:0"), _b("🤝 گروه‌های همکاری", "h:cgroups:0")],
             [_b("🔎 سرنخ‌ها", "h:leads"), _b("🕐 ساعات پیک", "h:peak")],
             [_b("📊 آمار", "h:stats"), _b("⚙️ تنظیمات", "h:set")],
-            [_b("👤 اکانت‌ها", "h:accs"), _b("❓ راهنما", "h:help")],
+            [_b("👤 اکانت‌ها", "h:accs"), _b("👮 ادمین‌ها", "h:admins")],
+            [_b("❓ راهنما", "h:help")],
             [_b("🚀 راهنمای شروع از صفر", "h:help:start")] if not texts or not accounts else [],
         )
         return View("\n".join(lines), kb)
@@ -9022,6 +9771,7 @@ class Panel:
         **dict.fromkeys(("accs", "acc", "aen", "aspd", "aspn", "awarm", "arecon", "adel", "adel!"), "accounts"),
         **dict.fromkeys(("leads", "tpls", "tpl", "tpldel", "ltog", "leadcsv"), "leads"),
         **dict.fromkeys(("stats", "peak"), "home"),
+        **dict.fromkeys(("admins", "adm", "admp", "admnew", "admdel", "admdel!", "admlog", "admtop", "admsales"), "admins"),
         "set": "settings",
     }
     HELP_OF_CATEGORY = {"prune": "groups", "link": "groups", "warm": "accounts", "lead": "leads",
@@ -10449,6 +11199,7 @@ class Panel:
             view.kb = _kb([_b(label, f"h:cancel:{full_mode}")])
             self._waiting[key] = (full_mode, time.monotonic() + self.INPUT_TTL, prompt_id)
         if view.text:
+            self._fit(view, self.c.limited_perms(m.chat, m.from_user))
             await m.answer(view.text, parse_mode=ParseMode.HTML, reply_markup=view.kb)
 
     async def _take_text(self, m: Message) -> tuple[View, bool | str]:
