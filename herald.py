@@ -718,8 +718,9 @@ class Config:
         self.proxy_pool_file = os.getenv("PROXY_POOL_FILE", "") or str(Path(self.db_path).parent / "proxies.json")
         self.proxy_health_interval = max(10, _env_int("PROXY_HEALTH_INTERVAL", 300))
         self.proxy_fail_threshold = max(1, _env_int("PROXY_FAIL_THRESHOLD", 3))
-        self.proxy_direct_after = _env_int("PROXY_DIRECT_AFTER", 600)  # no effect any more; see docs/proxies.md
         self.proxy_recover_threshold = max(1, _env_int("PROXY_RECOVER_THRESHOLD", 2))
+        self.proxy_apply_cooldown = max(0, _env_int("PROXY_APPLY_COOLDOWN", 300))
+        self.proxy_restart_grace = max(0, _env_int("PROXY_RESTART_GRACE", 90))
         # The subscription with the VLESS configs; its address is a secret. Empty = none.
         self.proxy_subscription_url = os.getenv("PROXY_SUBSCRIPTION_URL", "").strip()
         self.proxy_source_interval = max(60, _env_int("PROXY_SOURCE_INTERVAL", 21600))
@@ -2184,6 +2185,8 @@ class Store:
             ("DELETE FROM join_queue WHERE status!='pending' AND done_at<?", ago(60)),
             ("DELETE FROM channel_source_joins WHERE joined_at<?", ago(60)),
             ("DELETE FROM daily_stats WHERE day<?", local_day(120)),
+            ("DELETE FROM proxy_bans WHERE banned_until<?", time.time()),
+            ("DELETE FROM proxy_config_bans WHERE banned_until<?", time.time()),
         ]
         removed = 0
         for sql, arg in jobs:
@@ -5411,7 +5414,7 @@ class Poster:
 
 PROXY_SWITCHING = "اتصال این اکانت در حال تعویض است؛ چند لحظه بعد دوباره امتحان کن."
 PROXY_POOL_EMPTY = "فهرست پروکسی پیدا نشد یا خالی است؛ اکانت بدون پروکسی تبلیغ نمی‌فرستد."
-PROXY_CHECK_TARGET = ("149.154.167.51", 443)  # a Telegram data center
+PROXY_CHECK_TARGETS = (("149.154.167.51", 443), ("91.108.56.130", 443))  # Telegram data centers
 PROXY_CHECK_TIMEOUT = 10
 # Asked in turn until one answers. Only IPv4 answers count: they are compared with each other.
 PROXY_IP_SERVICES = (("api.ipify.org", "/"), ("ipv4.icanhazip.com", "/"), ("ifconfig.me", "/ip"))
@@ -5469,13 +5472,14 @@ def load_proxy_pool(path: str) -> tuple[dict[str, ProxyEntry], str]:
 
 
 async def check_proxy(entry: ProxyEntry) -> bool:
-    """Can Telegram be reached through this proxy?"""
-    try:
-        (await entry.connect(*PROXY_CHECK_TARGET)).close()
-        return True
-    except Exception as error:
-        log.info("proxy port %s check failed (%s)", entry.port, type(error).__name__)
-        return False
+    """Can Telegram be reached through this proxy? Tries a second data center if the first fails."""
+    for host, port in PROXY_CHECK_TARGETS:
+        try:
+            (await entry.connect(host, port)).close()
+            return True
+        except Exception as error:
+            log.info("proxy port %s check failed (%s)", entry.port, type(error).__name__)
+    return False
 
 
 async def _ask_exit_ip(entry: ProxyEntry, host: str, path: str) -> str:
@@ -5726,6 +5730,9 @@ class Accounts:
         self._proxy_reserved: set[str] = set()  # being tried; not in the database yet
         self._proxy_checks: dict[int, asyncio.Lock] = {}
         self._pool_problem = ""
+        self._proxy_apply_lock = asyncio.Lock()
+        self._proxy_apply_down_until = 0.0
+        self._proxy_restart_grace_until = 0.0
         self._source_tried = self._source_done = float("-inf")  # monotonic: last request, last answer with configs
 
     def _account_client(self, session: str, pair: tuple[int, str] | None = None, proxy: ProxyEntry | None = None,
@@ -6451,8 +6458,12 @@ class Accounts:
                 return works  # the panel changed it during the test
             if ip and not shared:
                 await self.store.set_proxy_info(account_id, ip=ip)
-            elif shared and (await self.store.proxy_info(account_id))["ip"] == ip:
-                await self.store.set_proxy_info(account_id, ip="")  # one owner is enough
+            elif shared:
+                info = await self.store.proxy_info(account_id)
+                if info["ip"] == ip and info.get("blocked_ip") != ip:
+                    await self.store.set_proxy_info(account_id, ip="")  # one owner is enough
+            if not works and not manual and time.monotonic() < self._proxy_restart_grace_until:
+                return False  # xray was just restarted on the proxy host; blame nobody yet
             if manual:
                 await self.store.update_account_proxy(account_id, **{"last_ok" if works else "last_fail": utcnow()})
             else:
@@ -6488,6 +6499,36 @@ class Accounts:
     def _proxy_ban_end(self) -> float:
         return time.time() + self.cfg.proxy_ban_hours * 3600
 
+    async def _apply_outbound(self, port: int, url: str) -> bool:
+        """Replace one outbound on the proxy host: one at a time, with a breaker after a failed call."""
+        if time.monotonic() < self._proxy_apply_down_until:
+            return False
+        await self._proxy_apply_lock.acquire()
+        if time.monotonic() < self._proxy_apply_down_until:
+            self._proxy_apply_lock.release()
+            return False
+        work = asyncio.create_task(asyncio.to_thread(apply_proxy_outbound, port, url, self.cfg))
+
+        def release_when_done(done: asyncio.Task) -> None:
+            if not done.cancelled():
+                done.exception()  # mark retrieved; nothing else to do after a cancelled call
+            self._proxy_apply_lock.release()
+
+        try:
+            ok = await asyncio.shield(work)
+        except asyncio.CancelledError:
+            work.add_done_callback(release_when_done)
+            raise
+        except Exception as error:
+            log.warning("proxy apply raised (%s)", type(error).__name__)
+            ok = False
+        if ok:
+            self._proxy_restart_grace_until = time.monotonic() + self.cfg.proxy_restart_grace
+        else:
+            self._proxy_apply_down_until = time.monotonic() + self.cfg.proxy_apply_cooldown
+        self._proxy_apply_lock.release()
+        return ok
+
     async def _replace_port_from_source(self, account_id: int, row: sqlite3.Row, old_ip: str) -> bool:
         """Put a fresh subscription config on the account's own port and restart xray there."""
         try:
@@ -6507,7 +6548,7 @@ class Accounts:
             tried += 1
             if tried > 3:
                 break
-            if not await asyncio.to_thread(apply_proxy_outbound, port, url, self.cfg):
+            if not await self._apply_outbound(port, url):
                 return False
             await self.store.record_port_config(port, url)
             reachable = await check_proxy(entry)
@@ -6530,7 +6571,7 @@ class Accounts:
 
     async def _failover_to_next_proxy(self, account_id: int, old_url: str, old_ip: str) -> bool:
         """Give the account the next free working proxy and keep it only when the exit IP changed."""
-        tried: list[str] = []
+        tried: list[str] = [old_url]
         blocked = (await self.store.proxy_info(account_id)).get("blocked_ip") or ""
         for _ in range(3):
             result = await self.change_account_proxy(account_id, "new", tried=tried)
@@ -6544,6 +6585,9 @@ class Accounts:
             if result != "saved":
                 return False
             row = await self.store.account_proxy(account_id)
+            if row is not None:  # ads stay closed until this candidate is accepted
+                await self.store.update_account_proxy(account_id, state="degraded")
+                await self.refresh_proxy_blocks()
             entry = self.proxy_pool().get(row["proxy_url"]) if row is not None else None
             new_ip = await proxy_exit_ip(entry) if entry is not None else ""
             changed = (bool(new_ip) and new_ip != old_ip and new_ip != blocked
@@ -6557,14 +6601,19 @@ class Accounts:
                 await self.store.set_proxy_info(account_id, ip=new_ip, direct=False, direct_since=0, failing_since=0,
                                                 blocked_ip=blocked_now)
                 await self.store.update_account_proxy(account_id, state="ok")
+                await self.refresh_proxy_blocks()
                 await self.store.log_proxy_switch(account_id, old_url, row["proxy_url"], "failover")
                 await self._say(f"🟠 {await self._proxy_label(account_id)}: پروکسی خراب کنار گذاشته شد و اکانت "
                                 f"به پروکسی بعدی با IP خروجی {new_ip or 'نامعلوم'} رفت.")
                 return True
             if row is not None and new_ip:
                 await self.store.ban_proxy(row["proxy_url"], self._proxy_ban_end())
+                owned_elsewhere = await self._ip_used_elsewhere(account_id, new_ip)
+                keep_ip = new_ip if (new_ip == old_ip or new_ip == blocked) and not owned_elsewhere else ""
                 blocked = new_ip
-                await self.store.set_proxy_info(account_id, blocked_ip=blocked)  # rejected: never come back to it
+                await self.store.set_proxy_info(account_id, ip=keep_ip, blocked_ip=blocked)
+                await self.store.update_account_proxy(account_id, state="degraded")
+                await self.refresh_proxy_blocks()
                 old_url, old_ip = row["proxy_url"], new_ip
         return False
 
@@ -6587,6 +6636,8 @@ class Accounts:
                 await self._go_direct(account_id, info["direct_since"])
 
     async def _proxy_failed(self, row: sqlite3.Row) -> None:
+        if time.monotonic() < self._proxy_restart_grace_until:
+            return  # a restart on the proxy host drops every port for a few seconds
         account_id, count = row["account_id"], row["fail_count"] + 1
         info = await self.store.proxy_info(account_id)
         since = info["failing_since"] or time.time()
