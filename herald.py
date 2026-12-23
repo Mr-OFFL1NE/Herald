@@ -644,7 +644,7 @@ class Config:
         self.paused = os.getenv("START_PAUSED", "1") == "1"
         self.log_level = os.getenv("LOG_LEVEL", "WARNING")
         # Automatic work slows down near this much memory; 0 turns the check off.
-        self.memory_limit_mb = _env_int("MEMORY_LIMIT_MB", 300)
+        self.memory_limit_mb = _env_int("MEMORY_LIMIT_MB", 380)
 
     def check(self, need_telegram: bool = True) -> None:
         missing = []
@@ -2850,6 +2850,9 @@ VOICE_BLOCKED = {"ChatSendVoicesForbiddenError", "ChatSendMediaForbiddenError", 
 PERMANENT_MUTE = datetime.max.replace(tzinfo=timezone.utc)
 ACCOUNT_REPLY_PAUSED = "ارسال پاسخ از این اکانت متوقف است."
 TEXT_HAS_LINK = "این متن لینک یا آیدی @ دارد؛ برای گروه باید بدون آن باشد"
+GROUP_STOPPED = "ارسال به این گروه متوقف است."
+GROUP_COOPERATION_ONLY = "ارسال عادی به گروه همکاری متوقف است."
+GROUP_WRITE_CLOSED = "دسترسی ارسال در این گروه بسته است."
 ACCOUNT_LIMITED = "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
 PRIVATE_REPLY_PERMISSION_REQUIRED = "تلگرام اجازهٔ پیوی به این کاربر را نداد و در گروه هم قابل نوشتن نبود."
 DM_PEER_NOT_FOUND = "تلگرام این کاربر را پیدا نکرد. باید خودش دوباره پیام بدهد."
@@ -3671,7 +3674,7 @@ class Poster:
         if self.memory.level == "hard":
             return
         g = await self.store.group(chat_id)
-        if g is None or self.paused or await self.group_send_guard(chat_id) or self.advertise_guard():
+        if g is None or self.paused or await self.group_send_guard(chat_id):
             return
         if AD_LINK_RE.search(text):
             await self.store.bump_stat("free_auto_nolink")
@@ -3691,7 +3694,7 @@ class Poster:
     async def _free_reply(self, chat_id: int, msg_id: int, body: str, delay: float) -> None:
         try:
             await asyncio.sleep(delay)
-            if self.memory.level == "hard" or not self.online or self.paused or await self.group_send_guard(chat_id) or self.advertise_guard():
+            if self.memory.level == "hard" or not self.online or self.paused or await self.group_send_guard(chat_id):
                 return
             if AD_LINK_RE.search(body):
                 return
@@ -3734,11 +3737,11 @@ class Poster:
         group = await self.store.group(chat_id)
         if (group is None or group["account_id"] != self.account_id or not group["enabled"]
                 or group["blocked"] or group["left_at"]):
-            return "ارسال به این گروه متوقف است."
+            return GROUP_STOPPED
         if bool(group["cooperation_only"]) != cooperation or (self._cooperation_join_pending and not cooperation):
-            return "ارسال عادی به گروه همکاری متوقف است."
+            return GROUP_COOPERATION_ONLY
         if group["muted_until"] and group["muted_until"] > utcnow():
-            return "دسترسی ارسال در این گروه بسته است."
+            return GROUP_WRITE_CLOSED
         if advertisement:
             eligible_from = ad_eligible_from(group)
             if eligible_from is None or eligible_from > datetime.now(timezone.utc):
@@ -5552,8 +5555,8 @@ class Accounts:
                 return error
             mode = "g" if mode == "p" else "p"
             if mode == "g":
-                if await poster.group_send_guard(lead["group_id"]):
-                    return poster.reply_guard() or PRIVATE_REPLY_PERMISSION_REQUIRED
+                if error := await poster.group_send_guard(lead["group_id"]):
+                    return error
                 if linked:
                     return "پیوی این کاربر بسته است و جواب گروه باید بدون لینک و @آیدی باشه."
             sent, error, closed = await self._try_reply(poster, lead, text, mode, plain=plain)
@@ -6845,6 +6848,7 @@ class Control:
             (cmd("delvoice"), self.cmd_delvoice),
             (cmd("pause"), self.cmd_pause),
             (cmd("resume"), self.cmd_resume),
+            (cmd("now"), self.cmd_now),
             (cmd("leadcsv"), self.cmd_leadcsv),
             (self.is_manual_ai_reply, self.on_manual_ai_reply),
             # an open "send me a text / link / voice" prompt takes the next message
@@ -7749,7 +7753,10 @@ class Control:
             log.warning("approved draft delivery failed: %s", type(exc).__name__)
             error = "نتیجهٔ ارسال مشخص نیست. قبل از ارسال دوباره، گفتگو را بررسی کن."
             uncertain = True
-        if error in (ACCOUNT_REPLY_PAUSED, PRIVATE_REPLY_PERMISSION_REQUIRED):
+        # Nothing went out: private is closed and the group is not open to us either.
+        both_closed = error == PRIVATE_REPLY_PERMISSION_REQUIRED or (
+            mode == "p" and error in (GROUP_STOPPED, GROUP_COOPERATION_ONLY, GROUP_WRITE_CLOSED))
+        if error == ACCOUNT_REPLY_PAUSED or both_closed:
             reopened = await self.store.ex(
                 "UPDATE ai_reply_reviews SET state='ready',reviewer_id=NULL WHERE id=? AND state='sending'", (row["id"],),
             )
@@ -8514,7 +8521,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 
 <b>برای سالم ماندن اکانت:</b>
 • هر نفر فقط یک بار در ۶ ساعت جواب می‌گیرد
-• بین دو جواب یک اکانت حداقل ۳۰ ثانیه فاصله است
+• بین دو جواب یک اکانت حداقل ۳۰ ثانیه فاصله است؛ در زمان استراحت اکانت، ۶۰ ثانیه
 • وقتی ارسال متوقف است، جواب نمی‌دهد
 • متن جواب نباید لینک یا آیدی @ داشته باشد
 
@@ -8607,6 +8614,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 /addvoice را روی یک ویس ریپلای کن تا اضافه شود
 <code>/delvoice v1.ogg</code> ویس را حذف می‌کند
 /pause و /resume ارسال را متوقف یا ادامه می‌دهند
+/now همین حالا یک تبلیغ می‌فرستد (برای تست)
 /leadcsv خروجی سرنخ‌ها را می‌فرستد"""),
 ]
 HELP_INDEX = {key: (label, text) for key, label, text in HELP_TOPICS}
@@ -9873,7 +9881,7 @@ class Panel:
                 "",
                 "• از همان اکانتی که پیام را دیده، به‌صورت ریپلای روی پیام همان نفر در گروه",
                 "• هر نفر حداکثر یک بار در هر بازه سرنخ (مثل گزارش‌ها)",
-                "• بین دو جواب خودکار هر اکانت حداقل ۳۰ ثانیه فاصله",
+                "• بین دو جواب خودکار هر اکانت حداقل ۳۰ ثانیه فاصله؛ در زمان استراحت اکانت، ۶۰ ثانیه",
                 "• متن نباید لینک یا آیدی @ داشته باشد؛ وگرنه فرستاده نمی‌شود تا اکانت سکوت نشود",
                 f"• گزارش این درخواست‌ها به گروه مدیریت جداگانه است: {self.fmt('lead_free')}",
             ]
@@ -10217,16 +10225,13 @@ class Panel:
                          "شمارهٔ اکانتی رو که الان در تلگرام گوشی فعاله با کد کشور بفرست. "
                          "برای اسکن، تصویر QR رو روی یک دستگاه دیگه باز کن."),
     }
-    BACK_OF = {
-        "text": "h:texts:0", "join": "h:queue", "source": "h:sources:0",
-        "coopgroup": "h:cgroups:0", "voice": "h:voices",
-    }
     STEP_LABEL = {"radar": "✔️ پایان"}
 
-    #: Prompts whose answer never reaches customers, groups or the AI.
+    #: Prompts that take even an answer that looks like an API hash: it never reaches
+    #: customers, groups or the AI. "tedl" is the exception: an edited ad is published.
     UNPUBLISHED_INPUTS = frozenset({
         "accountapi", "acc_phone", "acc_qr_phone", "acc_email", "acc_email_code", "acc_code", "acc_pass",
-        "join", "source", "coopgroup", "leadapi", "leadmodel",
+        "join", "source", "coopgroup", "leadapi", "leadmodel", "tedl",
     })
 
     def is_awaited(self, m: Message) -> bool:
@@ -11178,11 +11183,11 @@ class MemoryGuard:
     hand never look at this. Pressure starts at SOFT and ends below CALM;
     hard starts at HARD and becomes soft below EASED, so that it does not flap.
     """
-    CALM, SOFT, EASED, HARD = 0.75, 0.8, 0.95, 1.0
+    CALM, SOFT, EASED, HARD = 0.75, 0.8, 0.9, 1.0
     LABELS = {
         "ok": "عادی",
         "soft": "⚠️ تبلیغ، عضویت و پاک‌سازی متوقف تا زیر ۷۵٪",
-        "hard": "🔴 همهٔ کارهای خودکار سنگین متوقف تا زیر ۹۵٪",
+        "hard": "🔴 همهٔ کارهای خودکار سنگین متوقف تا زیر ۹۰٪",
     }
 
     def __init__(self, limit_mb: int) -> None:
@@ -11394,6 +11399,9 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
         # collector's rounds, then give back what start-up used temporarily.
         free_memory()
         gc.freeze()
+        if mgr.memory.limit_mb > 0:  # 0 means the check is off
+            # Many accounts need more than the default just to run: leave room above that.
+            mgr.memory.limit_mb = max(mgr.memory.limit_mb, round(rss_mb() * 1.6))
         log.info("running, RSS %.0f MB", rss_mb())
         booted.set()
 

@@ -466,6 +466,22 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         _, examples = await self.control.ai_review_context(review, "general")
         self.assertIn("پیش‌نویس ردشده", examples)
 
+    async def test_draft_can_be_sent_later_when_both_destinations_are_closed(self):
+        await self.enable_auto_review()
+        await self.store.update_lead(self.group_id, self.lead_msg_id, report_msg_id=self.report_id)
+        await self.store.mark_lead_reported(self.group_id, self.lead_msg_id, queue_ai=True)
+        review = await self.queued_review()
+        await self.control.make_queued_ai_review(review)
+        for error in (herald.GROUP_WRITE_CLOSED, herald.GROUP_STOPPED, herald.PRIVATE_REPLY_PERMISSION_REQUIRED):
+            with self.subTest(error):
+                self.mgr.send_reply.reset_mock()
+                self.mgr.send_reply.return_value = error
+                await self.control.feed_callback(self.review_callback("private", review["id"]))
+                self.assertEqual(self.mgr.send_reply.await_args.args[2], "p")
+                saved, = await self.store.q("SELECT state FROM ai_reply_reviews")
+                self.assertEqual(saved["state"], "ready")
+                self.assertIn(error, self.bot.send_message.await_args.args[1])
+
     async def test_new_private_message_invalidates_an_older_draft(self):
         await self.enable_auto_review()
         sender = SimpleNamespace(id=123, username="customer")

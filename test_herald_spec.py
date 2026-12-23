@@ -123,22 +123,35 @@ class RestTests(SpecCase):
         self.client.send_message.assert_not_awaited()
 
     async def test_free_reply_gap_doubles_while_resting(self):
-        # Rest itself blocks free replies; open that guard to see the spacing alone.
         self.poster._free_reply = AsyncMock()
         gaps = []
         for rest_until in (0, time.time() + 3600):
             self.poster.rest_until, self.poster._free_next = rest_until, 0.0
-            with patch.object(self.poster, "advertise_guard", return_value=""), \
-                    patch.object(h.random, "uniform", return_value=0):
+            with patch.object(h.random, "uniform", return_value=0):
                 started = time.monotonic()
                 await self.poster._schedule_free_reply(GROUP, 1, "بیا پیوی", "a")
             gaps.append(self.poster._free_next - started)
         self.assertAlmostEqual(gaps[0], self.poster.FREE_GAP, delta=5)
         self.assertAlmostEqual(gaps[1], 2 * self.poster.FREE_GAP, delta=5)
 
-    async def test_resting_account_sends_no_free_reply(self):
-        await self.poster._schedule_free_reply(GROUP, 1, "بیا پیوی", "a")
-        self.assertFalse(self.poster._checks)
+    async def free_reply(self):
+        self.poster._free_next = 0.0
+        with patch.object(h.random, "uniform", return_value=0):
+            await self.poster._schedule_free_reply(GROUP, 1, "بیا پیوی", "a")
+        await asyncio.gather(*self.poster._checks)
+
+    async def test_resting_account_sends_free_replies(self):
+        await self.free_reply()
+        self.client.send_message.assert_awaited_once_with(
+            GROUP, "بیا پیوی", reply_to=1, link_preview=False, parse_mode=None)
+
+    async def test_disabled_or_limited_account_sends_no_free_reply(self):
+        for enabled, limited in ((False, 0), (True, time.monotonic() + 60)):
+            with self.subTest(enabled=enabled):
+                self.poster.enabled, self.poster.limited_until = enabled, limited
+                await self.free_reply()
+                await self.poster._free_reply(GROUP, 1, "بیا پیوی", 0)  # scheduled before the change
+        self.client.send_message.assert_not_awaited()
 
     async def test_joining_waits_for_the_end_of_the_rest(self):
         link = "https://t.me/somegroup"
@@ -201,8 +214,10 @@ class PrivateReplyTests(SpecCase):
     async def test_muted_group_is_not_tried_after_private_is_refused(self):
         self.refuse(private=UserPrivacyRestrictedError(request=None))
         await self.set_group(muted_until=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(timespec="seconds"))
-        self.assertEqual(await self.reply("p"), (h.PRIVATE_REPLY_PERMISSION_REQUIRED, []))
-        self.assertEqual(self.destinations(), ["p"])
+        self.assertEqual(await self.reply("p"), (h.GROUP_WRITE_CLOSED, []))
+        await self.set_group(muted_until=None, enabled=0)
+        self.assertEqual(await self.reply("p"), (h.GROUP_STOPPED, []))
+        self.assertEqual(self.destinations(), ["p", "p"])
 
     async def test_first_contact_goes_straight_to_private(self):
         self.assertFalse(await self.store.has_incoming_dm(self.account_id, BUYER))
@@ -470,8 +485,8 @@ class MemoryGuardTests(unittest.TestCase):
         for step, (used, level, changed) in enumerate((
             (79.9, "ok", False), (80, "soft", True), (75, "soft", False), (74.9, "ok", True),
             (79.9, "ok", False),                                  # 75 to 80% alone is no pressure
-            (100, "hard", True), (99.9, "hard", False), (95, "hard", False), (100, "hard", False),
-            (94.9, "soft", True), (99.9, "soft", False),          # 95 to 100% alone is not hard
+            (100, "hard", True), (99.9, "hard", False), (90, "hard", False), (100, "hard", False),
+            (89.9, "soft", True), (99.9, "soft", False),          # 90 to 100% alone is not hard
             (100, "hard", True), (80, "soft", True), (75, "soft", False),
             (120, "hard", True), (76, "soft", True), (130, "hard", True), (74.9, "ok", True),
         )):
@@ -644,7 +659,7 @@ class SmallFixTests(SpecCase):
 
     async def test_open_prompt_comes_before_the_credential_filter(self):
         for mode in ("acc_phone", "acc_qr_phone", "acc_email", "acc_email_code", "acc_code", "acc_pass", "accountapi:1",
-                     "join", "source", "coopgroup", "leadapi", "leadmodel"):
+                     "join", "source", "coopgroup", "leadapi", "leadmodel", "tedl:1"):
             with self.subTest(mode), patch.object(self.panel, "on_input", AsyncMock()) as on_input:
                 self.prompt(mode)
                 await self.send_to_bot(API_HASH)
@@ -652,7 +667,7 @@ class SmallFixTests(SpecCase):
         self.bot.delete_message.assert_not_awaited()
 
     async def test_published_prompts_still_refuse_credentials(self):
-        for mode in ("text", "tedl:1", "tpl", "freetxt", "adfacts", "leadfacts", "aibusiness"):
+        for mode in ("text", "tpl", "freetxt", "adfacts", "leadfacts", "aibusiness"):
             with self.subTest(mode), patch.object(self.panel, "on_input", AsyncMock()) as on_input:
                 self.bot.delete_message.reset_mock()
                 self.prompt(mode)
@@ -699,6 +714,33 @@ class SmallFixTests(SpecCase):
                     await run_loop(h.maintenance_loop(self.store, judge_after), 4)
                 rows = await self.store.q("SELECT day FROM activity ORDER BY day DESC")
                 self.assertEqual([row["day"] for row in rows], [day(age) for age in kept])
+
+    async def test_now_command_sends_an_ad(self):
+        await self.ad("تبلیغ فوری")
+        await self.send_to_bot("/now")
+        self.client.send_message.assert_awaited_once_with(GROUP, "تبلیغ فوری", link_preview=False, parse_mode=None)
+        self.assertIn("ارسال شد", self.bot_said())
+
+    async def test_memory_limit_follows_the_usage_after_start(self):
+        with patch.dict(os.environ):
+            os.environ.pop("MEMORY_LIMIT_MB", None)
+            self.assertEqual(h.Config().memory_limit_mb, 380)
+        client = AsyncMock(add_event_handler=Mock())
+        done = AsyncMock()
+        for limit, used, expected in ((380, 200, 380), (380, 300, 480), (0, 300, 0)):
+            self.mgr.memory.limit_mb = limit
+            with self.subTest(limit=limit, used=used), contextlib.ExitStack() as stack:
+                for owner, name, value in (
+                    (h, "TelegramClient", Mock(return_value=client)), (h, "rss_mb", Mock(return_value=used)),
+                    (h, "free_memory", Mock()), (h.gc, "freeze", Mock()), (h, "memory_loop", done),
+                    (h, "maintenance_loop", done), (h, "_watch_control_bot", done), (self.mgr, "start_all", done),
+                    (self.mgr, "retry_pending_leads_loop", done), (self.mgr, "join_loop", done),
+                    (self.mgr, "source_scan_loop", done), (self.mgr, "speed_loop", done),
+                    (h.Control, "ai_review_loop", done), (h.Control, "report_loop", done),
+                ):
+                    stack.enter_context(patch.object(owner, name, value))
+                await asyncio.wait_for(h._serve(self.cfg, self.store, self.st, self.mgr), 5)
+                self.assertEqual(self.mgr.memory.limit_mb, expected)
 
     async def test_buttons_of_a_removed_settings_section(self):
         await self.st.set("gap_min", 20)
