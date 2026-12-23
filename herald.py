@@ -577,9 +577,29 @@ def _save_api(session: str, pair: tuple[int, str] | None) -> None:
         raise
 
 
+def _env_number(name: str, default: Any, parse: Any, kind: str) -> Any:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return parse(raw)
+    except ValueError:
+        # Leave the value out: it may be a secret pasted on the wrong line.
+        print(f"مقدار {name} در .env باید {kind} باشد. مثال: {name}={default}")
+        raise SystemExit(1) from None
+
+
+def _env_int(name: str, default: int) -> int:
+    return _env_number(name, default, int, "عدد صحیح")
+
+
+def _env_float(name: str, default: float) -> float:
+    return _env_number(name, default, float, "عدد")
+
+
 class Config:
     def __init__(self) -> None:
-        self.api_id = int(os.getenv("TG_API_ID", "0"))
+        self.api_id = _env_int("TG_API_ID", 0)
         self.api_hash = os.getenv("TG_API_HASH", "")
         self.session = os.getenv("TG_SESSION", "herald")
         self.bot_token = os.getenv("BOT_TOKEN", "")
@@ -596,35 +616,35 @@ class Config:
         self.control_chat_id = self.admin_ids[0] if self.admin_ids else 0
         # Lead reports go to the management group (CONTROL_CHAT_ID) so the
         # team can rate them; without a group they fall back to the PV.
-        self.lead_chat_id = int(os.getenv("CONTROL_CHAT_ID", "0")) or self.control_chat_id
+        self.lead_chat_id = _env_int("CONTROL_CHAT_ID", 0) or self.control_chat_id
         self.db_path = os.getenv("DB_PATH", str(HERE / "herald.db"))
 
         # posting
-        self.posts_per_group = int(os.getenv("POSTS_PER_GROUP_PER_DAY", "3"))
-        self.gap_min = int(os.getenv("POST_GAP_MIN_MINUTES", "8"))
-        self.gap_max = int(os.getenv("POST_GAP_MAX_MINUTES", "25"))
-        self.quiet_start = int(os.getenv("QUIET_START_HOUR", "23"))
-        self.quiet_end = int(os.getenv("QUIET_END_HOUR", "7"))
-        self.tz_offset = float(os.getenv("TZ_OFFSET_HOURS", "3.5"))
+        self.posts_per_group = _env_int("POSTS_PER_GROUP_PER_DAY", 3)
+        self.gap_min = _env_int("POST_GAP_MIN_MINUTES", 8)
+        self.gap_max = _env_int("POST_GAP_MAX_MINUTES", 25)
+        self.quiet_start = _env_int("QUIET_START_HOUR", 23)
+        self.quiet_end = _env_int("QUIET_END_HOUR", 7)
+        self.tz_offset = _env_float("TZ_OFFSET_HOURS", 3.5)
 
         # joining
-        self.joins_per_day = int(os.getenv("JOINS_PER_DAY", "3"))
-        self.join_gap_min = int(os.getenv("JOIN_GAP_MIN_MINUTES", "20"))
-        self.join_gap_max = int(os.getenv("JOIN_GAP_MAX_MINUTES", "120"))
+        self.joins_per_day = _env_int("JOINS_PER_DAY", 3)
+        self.join_gap_min = _env_int("JOIN_GAP_MIN_MINUTES", 20)
+        self.join_gap_max = _env_int("JOIN_GAP_MAX_MINUTES", 120)
 
         # pruning dead groups
-        self.min_members = int(os.getenv("MIN_MEMBERS", "300"))
-        self.min_msgs_per_day = int(os.getenv("MIN_MSGS_PER_DAY", "50"))
-        self.judge_after_days = int(os.getenv("JUDGE_AFTER_DAYS", "3"))
+        self.min_members = _env_int("MIN_MEMBERS", 300)
+        self.min_msgs_per_day = _env_int("MIN_MSGS_PER_DAY", 50)
+        self.judge_after_days = _env_int("JUDGE_AFTER_DAYS", 3)
         self.auto_leave = os.getenv("AUTO_LEAVE", "1") == "1"
 
         # Telegram allows ~500 groups per account; fewer keep memory and traffic low.
-        self.max_groups = int(os.getenv("MAX_GROUPS_PER_ACCOUNT", "200"))
+        self.max_groups = _env_int("MAX_GROUPS_PER_ACCOUNT", 200)
 
         self.paused = os.getenv("START_PAUSED", "1") == "1"
         self.log_level = os.getenv("LOG_LEVEL", "WARNING")
         # Automatic work slows down near this much memory; 0 turns the check off.
-        self.memory_limit_mb = int(os.getenv("MEMORY_LIMIT_MB", "300"))
+        self.memory_limit_mb = _env_int("MEMORY_LIMIT_MB", 300)
 
     def check(self, need_telegram: bool = True) -> None:
         missing = []
@@ -3984,10 +4004,21 @@ class Poster:
                     continue
                 await self.post_once(group, text)
 
-            except (RPCError, OSError):
-                log.exception("posting loop error")
+                self._next_post_at = time.monotonic() + await self.next_gap()
 
-            self._next_post_at = time.monotonic() + await self.next_gap()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if self.api_sensitive:
+                    log.error("posting loop error for account %s (%s)", self.account_id, type(error).__name__)
+                else:
+                    log.exception("posting loop error")
+                try:  # keep the usual gap: the message may have gone out before the failure
+                    gap = await self.next_gap()
+                except Exception:
+                    gap = AD_GAP_FLOOR_SECONDS
+                self._next_post_at = time.monotonic() + gap
+                await asyncio.sleep(60)  # the check of that time may be what fails
 
     async def gap_range(self) -> tuple[int, int]:
         """Seconds between two posts of this account: the settings, shorter in
@@ -5251,6 +5282,8 @@ class Accounts:
                 else:
                     await poster._do_join(job)
                 await asyncio.sleep(self._join_delay())
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 log.exception("join loop error")
                 await asyncio.sleep(300)
@@ -5817,7 +5850,7 @@ class Bot:
 
 #: Telegram group links in any of the shapes people actually paste.
 _LINK_RE = re.compile(
-    r"(?:https?://)?t\.me/(?:joinchat/|\+)?[A-Za-z0-9_\-]{4,}(?:/[A-Za-z0-9_\-]+)?",
+    r"(?:https?://)?t\.me/(?:c/[0-9]+(?:/[0-9]+)*|(?:joinchat/|\+)?[A-Za-z0-9_\-]{4,}(?:/[A-Za-z0-9_\-]+)?)",
     re.IGNORECASE,
 )
 
@@ -6054,9 +6087,13 @@ def find_group_links(text: str) -> list[str]:
     out: list[str] = []
     for raw in _LINK_RE.findall(text or ""):
         link = raw if raw.startswith("http") else f"https://{raw}"
-        tail = link.rsplit("/", 1)[-1].lower()
-        # skip message links (t.me/group/1234) and bot deep links
-        if tail.isdigit() or tail.endswith("bot"):
+        head, _, tail = link.rpartition("/")
+        if head.lower().endswith("t.me/c"):  # a private group by its id
+            if not _TG_PEER.fullmatch(tail):
+                continue
+            link = f"https://t.me/c/{tail}"  # the form telegram_join_input reads
+        # skip message links (t.me/group/1234, t.me/c/1234/5) and bot deep links
+        elif tail.isdigit() or tail.lower().endswith("bot"):
             continue
         if link not in out:
             out.append(link)
@@ -6793,10 +6830,14 @@ class Control:
     async def feed_message(self, m: Message) -> None:
         admin = self._admin_pm(m.chat, m.from_user)
         pending = self.panel._waiting.get((m.chat.id, m.from_user.id)) if admin else None
-        if pending and pending[0].startswith("accountapi:") and self.panel.is_awaited(m):
+        secret = _looks_like_api_credentials(m.text or m.caption or "")
+        # An open prompt gets its answer first. Only a prompt whose answer is
+        # published or given to the AI still refuses something like an API hash.
+        if pending and self.panel.is_awaited(m) and (
+                not secret or pending[0].partition(":")[0] in self.panel.UNPUBLISHED_INPUTS):
             await self.panel.on_input(m)
             return
-        if _looks_like_api_credentials(m.text or m.caption or ""):
+        if secret:
             if m.chat.type == "private":
                 try:
                     await m.delete()
@@ -10128,6 +10169,12 @@ class Panel:
         "coopgroup": "h:cgroups:0", "voice": "h:voices",
     }
     STEP_LABEL = {"radar": "✔️ پایان"}
+
+    #: Prompts whose answer never reaches customers, groups or the AI.
+    UNPUBLISHED_INPUTS = frozenset({
+        "accountapi", "acc_phone", "acc_qr_phone", "acc_email", "acc_email_code", "acc_code", "acc_pass",
+        "join", "source", "coopgroup", "leadapi", "leadmodel",
+    })
 
     def is_awaited(self, m: Message) -> bool:
         """aiogram filter: is this message the answer to an open prompt?"""

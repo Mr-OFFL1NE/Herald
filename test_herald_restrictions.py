@@ -98,9 +98,7 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         self.client.run_until_disconnected = AsyncMock(side_effect=asyncio.Event().wait)
         self.client.is_connected.return_value = True
         self.client.disconnect = AsyncMock(side_effect=lambda: setattr(self.client.is_connected, "return_value", False))
-        await self.settings.set("quiet_start", 0)
-        await self.settings.set("quiet_end", 0)
-        self.poster.ad_gap_remaining = AsyncMock(side_effect=TypeError("unexpected scheduling error"))
+        self.poster.posting_loop = AsyncMock(side_effect=TypeError("unexpected scheduling error"))
         self.manager.RECONNECT_DELAYS = (0,)
 
         async def restart(row, *, quiet):
