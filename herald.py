@@ -965,7 +965,9 @@ CREATE TABLE IF NOT EXISTS admin_answers (
     ok          INTEGER NOT NULL,
     error       TEXT,
     learning    TEXT NOT NULL,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    card_msg_id  INTEGER,  -- in the owner's chat
+    group_msg_id INTEGER   -- in the management group
 );
 CREATE INDEX IF NOT EXISTS idx_admin_answers_sender ON admin_answers(sender_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_answers_admin ON admin_answers(admin_id, id);
@@ -1410,7 +1412,7 @@ class Store:
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(timespec="seconds")
         rows = await self.q(
             "SELECT 1 FROM lead_replies WHERE group_id=? AND msg_id=? AND ok=1 AND created_at>=? "
-            "AND (template_id IS ? OR body=?) LIMIT 1",
+            "AND (template_id=? OR body=?) LIMIT 1",  # NULL=NULL is not true: two custom texts differ
             (group_id, msg_id, cutoff, template_id, body),
         )
         return bool(rows)
@@ -2477,6 +2479,16 @@ class Store:
         rows = await self.q("SELECT * FROM admin_answers WHERE id=?", (answer_id,))
         return rows[0] if rows else None
 
+    async def settle_review(self, review_id: int, body: str, actor_id: int) -> bool:
+        """The customer was answered outside the draft card. A shown draft counts as
+        answered, so a later purchase can be matched; an unfinished one is dropped."""
+        changed = await self.ex(
+            "UPDATE ai_reply_reviews SET state=CASE WHEN state='ready' THEN 'sent' ELSE 'obsolete' END,"
+            "feedback='manual',sent_body=?,reviewer_id=?,reviewed_at=? WHERE id=? AND state IN ('queued','ready')",
+            (body, actor_id, utcnow(), review_id),
+        )
+        return bool(changed.rowcount)
+
     async def decide_admin_answer(self, answer_id: int, decision: str) -> bool:
         """The owner's word on an admin's own text: 'tone', 'exact' or 'no'. Only once."""
         with self._lock, self._conn:
@@ -2487,11 +2499,13 @@ class Store:
                 return False
             if decision in ("tone", "exact"):
                 row = self._conn.execute("SELECT * FROM admin_answers WHERE id=?", (answer_id,)).fetchone()
-                # A reply that had no draft card gets a negative id, which no review uses.
+                # A second answer to one draft, or one without a draft, gets a negative id: no review uses those.
+                taken = row["review_id"] is None or self._conn.execute(
+                    "SELECT 1 FROM ai_reply_examples WHERE review_id=?", (row["review_id"],)).fetchone()
                 self._conn.execute(
                     "INSERT OR REPLACE INTO ai_reply_examples(review_id,account_id,kind,topic,request_key,body,mode,created_at) "
                     "VALUES(?,?,?,?,?,?,?,?)",
-                    (row["review_id"] or -answer_id, row["account_id"], row["kind"], row["topic"],
+                    (-answer_id if taken else row["review_id"], row["account_id"], row["kind"], row["topic"],
                      normalize_lead_text(row["incoming"]).strip(" ?!.,"), row["body"], decision, utcnow()),
                 )
             return True
@@ -4012,6 +4026,10 @@ class Poster:
         except Exception as e:  # noqa: BLE001
             if await self._account_send_error(e):
                 reason = self.account_send_guard() or reply_error_text(e)
+            elif isinstance(e, RPCError) and "TOPIC_CLOSED" in str(e):
+                # The group closed its General topic. Look again tomorrow, not every hour.
+                await self.store.defer_group(chat_id, self.account_id, datetime.now(timezone.utc) + timedelta(hours=24))
+                reason = "تاپیک عمومی این گروه بسته است. ۲۴ ساعت دیگر دوباره امتحان می‌شود."
             else:
                 reason = await self.group_send_error(chat_id, e)
             if reason:
@@ -4945,7 +4963,7 @@ class Accounts:
                 return
 
             async def get_sender() -> Any:
-                return await client.get_entity(user_id)
+                return await self._dm_sender(client, user_id)
             message = SimpleNamespace(message=text, id=message_id)
             await self.on_dm(SimpleNamespace(message=message, get_sender=get_sender), account_id)
 
@@ -4970,6 +4988,21 @@ class Accounts:
         self._tasks[account_id] = asyncio.create_task(self._supervise(poster))
         log.info("account %s (%s) online", account_id, label)
         return True
+
+    @staticmethod
+    async def _dm_sender(client: Any, user_id: int) -> Any:
+        """Who wrote. A lookup failure must never cost us the customer's message."""
+        try:
+            return await client.get_entity(user_id)
+        except ValueError:  # not in the session cache yet; the chat list brings it in
+            try:
+                await client.get_dialogs(limit=20)
+                return await client.get_entity(user_id)
+            except Exception:
+                log.warning("sender of a private message is unknown", exc_info=True)
+        except Exception:
+            log.warning("could not look up the sender of a private message", exc_info=True)
+        return User(id=user_id)
 
     async def _supervise(self, poster: Poster) -> None:
         account_id = poster.account_id
@@ -6025,6 +6058,16 @@ class Bot:
             buttons=self._buttons(reply_markup), link_preview=self._preview(link_preview_options, disable_web_page_preview),
         ))
 
+    async def create_forum_topic(self, chat_id: int, title: str) -> int:
+        updates = await self._call(self.client(functions.messages.CreateForumTopicRequest(
+            peer=await self.client.get_input_entity(chat_id), title=title,
+        )))
+        for update in updates.updates:
+            message = getattr(update, "message", None)
+            if isinstance(getattr(message, "action", None), tl_types.MessageActionTopicCreate):
+                return message.id
+        raise ValueError("Telegram did not return the new topic")
+
     async def delete_message(self, chat_id: int, message_id: int) -> None:
         await self.client.delete_messages(chat_id, [message_id])
 
@@ -6688,6 +6731,7 @@ class Control:
         self._manual_ai_prompts: dict[int, tuple[int, int, float]] = {}
         # (admin chat, prompt message) -> (review, card message, expiry)
         self._limited_prompts: dict[tuple[int, int], tuple[int, int, float]] = {}
+        self._topic_lock = asyncio.Lock()
         self._ai_sending: set[tuple[int, int]] = set()
         self._lead_delivering: set[tuple[int, int]] = set()
         self._dm_delivering: set[tuple[int, int]] = set()
@@ -7096,7 +7140,7 @@ class Control:
 
     async def feed_callback(self, cq: CallbackQuery) -> None:
         data = cq.data or ""
-        team = cq.message.chat.id == self.cfg.lead_chat_id and data.startswith(("vf:", "ld:"))
+        team = cq.message.chat.id == self.cfg.lead_chat_id and data.startswith(("vf:", "ld:", "aa:"))
         limited = self.limited_perms(cq.message.chat, cq.from_user)
         if limited is not None and not team:
             if data.startswith("ar:"):
@@ -7355,24 +7399,27 @@ class Control:
             "ORDER BY id DESC LIMIT 1", (account_id, mapped["user_id"], mapped["incoming"]),
         )
         draft = drafts[0] if drafts else None
-        thread, = await self.store.q("SELECT name FROM dm_threads WHERE user_id=?", (mapped["user_id"],)) or [None]
+        threads = await self.store.q("SELECT name FROM dm_threads WHERE user_id=?", (mapped["user_id"],))
+        await self.record_outside_answer(
+            draft, m.from_user, body, "dm", own=True, error=error, reply_to=mapped["owner_msg_id"], account_id=account_id,
+            kind="dm", sender_id=mapped["user_id"], sender_name=threads[0]["name"] if threads else None,
+            incoming=mapped["incoming"] or "",
+        )
+
+    async def record_outside_answer(self, draft: Any, user: Any, body: str, mode: str, *, own: bool,
+                                    error: str = "", reply_to: int | None = None, **who: Any) -> None:
+        """An answer given without the draft card: under a forwarded message or in the management group."""
         answer = await self.store.add_admin_answer(
-            review_id=None, admin_id=m.from_user.id, admin_name=self._actor(m.from_user), account_id=account_id,
-            kind="dm", sender_id=mapped["user_id"], sender_name=thread["name"] if thread else None,
-            topic=(draft["sales_topic"] if draft else None) or "manual", incoming=mapped["incoming"] or "",
-            draft=(draft["draft"] if draft else None) or "", body=body, own=1, mode="dm", ok=int(not error),
-            error=error or None,
+            review_id=draft["id"] if draft else None, admin_id=user.id, admin_name=self._actor(user),
+            topic=(draft["sales_topic"] if draft else None) or "manual", draft=(draft["draft"] if draft else None) or "",
+            body=body, own=int(own), mode=mode, ok=int(not error), error=error or None, **who,
         )
         card = None
-        if draft and not error:
-            # The customer has an answer now, so the draft for the same message is over.
-            settled = await self.store.ex(
-                "UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state IN ('queued','ready')", (draft["id"],),
-            )
-            if settled.rowcount:
-                card = draft["admin_msg_id"]
-                await self.close_review_cards(draft, f"✅ {self._actor(m.from_user)} جواب داد.")
-        await self.show_admin_answer(answer, card, reply_to=mapped["owner_msg_id"])
+        # The customer has an answer now, so the draft for the same message is over.
+        if draft and not error and await self.store.settle_review(draft["id"], body, user.id):
+            card = draft["admin_msg_id"]
+            await self.close_review_cards(draft, f"✅ {self._actor(user)} جواب داد.")
+        await self.publish_admin_answer(answer, card, reply_to=reply_to)
 
     def render_admin_answer(self, answer: Any, review: Any = None) -> tuple[str, list]:
         """What the owner sees: the lead, who answered it, what they said, and the learning choice."""
@@ -7399,29 +7446,98 @@ class Control:
         buttons.append([_b("🚫 ذخیره نکن", f"aa:no:{answer['id']}")])
         return text, buttons
 
+    async def _refresh_lead_report(self, gid: int, mid: int) -> None:
+        """The report in the management group says who answered, so nobody answers twice."""
+        lead = await self.store.lead(gid, mid)
+        if lead is None or not lead["report_msg_id"] or (lead["fmt"] or 1) < 2:
+            return
+        try:
+            await self._redraw_lead(self.cfg.lead_chat_id, lead["report_msg_id"], gid, mid)
+        except Exception:
+            log.warning("could not refresh a lead report", exc_info=True)
+
     async def _review_of(self, answer: Any) -> Any:
         rows = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (answer["review_id"],))
         return rows[0] if rows else None
 
-    async def show_admin_answer(self, answer: Any, card: int | None, reply_to: int | None = None) -> None:
-        """Edit the owner's own card of this lead; without one, send a message."""
+    ANSWERS_TOPIC = "👮 جواب ادمین‌ها"
+
+    async def publish_admin_answer(self, answer: Any, card: int | None, reply_to: int | None = None) -> None:
+        """Show an admin's answer on the owner's card and announce it in the management group."""
+        group = self.cfg.lead_chat_id != self.cfg.control_chat_id
+        if card or reply_to or not group:
+            card = await self.show_admin_answer(answer, card, reply_to)
+        group_msg = await self.announce_admin_answer(answer) if group else None
+        await self.store.ex("UPDATE admin_answers SET card_msg_id=?,group_msg_id=? WHERE id=?",
+                            (card, group_msg, answer["id"]))
+
+    def _group_answer_text(self, answer: Any, review: Any) -> tuple[str, list]:
+        text, buttons = self.render_admin_answer(answer, review)
+        return f"🔔 <b>{_esc(answer['admin_name'])}</b> به یک مشتری جواب داد\n{text}", buttons
+
+    async def _answers_topic(self, *, renew: bool = False) -> int | None:
+        """The topic for admins' answers, made on first use. None: the group has no
+        topics or the bot may not manage them, so answers go to the group itself."""
+        chat_id = self.cfg.lead_chat_id
+        async with self._topic_lock:
+            chat, _, topic = (await self.store.get("admin_answers_topic", "") or "").partition(":")
+            if chat == str(chat_id) and topic.isdecimal() and not renew:
+                return int(topic)
+            try:
+                topic_id = await self.bot.create_forum_topic(chat_id, self.ANSWERS_TOPIC)
+            except Exception as error:
+                log.info("no topic for admins' answers: %s", str(error)[:120])
+                await self.store.set("admin_answers_topic", "")
+                return None
+            await self.store.set("admin_answers_topic", f"{chat_id}:{topic_id}")
+            return topic_id
+
+    async def announce_admin_answer(self, answer: Any) -> int | None:
+        text, buttons = self._group_answer_text(answer, await self._review_of(answer))
+        topic = await self._answers_topic()
+        for _ in range(3):
+            try:
+                sent = await self.bot.send_message(self.cfg.lead_chat_id, text, parse_mode=ParseMode.HTML,
+                                                   reply_markup=_kb(*buttons) if buttons else None, reply_to=topic)
+                return sent.message_id
+            except TelegramRetryAfter as error:
+                if error.retry_after > 60:
+                    break
+                await asyncio.sleep(error.retry_after + 1)
+            except Exception as error:
+                about_topic = isinstance(error, RPCError) and re.search(
+                    r"TOPIC|MSG_?ID|MESSAGE_?ID|REPLY", f"{type(error).__name__} {error}", re.I)
+                if topic is None or not about_topic:
+                    log.warning("could not announce an admin's answer", exc_info=True)
+                    return None
+                topic = await self._answers_topic(renew=True)  # someone deleted the topic
+        log.warning("gave up announcing an admin's answer")
+        return None
+
+    async def show_admin_answer(self, answer: Any, card: int | None, reply_to: int | None = None) -> int | None:
+        """Edit the owner's own card of this lead; without one, send a message. Returns its id."""
         text, buttons = self.render_admin_answer(answer, await self._review_of(answer))
         markup = _kb(*buttons) if buttons else None
         if card:
             try:
                 await self.bot.edit_message_text(text, self.cfg.control_chat_id, card, parse_mode=ParseMode.HTML,
                                                  reply_markup=markup)
-                return
+                return card
             except Exception:
                 log.warning("could not edit the owner's card, sending a message", exc_info=True)
         try:
-            await self.bot.send_message(self.cfg.control_chat_id, text, parse_mode=ParseMode.HTML, reply_markup=markup,
-                                        reply_to=reply_to)
+            sent = await self.bot.send_message(self.cfg.control_chat_id, text, parse_mode=ParseMode.HTML, reply_markup=markup,
+                                               reply_to=reply_to)
+            return sent.message_id
         except Exception:
             log.warning("could not show an admin's answer to the owner", exc_info=True)
+        return None
 
     async def on_admin_answer(self, cq: CallbackQuery) -> None:
-        if cq.from_user.id != self.cfg.control_chat_id or cq.message.chat.id != self.cfg.control_chat_id:
+        if cq.message.chat.id not in (self.cfg.control_chat_id, self.cfg.lead_chat_id):
+            return
+        if cq.from_user.id != self.cfg.control_chat_id:
+            await cq.answer("فقط مدیر اصلی دربارهٔ یادگیری مدل تصمیم می‌گیرد.", show_alert=True)
             return
         _, decision, *args = (cq.data or "").split(":")
         answer = await self.store.admin_answer(_arg(args, 0))
@@ -7435,7 +7551,18 @@ class Control:
             await cq.answer("دربارهٔ این جواب قبلاً تصمیم گرفته‌ای.", show_alert=True)
             return
         await cq.answer("ذخیره نشد." if decision == "no" else "برای مدل ذخیره شد.")
-        await self.show_admin_answer(await self.store.admin_answer(answer["id"]), cq.message.message_id)
+        answer = await self.store.admin_answer(answer["id"])
+        review = await self._review_of(answer)
+        shown = {(cq.message.chat.id, cq.message.message_id), (self.cfg.control_chat_id, answer["card_msg_id"]),
+                 (self.cfg.lead_chat_id, answer["group_msg_id"])}
+        for chat_id, message_id in shown:
+            if not message_id:
+                continue
+            text, _ = (self.render_admin_answer if chat_id == self.cfg.control_chat_id else self._group_answer_text)(answer, review)
+            try:
+                await self.bot.edit_message_text(text, chat_id, message_id, parse_mode=ParseMode.HTML, reply_markup=None)
+            except Exception:
+                log.debug("could not refresh an admin's answer", exc_info=True)
 
     @staticmethod
     def _actor(user: Any) -> str:
@@ -7590,7 +7717,8 @@ class Control:
 
     async def _deliver(self, lead: Any, body: str, mode: str, actor: Any,
                        template_id: int | None, *, plain: bool = False,
-                       delivery_ids: list[int] | None = None) -> str | None:
+                       delivery_ids: list[int] | None = None, carded: bool = False) -> str | None:
+        """`carded`: sent from a draft card, whose caller records the answer itself."""
         if self._lead_is_seller(lead):
             return "این پیام آگهی فروشه و از لیدها کنار گذاشته شده."
         gid, mid = lead["group_id"], lead["msg_id"]
@@ -7611,6 +7739,17 @@ class Control:
                 gid, mid, actor_id=actor.id, actor_name=self._actor(actor), mode=mode,
                 template_id=template_id, body=text, ok=error is None, error=error,
             )
+            if error is None and not carded and actor.id not in self.cfg.admin_ids:
+                try:
+                    drafts = await self.store.q(
+                        "SELECT * FROM ai_reply_reviews WHERE kind='lead' AND peer_id=? AND message_id=?", key)
+                    await self.record_outside_answer(
+                        drafts[0] if drafts else None, actor, text, mode, own=template_id is None and not plain,
+                        account_id=lead["account_id"] or 1, kind="lead", sender_id=lead["sender_id"] or 0,
+                        sender_name=lead["sender_name"], incoming=lead["body"] or "",
+                    )
+                except Exception:  # the customer already has the answer
+                    log.exception("could not record an answer from the management group")
             return error
         finally:
             self._lead_delivering.discard(key)
@@ -7705,7 +7844,7 @@ class Control:
         request = normalize_lead_text(row["incoming"]).strip(" ?!.,")
         matches = await self.store.q(
             "SELECT body FROM ai_reply_examples WHERE account_id=? AND kind=? AND topic=? AND request_key=? "
-            "AND mode='exact' ORDER BY review_id DESC LIMIT 12",
+            "AND mode='exact' ORDER BY created_at DESC,review_id DESC LIMIT 12",
             (row["account_id"], row["kind"], offer.topic, request),
         )
         if matches:
@@ -7716,7 +7855,7 @@ class Control:
                     return "manual-template", body
         samples = await self.store.q(
             "SELECT body,mode FROM ai_reply_examples WHERE account_id=? "
-            "ORDER BY (kind=? AND topic=?) DESC, review_id DESC LIMIT 12",
+            "ORDER BY (kind=? AND topic=?) DESC, created_at DESC, review_id DESC LIMIT 12",
             (row["account_id"], row["kind"], offer.topic),
         )
         if not samples:
@@ -8226,7 +8365,7 @@ class Control:
                 error = await self._ai_reply_unavailable(lead) if lead is not None else "لید دیگر موجود نیست."
                 if not error:
                     error = await self._deliver(lead, sent_body, mode, cq.from_user, None, plain=True,
-                                                delivery_ids=delivery_ids)
+                                                delivery_ids=delivery_ids, carded=True)
         except Exception as exc:
             log.warning("approved draft delivery failed: %s", type(exc).__name__)
             error = "نتیجهٔ ارسال مشخص نیست. قبل از ارسال دوباره، گفتگو را بررسی کن."
@@ -8255,7 +8394,9 @@ class Control:
                 body=sent_body, own=int(own_body is not None), mode="dm" if row["kind"] == "dm" else mode,
                 ok=int(not error), error=error or None,
             )
-            await self.show_admin_answer(answer, row["admin_msg_id"])
+            await self.publish_admin_answer(answer, row["admin_msg_id"])
+        if row["kind"] == "lead" and not error:
+            await self._refresh_lead_report(row["peer_id"], row["message_id"])
         try:
             await self.show_ai_review_result(cq, dict(row, draft=sent_body), status, answer=False)
         except Exception:
@@ -8970,6 +9111,8 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 <b>جواب دادن به لید:</b> ادمین هر لید را با پیشنهاد مدل می‌گیرد و می‌تواند همان را بفرستد یا جواب خودش را بنویسد. اولین جواب ارسال می‌شود و کارت بقیه بسته می‌شود. ادامهٔ گفتگو در پیوی فقط به همان ادمین و تو می‌رسد.
 
 <b>یادگیری مدل:</b> جواب ادمین روی کارت لید خودت دیده می‌شود. اگر متن از خودش باشد، تو انتخاب می‌کنی که مدل از آن یاد بگیرد یا نه. ارسال جواب منتظر تو نمی‌ماند.
+
+<b>🔔 خبر جواب‌ها:</b> هر جواب با اسم ادمین در گروه مدیریت هم می‌آید. اگر گروه «تاپیک» داشته باشد و ربات اجازهٔ «مدیریت تاپیک‌ها»، خودش تاپیک «👮 جواب ادمین‌ها» را می‌سازد. وگرنه در خود گروه می‌فرستد.
 
 <b>🏆 نتیجه‌ها:</b> خرید تأییدشدهٔ هر مشتری به نام آخرین ادمینی ثبت می‌شود که در ۷ روز قبل از خرید به او جواب داده.
 
@@ -10822,7 +10965,7 @@ class Panel:
         pages = max(1, (total + per - 1) // per)
         page = max(0, min(page, pages - 1))
         items = await self.store.q(
-            "SELECT review_id,body,mode FROM ai_reply_examples ORDER BY review_id DESC LIMIT ? OFFSET ?",
+            "SELECT review_id,body,mode FROM ai_reply_examples ORDER BY created_at DESC,review_id DESC LIMIT ? OFFSET ?",
             (per, page * per),
         )
         lines = [f"✍️ <b>جواب‌های دستی ذخیره‌شده</b> · {fa(total)}", _SEP]

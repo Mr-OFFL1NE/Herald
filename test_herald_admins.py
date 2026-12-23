@@ -79,7 +79,7 @@ class LimitedAdminTests(unittest.IsolatedAsyncioTestCase):
         return rows[0]["msg_id"] if rows else None
 
     def edits(self, chat):
-        return [c for c in self.bot.edit_message_text.await_args_list if c.args[1] == chat]
+        return [c for c in self.bot.edit_message_text.await_args_list if c.args[1:2] == (chat,)]
 
     def sent_to(self, chat):
         return [c.args[1] for c in self.bot.send_message.await_args_list if c.args[0] == chat]
@@ -401,6 +401,131 @@ class LimitedAdminTests(unittest.IsolatedAsyncioTestCase):
         mapped, = await self.store.q("SELECT control_msg_id FROM dm_map")
         await self.control.feed_message(self.message(ADMIN, "سلام", reply_to=mapped[0]))
         poster.client.send_message.assert_not_awaited()
+
+    # -- management group ----------------------------------------------
+
+    TEAM = -1005
+
+    def group_posts(self):
+        return [c for c in self.bot.send_message.await_args_list if c.args[0] == self.TEAM]
+
+    def use_group(self, topic=77):
+        self.control.cfg.lead_chat_id = self.TEAM
+        self.bot.create_forum_topic = AsyncMock(return_value=topic)
+
+    async def test_answers_are_announced_in_one_topic_with_the_admin_name(self):
+        self.use_group()
+        await self.join(ADMIN)
+        for n in (1, 2):
+            row = await self.lead(n, sender=200 + n)
+            await self.own_answer(ADMIN, row, f"سلام، جواب شماره {n}")
+        self.bot.create_forum_topic.assert_awaited_once()
+        posts = self.group_posts()
+        self.assertEqual([p.kwargs["reply_to"] for p in posts], [77, 77])
+        self.assertIn(f"user{ADMIN}", posts[0].args[1])
+        self.assertIn("جواب شماره 1", posts[0].args[1])
+        # the lead report in the group says it was answered
+        self.assertTrue(any(c.kwargs.get("chat_id") == self.TEAM and c.kwargs.get("message_id") == 101
+                            for c in self.bot.edit_message_text.await_args_list))
+
+    async def test_group_without_topics_still_gets_the_answer(self):
+        self.use_group()
+        self.bot.create_forum_topic.side_effect = RuntimeError("CHANNEL_FORUM_MISSING")
+        await self.join(ADMIN)
+        row = await self.lead()
+        await self.press(ADMIN, f"ar:send:{row['id']}", await self.card(row["id"], ADMIN))
+        post, = self.group_posts()
+        self.assertIsNone(post.kwargs["reply_to"])
+
+    async def test_deleted_topic_is_made_again(self):
+        self.use_group()
+        await self.store.set("admin_answers_topic", f"{self.TEAM}:55")
+        real = self.fake_send
+
+        async def send(chat_id, text, **kw):
+            if kw.get("reply_to") == 55:
+                raise herald.RPCError(None, "TOPIC_DELETED", 400)
+            return await real(chat_id, text, **kw)
+        self.bot.send_message.side_effect = send
+        await self.join(ADMIN)
+        row = await self.lead()
+        await self.press(ADMIN, f"ar:send:{row['id']}", await self.card(row["id"], ADMIN))
+        self.assertEqual([p.kwargs["reply_to"] for p in self.group_posts()], [55, 77])
+
+    async def test_other_send_errors_do_not_create_topics(self):
+        self.use_group()
+        await self.store.set("admin_answers_topic", f"{self.TEAM}:55")
+        answer = await self.store.add_admin_answer(
+            review_id=None, admin_id=ADMIN, admin_name="x", account_id=1, kind="lead", sender_id=1, sender_name="y",
+            topic="manual", incoming="", draft="", body="b", own=1, mode="g", ok=1, error=None)
+        self.bot.send_message.side_effect = herald.RPCError(None, "CHAT_WRITE_FORBIDDEN", 403)
+        self.assertIsNone(await self.control.announce_admin_answer(answer))
+        self.bot.create_forum_topic.assert_not_awaited()
+
+    async def test_learning_can_be_decided_in_the_group_by_the_owner_only(self):
+        self.use_group()
+        await self.join(ADMIN)
+        row = await self.lead()
+        await self.own_answer(ADMIN, row, "سلام، در خدمتم.")
+        answer, = await self.store.q("SELECT * FROM admin_answers")
+        self.assertIsNotNone(answer["group_msg_id"])
+
+        async def press(user):
+            cq = SimpleNamespace(data=f"aa:tone:{answer['id']}", from_user=herald.TgUser(user, "x"), answer=AsyncMock(),
+                                 message=herald.Message(self.bot, answer["group_msg_id"], herald.TgChat.of(self.TEAM)))
+            await self.control.feed_callback(cq)
+        await press(ADMIN)
+        self.assertEqual(await self.store.q("SELECT * FROM ai_reply_examples"), [])
+        self.bot.edit_message_text.reset_mock()
+        await press(OWNER)
+        self.assertEqual(len(await self.store.q("SELECT * FROM ai_reply_examples")), 1)
+        self.assertEqual({c.args[1:3] for c in self.bot.edit_message_text.await_args_list},
+                         {(self.TEAM, answer["group_msg_id"]), (OWNER, row["admin_msg_id"])})
+
+    async def test_answers_typed_in_the_group_are_recorded_and_close_the_cards(self):
+        self.use_group()
+        await self.join(ADMIN)
+        row = await self.lead()
+        for text in ("سلام، در خدمتم.", "راستی برای چه دستگاهی؟"):
+            self.control._custom[(self.TEAM, 101, OTHER)] = (GROUP, 1, "g", herald.time.monotonic() + 100)
+            await self.control.feed_message(self.message(OTHER, text, reply_to=101, chat=self.TEAM))
+        self.assertEqual(self.mgr.send_reply.await_count, 2)
+        rows = await self.store.q("SELECT admin_id,own,ok,review_id FROM admin_answers")
+        self.assertEqual([tuple(r) for r in rows], [(OTHER, 1, 1, row["id"])] * 2)
+        self.assertEqual((await self.review(row["id"]))["state"], "sent")
+        self.assertIn(f"user{OTHER}", self.edits(ADMIN)[-1].args[0])
+        for answer in await self.store.q("SELECT id FROM admin_answers"):
+            self.assertTrue(await self.store.decide_admin_answer(answer["id"], "tone"))
+        self.assertEqual(len(await self.store.q("SELECT * FROM ai_reply_examples")), 2)
+
+    async def test_owner_answers_in_the_group_are_not_admin_answers(self):
+        self.use_group()
+        await self.lead()
+        self.control._custom[(self.TEAM, 101, OWNER)] = (GROUP, 1, "g", herald.time.monotonic() + 100)
+        await self.control.feed_message(self.message(OWNER, "سلام", reply_to=101, chat=self.TEAM))
+        self.mgr.send_reply.assert_awaited_once()
+        self.assertEqual(await self.store.q("SELECT * FROM admin_answers"), [])
+
+    async def test_topic_id_is_read_from_the_telegram_answer(self):
+        types = herald.tl_types
+        message = SimpleNamespace(id=42, action=types.MessageActionTopicCreate(title="x", icon_color=1))
+        client = AsyncMock(return_value=SimpleNamespace(updates=[SimpleNamespace(), SimpleNamespace(message=message)]))
+        client.get_input_entity.return_value = types.InputPeerChannel(1, 2)
+        self.assertEqual(await herald.Bot(client).create_forum_topic(self.TEAM, "x"), 42)
+
+    # -- production errors ---------------------------------------------
+
+    async def test_message_of_an_uncached_sender_is_not_lost(self):
+        user = herald.User(id=5, first_name="x")
+        client = AsyncMock()
+        client.get_entity.side_effect = [ValueError("no entity"), user]
+        self.assertIs(await herald.Accounts._dm_sender(client, 5), user)
+        client.get_dialogs.assert_awaited_once()
+        client.get_entity.side_effect = ValueError("no entity")
+        sender = await herald.Accounts._dm_sender(client, 5)
+        await self.control.on_dm(SimpleNamespace(get_sender=AsyncMock(return_value=sender),
+                                                 message=SimpleNamespace(id=1, message="سلام")), 1)
+        self.assertTrue(any("سلام" in t for t in self.sent_to(OWNER)))
 
     # -- results -------------------------------------------------------
 

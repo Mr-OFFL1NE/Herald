@@ -87,6 +87,14 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_entity.assert_not_called()
         self.client.send_message.assert_not_called()
 
+    async def test_closed_topic_waits_a_day_instead_of_retrying_every_hour(self):
+        self.client.send_message.side_effect = herald.RPCError(None, "TOPIC_CLOSED", 400)
+        self.assertFalse((await self.poster.post_once(self.stale_group, self.text))[0])
+        group = await self.store.group(self.stale_group["chat_id"])
+        wait = datetime.fromisoformat(group["muted_until"]) - datetime.now(timezone.utc)
+        self.assertGreater(wait, timedelta(hours=23))
+        self.assertEqual(self.poster.account_send_guard(), "")
+
     async def test_slow_mode_only_defers_the_affected_group(self):
         self.client.send_message.side_effect = SlowModeWaitError(request=None, capture=60)
         self.assertFalse((await self.poster.post_once(self.stale_group, self.text))[0])

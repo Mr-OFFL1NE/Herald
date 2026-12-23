@@ -47,6 +47,11 @@ an unapproved answer shaping replies to other customers; two answers to one lead
   it: learn tone / store exact text (only when reusable) / do not store.
   A reply to a forwarded private message that has no card is sent to the owner
   as a reply under that forwarded message, with the same buttons.
+- Every answer is also announced in the management group with the admin's name, in
+  a topic the bot makes on first use. Without topics or the right to manage them
+  it goes to the group itself. The owner can decide about learning there too.
+- Answers team members give under a lead report in that group are recorded and
+  counted the same way, and the report itself shows who answered.
 - Until approved, the text is used only as history in the same customer's
   conversation, so the model does not contradict it.
 - The panel has a paged log of all admin answers, filterable by admin.
