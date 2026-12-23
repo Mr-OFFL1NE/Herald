@@ -621,21 +621,21 @@ class PoolTests(SpecCase):
     env = {"DB_PATH": "/data/bot/herald.db"}
 
     def test_settings(self):
-        names = ("interval", "threshold", "after", "recover")
+        names = ("interval", "threshold", "recover")
 
         def values():
             cfg = h.Config()
             return dict(zip(names, (cfg.proxy_health_interval, cfg.proxy_fail_threshold,
-                                    cfg.proxy_direct_after, cfg.proxy_recover_threshold)))
+                                    cfg.proxy_recover_threshold)))
         for name in [n for n in os.environ if n.startswith("PROXY_")]:
             del os.environ[name]
         self.assertTrue(h.Config().proxy_enabled)
         self.assertEqual(h.Config().proxy_pool_file, "/data/bot/proxies.json")
-        self.assertEqual(values(), {"interval": 300, "threshold": 3, "after": 600, "recover": 2})
+        self.assertEqual(values(), {"interval": 300, "threshold": 3, "recover": 2})
         os.environ.update(PROXY_ENABLED="0", PROXY_POOL_FILE="/x.json", PROXY_HEALTH_INTERVAL="60",
-                          PROXY_FAIL_THRESHOLD="4", PROXY_DIRECT_AFTER="90", PROXY_RECOVER_THRESHOLD="5")
+                          PROXY_FAIL_THRESHOLD="4", PROXY_RECOVER_THRESHOLD="5")
         self.assertEqual((h.Config().proxy_enabled, h.Config().proxy_pool_file), (False, "/x.json"))
-        self.assertEqual(values(), {"interval": 60, "threshold": 4, "after": 90, "recover": 5})
+        self.assertEqual(values(), {"interval": 60, "threshold": 4, "recover": 5})
 
     def test_entries_do_not_show_the_password(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -680,7 +680,8 @@ class SocksTests(SpecCase):
         self.assertTrue(await h.check_proxy(good))
         self.assertEqual(self.requested, [("149.154.167.51", 443)])
         self.assertFalse(await h.check_proxy(h.ProxyEntry("127.0.0.1", port, "user", "wrong")))
-        self.reply = 5  # the proxy works but cannot reach Telegram
+        self.reply, self.requested = 5, []  # the proxy works but cannot reach Telegram
         self.assertFalse(await h.check_proxy(good))
+        self.assertEqual(self.requested, list(h.PROXY_CHECK_TARGETS))
         server.close()
         self.assertFalse(await h.check_proxy(good))

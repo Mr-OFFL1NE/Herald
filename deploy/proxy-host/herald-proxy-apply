@@ -1,0 +1,286 @@
+#!/usr/bin/python3 -I
+"""Replace the outbound of one Herald proxy port in the local xray config.
+
+stdin: {"port": 20005, "vless_url": "vless://..."}
+   or: {"port": 20005, "outbound": {...full xray vless outbound...}}
+stdout: one JSON line. Exit 0 = applied, 1 = refused or rolled back, 2 = rollback failed too.
+Called from 212 through a forced SSH command, so stdin is treated as untrusted.
+"""
+import fcntl, glob, ipaddress, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, uuid
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
+
+CONF = '/usr/local/etc/xray/config.json'
+LOCK = '/run/herald-proxy-apply.lock'
+XRAY = '/usr/local/bin/xray'
+PORTS = range(20001, 20013)
+KEEP_BACKUPS = 10
+UUID_RE = re.compile(r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
+
+KNOWN = {'type', 'security', 'encryption', 'flow', 'headerType', 'path', 'host', 'sni', 'fp', 'alpn', 'pcs', 'vcn',
+         'ech', 'pbk', 'sid', 'spx', 'pqv', 'serviceName', 'authority', 'mode', 'extra'}
+OUT_KEYS = {'tag', 'protocol', 'settings', 'streamSettings', 'mux'}
+STREAM_KEYS = {'network', 'security', 'tcpSettings', 'rawSettings', 'wsSettings', 'grpcSettings', 'xhttpSettings',
+               'splithttpSettings', 'httpupgradeSettings', 'tlsSettings', 'realitySettings'}
+# Would touch local files, chain to another outbound, or open a way back into the home network.
+BANNED = {'sockopt', 'dialerproxy', 'proxysettings', 'certificates', 'masterkeylog', 'reverse'}
+
+
+class Refused(Exception):
+    pass
+
+
+def warn(msg):
+    print('warning: ' + msg, file=sys.stderr)
+
+
+def redact(text):
+    return UUID_RE.sub('<uuid>', text)
+
+
+def from_url(url):
+    if not isinstance(url, str) or not url.startswith('vless://'):
+        raise Refused('vless_url must start with vless://')
+    try:
+        p = urlsplit(url.strip())
+        host, port = p.hostname, p.port
+        q = dict(parse_qsl(p.query))
+        uid = str(uuid.UUID(unquote(p.username or '')))
+    except ValueError:
+        raise Refused('malformed vless link')
+    if not host or not port:
+        raise Refused('vless link has no host or port')
+    unknown = sorted(set(q) - KNOWN)
+    if unknown:
+        warn('ignored link fields: ' + ', '.join(unknown)[:200])
+
+    user = {'id': uid, 'encryption': q.get('encryption') or 'none'}
+    if q.get('flow'):
+        user['flow'] = q['flow']
+    net = {'raw': 'tcp', 'splithttp': 'xhttp'}.get(q.get('type') or 'tcp', q.get('type') or 'tcp')
+    sec = q.get('security') or 'none'
+    path, vhost = q.get('path') or '/', q.get('host')
+    s = {'network': net, 'security': sec}
+
+    if net == 'tcp':
+        if q.get('headerType') == 'http':
+            req = {'path': [quote(x, safe='/%-?=&') for x in path.split(',')]}
+            if vhost:
+                req['headers'] = {'Host': vhost.split(',')}
+            s['tcpSettings'] = {'header': {'type': 'http', 'request': req}}
+    elif net in ('ws', 'httpupgrade', 'xhttp'):
+        t = {'path': path}
+        if vhost:
+            t['host'] = vhost
+        if net == 'xhttp':
+            t['mode'] = q.get('mode') or 'auto'
+            if q.get('extra'):
+                try:
+                    t['extra'] = json.loads(q['extra'])
+                except ValueError:
+                    raise Refused('xhttp extra is not valid JSON')
+        s[net + 'Settings'] = t
+    elif net == 'grpc':
+        t = {'serviceName': q.get('serviceName', ''), 'multiMode': q.get('mode') == 'multi'}
+        if q.get('authority'):
+            t['authority'] = q['authority']
+        s['grpcSettings'] = t
+    else:
+        raise Refused('unsupported network type')
+
+    if sec == 'tls':
+        t = {'serverName': q.get('sni') or vhost or host, 'fingerprint': q.get('fp') or 'firefox'}
+        if q.get('alpn'):
+            t['alpn'] = q['alpn'].split(',')
+        for src, dst in (('pcs', 'pinnedPeerCertSha256'), ('vcn', 'verifyPeerCertByName'), ('ech', 'echConfigList')):
+            if q.get(src):
+                t[dst] = q[src]
+        s['tlsSettings'] = t
+    elif sec == 'reality':
+        if not q.get('pbk'):
+            raise Refused('reality link has no pbk')
+        t = {'serverName': q.get('sni') or host, 'fingerprint': q.get('fp') or 'firefox',
+             'publicKey': q['pbk'], 'shortId': q.get('sid', ''), 'spiderX': q.get('spx', '')}
+        if q.get('pqv'):
+            t['mldsa65Verify'] = q['pqv']
+        s['realitySettings'] = t
+    elif sec != 'none':
+        raise Refused('unsupported security type')
+
+    return {'protocol': 'vless', 'settings': {'address': host, 'port': port, **user},
+            'streamSettings': s}
+
+
+def flatten(o):
+    """xray 26 removed settings.vnext; turn the old form (one server, one user) into the flat one."""
+    s = o.get('settings') if isinstance(o, dict) else None
+    if not isinstance(s, dict) or 'vnext' not in s:
+        return o
+    try:
+        (server,), rest = s['vnext'], {k: v for k, v in s.items() if k != 'vnext'}
+        (user,) = server['users']
+        return {**o, 'settings': {**rest, 'address': server['address'], 'port': server['port'], **user}}
+    except (KeyError, TypeError, ValueError):
+        raise Refused('settings.vnext must have exactly one server with one user')
+
+
+def check_outbound(o):
+    if not isinstance(o, dict) or o.get('protocol') != 'vless':
+        raise Refused('outbound must be an object with protocol vless')
+    if set(o) - OUT_KEYS:
+        raise Refused('outbound has keys that are not allowed')
+    ss = o.get('streamSettings', {})
+    if not isinstance(o.get('settings'), dict) or not isinstance(ss, dict):
+        raise Refused('settings and streamSettings must be objects')
+    if set(ss) - STREAM_KEYS:
+        raise Refused('streamSettings has keys that are not allowed')
+
+    def walk(v):
+        if isinstance(v, list):
+            for x in v:
+                walk(x)
+        elif isinstance(v, dict):
+            for k, x in v.items():
+                if k.lower() in BANNED:   # xray matches JSON keys case-insensitively
+                    raise Refused('outbound uses a forbidden key: ' + k.lower())
+                if k.lower() == 'address':
+                    check_address(x)
+                walk(x)
+    walk(o)
+
+
+def check_address(a):
+    if not isinstance(a, str) or not a:
+        raise Refused('server address must be a non-empty string')
+    try:
+        local = not ipaddress.ip_address(a.strip('[]')).is_global
+    except ValueError:
+        local = a.lower().rstrip('.').endswith('localhost')
+    if local:
+        raise Refused('server address is local or private')
+
+
+def xray_test(path):
+    r = subprocess.run(['/usr/sbin/runuser', '-u', 'xray', '--', XRAY, 'run', '-test', '-config', path],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        lines = (r.stdout + r.stderr).strip().splitlines() or ['no output']
+        raise Refused('xray rejected the config: ' + redact(lines[-1])[-300:])
+
+
+def write_atomic(data, owner):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CONF), prefix='.config-', suffix='.json')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            os.fchown(f.fileno(), *owner)
+            os.fchmod(f.fileno(), 0o600)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        xray_test(tmp)
+        os.replace(tmp, CONF)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    d = os.open(os.path.dirname(CONF), os.O_RDONLY)
+    os.fsync(d)
+    os.close(d)
+
+
+def systemctl(*args):
+    return subprocess.run(['/usr/bin/systemctl', *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+
+def restart_ok(port):
+    """Restart xray; true only if it stays active with one PID and listens on the port."""
+    systemctl('reset-failed', 'xray')     # clears the start limit after several quick calls
+    if systemctl('restart', 'xray').returncode:
+        return False
+    pids = set()
+    for _ in range(3):
+        time.sleep(1)
+        if systemctl('is-active', 'xray').stdout.strip() != 'active':
+            return False
+        pids.add(systemctl('show', '-p', 'MainPID', '--value', 'xray').stdout.strip())
+    if len(pids) != 1:
+        return False
+    try:
+        socket.create_connection(('127.0.0.1', port), 3).close()
+        return True
+    except OSError:
+        return False
+
+
+def on_term(*_):
+    raise Refused('interrupted')
+
+
+def main():
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)    # a dropped SSH session must not stop us half way
+    signal.signal(signal.SIGTERM, on_term)
+    raw = sys.stdin.buffer.read(65537)
+    if len(raw) > 65536:
+        raise Refused('input is larger than 64 KiB')
+    try:
+        req = json.loads(raw)
+    except ValueError:
+        raise Refused('stdin is not valid JSON')
+    if not isinstance(req, dict):
+        raise Refused('stdin must be a JSON object')
+    port = req.get('port')
+    if type(port) is not int or port not in PORTS:
+        raise Refused('port must be an integer from 20001 to 20012')
+    if ('vless_url' in req) == ('outbound' in req):
+        raise Refused('give exactly one of vless_url or outbound')
+    new = from_url(req['vless_url']) if 'vless_url' in req else flatten(req['outbound'])
+    check_outbound(new)
+    tag = f'out-{port}'
+    new = {'tag': tag, **{k: v for k, v in new.items() if k != 'tag'}}
+
+    lock = open(LOCK, 'w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    with open(CONF, 'rb') as f:
+        old = f.read()
+        st = os.fstat(f.fileno())
+    cfg = json.loads(old)
+    hits = [i for i, o in enumerate(cfg['outbounds']) if o.get('tag') == tag]
+    if len(hits) != 1:
+        raise Refused(f'expected one outbound tagged {tag}, found {len(hits)}')
+    cfg['outbounds'][hits[0]] = new
+    cfg.setdefault('log', {}).update(access='none', loglevel='warning')
+
+    backup = f'{CONF}.bak-apply-{time.strftime("%Y%m%d-%H%M%S")}-{port}'
+    shutil.copy2(CONF, backup)
+    os.chown(backup, st.st_uid, st.st_gid)
+    os.chmod(backup, 0o600)
+    for f in sorted(glob.glob(CONF + '.bak-apply-*'))[:-KEEP_BACKUPS]:
+        os.unlink(f)
+
+    owner = (st.st_uid, st.st_gid)
+    write_atomic(json.dumps(cfg, indent=1, ensure_ascii=False).encode(), owner)
+    try:
+        ok, why = restart_ok(port), 'xray did not become active'
+    except Exception as e:
+        ok, why = False, f'restart check failed ({type(e).__name__})'
+    if not ok:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            write_atomic(old, owner)
+            back = restart_ok(port)
+        except Exception:
+            back = False
+        if not back:
+            print(json.dumps({'ok': False, 'port': port, 'error': why + '; ROLLBACK FAILED', 'backup': backup}))
+            return 2
+        raise Refused(why + '; previous config restored and active')
+    print(json.dumps({'ok': True, 'port': port, 'xray': 'active', 'backup': os.path.basename(backup)}))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Refused as e:
+        print(json.dumps({'ok': False, 'error': str(e)}))
+    except Exception as e:   # no traceback: it could show parts of the link
+        print(json.dumps({'ok': False, 'error': 'internal error: ' + type(e).__name__}))
+    sys.exit(1)

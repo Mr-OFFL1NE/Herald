@@ -19,7 +19,7 @@ sent to Telegram as a backup, so user names and passwords stay in the pool file.
 | `PROXY_FAIL_THRESHOLD` | `3` | failures in a row before the proxy is banned and replaced |
 | `PROXY_BAN_HOURS` | `24` | hours a failed proxy or subscription config is not used |
 | `PROXY_DIRECT_MAX` | `3600` | seconds an account may advertise over the temporary direct connection |
-| `PROXY_DIRECT_AFTER` | `600` | no effect any more: the direct connection follows `PROXY_FAIL_THRESHOLD`; still read so that an old `.env` works |
+| `PROXY_APPLY_COOLDOWN` / `PROXY_RESTART_GRACE` | `600` | no effect any more: the direct connection follows `PROXY_FAIL_THRESHOLD`; still read so that an old `.env` works |
 | `PROXY_RECOVER_THRESHOLD` | `2` | successes in a row before returning to the proxy |
 | `PROXY_SUBSCRIPTION_URL` | empty | subscription with VLESS configs; empty turns it off |
 | `PROXY_SOURCE_INTERVAL` | `21600` | seconds between two reads of the subscription |
