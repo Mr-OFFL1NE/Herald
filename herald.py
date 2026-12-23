@@ -659,6 +659,10 @@ class Config:
         self.proxy_direct_after = _env_int("PROXY_DIRECT_AFTER", 600)
         self.proxy_recover_threshold = max(1, _env_int("PROXY_RECOVER_THRESHOLD", 2))
 
+        # Limits on the ads of all accounts together (see docs/pacing.md); 0 turns one off.
+        self.global_ad_gap = max(0, _env_int("GLOBAL_AD_GAP_SECONDS", 60))
+        self.global_ads_per_hour = max(0, _env_int("GLOBAL_ADS_PER_HOUR", 20))
+
     def check(self, need_telegram: bool = True) -> None:
         missing = []
         if need_telegram:
@@ -977,6 +981,15 @@ CREATE TABLE IF NOT EXISTS photo_history (
     set_at      TEXT NOT NULL
 );
 
+-- Which ads a group got, so that it does not get the same one again soon.
+CREATE TABLE IF NOT EXISTS group_text_history (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id  INTEGER NOT NULL,
+    text_id  INTEGER NOT NULL,
+    sent_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_text_history ON group_text_history(chat_id, id);
+
 -- proxy_url has no user or password: this database is sent to Telegram as a backup.
 CREATE TABLE IF NOT EXISTS account_proxies (
     account_id  INTEGER PRIMARY KEY,
@@ -1079,6 +1092,17 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("groups", "prune_reason", "TEXT"),
     # a kick / mute right after a post is blamed on that post's text
     ("post_log", "kicked", "INTEGER"),
+    # filled by Store.plan_groups
+    ("groups", "ad_wait_h", "REAL"),   # hours between joining and the first ad
+    ("groups", "day_cap", "INTEGER"),  # most ads on the day cap_day
+    ("groups", "cap_day", "TEXT"),
+    # stable device fingerprint and schedule offsets per account
+    ("accounts", "device_model", "TEXT"),
+    ("accounts", "system_version", "TEXT"),
+    ("accounts", "app_version", "TEXT"),
+    ("accounts", "lang_code", "TEXT"),
+    ("accounts", "quiet_shift_min", "INTEGER"),
+    ("accounts", "start_shift_sec", "INTEGER"),
 ]
 
 
@@ -1494,6 +1518,25 @@ class Store:
         rows = await self.q("SELECT * FROM groups WHERE chat_id=?", (chat_id,))
         return rows[0] if rows else None
 
+    async def plan_groups(self) -> None:
+        """Draw what is missing: each group's wait before its first ad (once) and its cap for today."""
+        day, (low, high) = self.local_day(), AD_FIRST_WAIT_HOURS
+        await self.ex(
+            "UPDATE groups SET ad_wait_h=COALESCE(ad_wait_h, ? + abs(random() % 1001) / 1000.0 * ?), "
+            "day_cap=CASE WHEN cap_day IS ? THEN day_cap ELSE 1 + abs(random() % ?) END, cap_day=? "
+            "WHERE ad_wait_h IS NULL OR cap_day IS NOT ?",
+            (low, high - low, day, AD_DAY_CAP_MAX, day, day),
+        )
+
+    async def record_group_text(self, chat_id: int, text_id: int) -> None:
+        await self.ex("INSERT INTO group_text_history(chat_id,text_id,sent_at) VALUES(?,?,?)",
+                      (chat_id, text_id, utcnow()))
+
+    async def recent_group_texts(self, chat_id: int) -> list[int]:
+        """Ads this group got, the latest first, each once."""
+        return [row["text_id"] for row in await self.q(
+            "SELECT text_id FROM group_text_history WHERE chat_id=? GROUP BY text_id ORDER BY MAX(id) DESC", (chat_id,))]
+
     async def posts_today(self, chat_id: int) -> int:
         rows = await self.q(
             "SELECT COUNT(*) c FROM post_log WHERE group_id=? AND ok=1 AND sent_at>=?",
@@ -1885,6 +1928,7 @@ class Store:
             ("DELETE FROM post_log WHERE sent_at<?", ago(14)),
             ("DELETE FROM activity WHERE day<?", local_day(max(self.ACTIVITY_DAYS, judge_after_days))),
             ("DELETE FROM account_events WHERE at<?", ago(7)),
+            ("DELETE FROM group_text_history WHERE sent_at<?", ago(60)),
             # candidate messages that were never reported or rated
             ("DELETE FROM vpn_lead_candidates WHERE created_at<? AND NOT EXISTS (SELECT 1 FROM vpn_lead_feedback f "
              "WHERE f.group_id=vpn_lead_candidates.group_id AND f.msg_id=vpn_lead_candidates.msg_id) AND NOT EXISTS "
@@ -2382,7 +2426,9 @@ class Store:
     async def update_account(self, account_id: int, **fields: Any) -> None:
         allowed = {"label", "phone", "user_id", "username", "name", "enabled",
                    "status", "status_note", "removed_at", "session", "warm_start",
-                   "speed_mode", "speed_pct", "health_level"}
+                   "speed_mode", "speed_pct", "health_level",
+                   "device_model", "system_version", "app_version", "lang_code",
+                   "quiet_shift_min", "start_shift_sec"}
         cols = [k for k in fields if k in allowed]
         if not cols:
             return
@@ -2396,6 +2442,37 @@ class Store:
             "UPDATE accounts SET send_blocked_until=MAX(COALESCE(send_blocked_until,0),?) WHERE id=?",
             (until, account_id),
         )
+
+    async def ensure_account_schedule(self, account_id: int) -> dict[str, int]:
+        """Stable offsets per account: the quiet hours and the first post move a bit."""
+        row = await self.account(account_id)
+        if row is None:
+            return {"quiet_shift_min": 0, "start_shift_sec": 0}
+        quiet, start = row["quiet_shift_min"], row["start_shift_sec"]
+        if quiet is None or start is None:
+            rng = random.SystemRandom()
+            if quiet is None:
+                quiet = rng.randint(-30, 30)
+            if start is None:
+                start = rng.randint(0, 600)
+            await self.ex("UPDATE accounts SET quiet_shift_min=?,start_shift_sec=? WHERE id=?",
+                          (quiet, start, account_id))
+        return {"quiet_shift_min": int(quiet), "start_shift_sec": int(start)}
+
+    async def ensure_fingerprint(self, account_id: int) -> dict[str, str]:
+        """The device this account always presents; made once and kept."""
+        row = await self.account(account_id)
+        if row is None:
+            return {}
+        keys = ("device_model", "system_version", "app_version", "lang_code")
+        if all(row[k] for k in keys):
+            return {k: row[k] for k in keys}
+        fp = new_fingerprint()
+        await self.ex(
+            "UPDATE accounts SET device_model=?,system_version=?,app_version=?,lang_code=? WHERE id=?",
+            (fp["device_model"], fp["system_version"], fp["app_version"], fp["lang_code"], account_id),
+        )
+        return fp
 
     async def ensure_first_account(self, session: str) -> None:
         """The account that ran before multi-account support becomes account 1,
@@ -2768,8 +2845,8 @@ class Settings:
         """How long a confirmed mute has to last before the group is left."""
         return timedelta(days=self.get("mute_exit_days")) or MUTE_EXIT_AGE
 
-    def in_quiet_hours(self) -> bool:
-        h = (datetime.now(timezone.utc) + timedelta(hours=self.cfg.tz_offset)).hour
+    def in_quiet_hours(self, shift_min: int = 0) -> bool:
+        h = (datetime.now(timezone.utc) + timedelta(hours=self.cfg.tz_offset, minutes=shift_min)).hour
         start, end = self.get("quiet_start"), self.get("quiet_end")
         if start == end:
             return False
@@ -2792,7 +2869,8 @@ def full_chat_id(chat: Any) -> int:
     return cid
 
 
-AD_MEMBERSHIP_MIN_AGE = timedelta(hours=12)
+AD_FIRST_WAIT_HOURS = (12, 40)  # a new group gets its first ad after a time in this range
+AD_DAY_CAP_MAX = 3              # each group gets 1 to this many ads a day, drawn every day
 GROUP_REMOVAL_LIMIT = 3  # removals from one group, over all accounts, before we stop joining it
 MUTE_EXIT_AGE = timedelta(days=2)  # default of the mute_exit_days setting
 MUTE_EXIT_REASON = "سکوت تأییدشده برای"  # stored reasons start with this and end with the number of days
@@ -2811,7 +2889,59 @@ def ad_eligible_from(group: Any) -> datetime | None:
     except (TypeError, ValueError):
         return None
     joined = joined if joined.tzinfo else joined.replace(tzinfo=timezone.utc)
-    return joined + AD_MEMBERSHIP_MIN_AGE
+    return joined + timedelta(hours=group["ad_wait_h"] or AD_FIRST_WAIT_HOURS[1])
+
+
+def group_day_limit(group: Any, st: "Settings") -> int:
+    """Ads the group may get today: its own limit from the panel, else today's
+    drawn cap within the general limit."""
+    return group["daily_limit"] or min(st.get("posts_per_group"), group["day_cap"] or 1)
+
+
+class AdLimiter:
+    """Spaces the ads of all accounts together. Answers to people are not counted."""
+
+    def __init__(self, gap: int, per_hour: int) -> None:
+        self.gap, self.per_hour = gap, per_hour
+        self._sent: list[float] = []  # monotonic times of the last hour
+
+    def remaining(self) -> float:
+        """Seconds until the next ad may go out."""
+        now = time.monotonic()
+        self._sent = [at for at in self._sent if at > now - 3600]
+        wait = self._sent[-1] + self.gap - now if self._sent and self.gap else 0
+        if self.per_hour and len(self._sent) >= self.per_hour:
+            wait = max(wait, self._sent[-self.per_hour] + 3600 - now)
+        return max(0.0, wait)
+
+    def take(self) -> float:
+        """Use the next slot if it is free: 0, or the seconds still to wait."""
+        wait = self.remaining()
+        if not wait:
+            self._sent.append(time.monotonic())
+        return wait
+
+
+SPAMBOT = "SpamBot"
+SPAMBOT_EVERY = 6 * 3600
+SPAMBOT_FREE_RE = re.compile(r"no limits are currently applied|free as a bird", re.IGNORECASE)
+SPAMBOT_LIMITED_RE = re.compile(r"\b(?:is|are|been|was) (?:now |currently )?(?:limited|blocked)\b|limited until", re.IGNORECASE)
+SPAMBOT_UNTIL_RE = re.compile(r"until (\d{1,2} [A-Za-z]{3} \d{4}, \d{1,2}:\d{2}) UTC", re.IGNORECASE)
+
+
+def read_spambot(answer: str) -> tuple[str, float | None]:
+    """What @SpamBot said: ("free", None), ("limited", Unix time of the end or
+    None) or ("unknown", None) for wording not known here."""
+    if SPAMBOT_FREE_RE.search(answer):
+        return "free", None
+    if not SPAMBOT_LIMITED_RE.search(answer):
+        return "unknown", None
+    if match := SPAMBOT_UNTIL_RE.search(answer):
+        try:
+            return "limited", datetime.strptime(match[1], "%d %b %Y, %H:%M").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            pass
+    return "limited", None
 
 
 async def pick_group(
@@ -2823,6 +2953,7 @@ async def pick_group(
     instead of clustering. Ties are broken at random so the order is never the
     same twice.
     """
+    await store.plan_groups()
     groups = await store.active_groups(account_id)
     if not groups:
         return None
@@ -2840,7 +2971,7 @@ async def pick_group(
             continue
         if g["muted_until"] and g["muted_until"] > now_iso:
             continue  # restricted for now; tried again when it ends
-        limit = g["daily_limit"] or st.get("posts_per_group")
+        limit = group_day_limit(g, st)
         if today.get(g["chat_id"], 0) >= limit:
             continue
 
@@ -2888,6 +3019,50 @@ def text_sends(t: Any) -> int:
     return (t["times_sent"] or 0) + (t["sent_nolink"] or 0)
 
 
+DEVICE_MODELS = (
+    "Samsung SM-G991B", "Samsung SM-A536B", "Xiaomi 2201116SG", "Xiaomi M2101K6G",
+    "Google Pixel 7", "Google Pixel 6a", "OnePlus CPH2451", "motorola moto g(60)",
+    "HUAWEI ELS-NX9", "OPPO CPH2385", "realme RMX3472", "vivo V2207",
+)
+SYSTEM_VERSIONS = ("SDK 34", "SDK 33", "SDK 32", "SDK 31", "SDK 30", "SDK 29")
+APP_VERSIONS = ("11.12.1 (5432)", "11.11.2 (5310)", "11.10.0 (5204)", "11.9.1 (5152)", "11.8.0 (5071)")
+LANG_CODES = ("fa", "en", "fa-IR")
+
+
+def new_fingerprint() -> dict[str, str]:
+    """A random device description for one account; stored so it never changes."""
+    rng = random.SystemRandom()
+    return {
+        "device_model": rng.choice(DEVICE_MODELS),
+        "system_version": rng.choice(SYSTEM_VERSIONS),
+        "app_version": rng.choice(APP_VERSIONS),
+        "lang_code": rng.choice(LANG_CODES),
+    }
+
+
+def ad_variation_seed(account_id: int, chat_id: int, text_id: int) -> int:
+    """Stable within a day, different for every account, group and text."""
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    digest = hashlib.sha256(f"{account_id}:{chat_id}:{text_id}:{day}".encode()).hexdigest()
+    return int(digest[:12], 16)
+
+
+def vary_ad_body(body: str, seed: int) -> str:
+    """Same ad text with one or two ordinary spaces turned into no-break spaces.
+    Deterministic for a seed so the choice can be tested."""
+    if len(body) < 20:
+        return body
+    rng = random.Random(seed)
+    spots = [i for i, ch in enumerate(body)
+             if ch == " " and (i == 0 or body[i - 1] != "@") and (i + 1 < len(body) and body[i + 1] != "@")]
+    if not spots:
+        return body
+    chars = list(body)
+    for i in rng.sample(spots, min(len(spots), rng.randint(1, 2))):
+        chars[i] = "\u00a0"
+    return "".join(chars)
+
+
 def ad_body(t: Any) -> str | None:
     """What groups get for this ad. An old ad may have a link in its text and a
     second version without one; that version is sent. None: nothing can be sent."""
@@ -2898,12 +3073,17 @@ def deleted_share(rate: float | None, checked: int) -> str:
     return "پاک‌شدن بررسی نشده" if rate is None else f"{fa(rate, 1)}٪ پاک‌شده از {fa(checked)} بررسی‌شده"
 
 
-async def pick_text(store: Store) -> sqlite3.Row | None:
+async def pick_text(store: Store, chat_id: int | None = None) -> sqlite3.Row | None:
     """Least-used text wins, with randomness so the rotation is not a cycle.
+    The half of the texts that the group chat_id got last is left out.
     An old text without any version free of links is never sent."""
     texts = [t for t in await store.texts() if ad_body(t)]
     if not texts:
         return None
+    if chat_id is not None:
+        ids = {t["id"] for t in texts}
+        recent = [i for i in await store.recent_group_texts(chat_id) if i in ids][:len(texts) // 2]
+        texts = [t for t in texts if t["id"] not in recent]
     fewest = min(text_sends(t) for t in texts)
     return random.choice([t for t in texts if text_sends(t) <= fewest + 1])
 
@@ -3258,6 +3438,7 @@ class Poster:
         self.online = False
         self.api_sensitive = False
         self.memory = MemoryGuard(cfg.memory_limit_mb)  # Accounts shares one between all accounts
+        self.ad_limiter = AdLimiter(cfg.global_ad_gap, cfg.global_ads_per_hour)  # shared like memory
         self.full = False            # Telegram said: too many groups
         self.join_blocked_until = 0.0  # monotonic time; set by a join flood wait
         self.notify: Any = None  # set by the control bot
@@ -3281,6 +3462,32 @@ class Poster:
         self._watched: set[int] = set()
         self._cooperation_only: set[int] = set()
         self._cooperation_join_pending = False
+        self.quiet_shift_min = 0   # minutes the quiet hours move for this account
+        self.start_shift_sec = 0   # seconds before this account's first post
+        self.typing_sleep: Any = None  # tests replace asyncio.sleep here
+        self.TYPING_CHARS_PER_SECOND = 18.0
+        self.TYPING_MAX_DELAY = 15.0
+
+    def in_quiet_hours(self) -> bool:
+        if self.quiet_shift_min:
+            return self.st.in_quiet_hours(shift_min=self.quiet_shift_min)
+        return self.st.in_quiet_hours()
+
+    def typing_delay(self, text: str) -> float:
+        """How long the account pretends to type before sending this text."""
+        return min(self.TYPING_MAX_DELAY, max(0.4, len(text or "") / self.TYPING_CHARS_PER_SECOND))
+
+    async def _simulate_typing(self, chat_id: Any, text: str) -> None:
+        """Show "typing" and wait roughly as long as a person would."""
+        send_typing = getattr(self.client, "send_typing", None)
+        if not callable(send_typing):
+            return
+        try:
+            await send_typing(chat_id)
+        except Exception:  # noqa: BLE001
+            log.debug("send_typing failed", exc_info=True)
+        sleep = self.typing_sleep or asyncio.sleep
+        await sleep(self.typing_delay(text))
 
     async def _event(self, kind: str, chat_id: int | None = None,
                      restriction_until: datetime | None = None) -> None:
@@ -3852,6 +4059,7 @@ class Poster:
             if AD_LINK_RE.search(body):
                 return
             with self.sending():
+                await self._simulate_typing(chat_id, body)
                 await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False, parse_mode=None)
             await self.store.log_reply(chat_id, msg_id, actor_id=0, actor_name="🤖 جواب خودکار", mode="g",
                                        template_id=None, body=body, ok=True)
@@ -3907,6 +4115,8 @@ class Poster:
 
     async def group_send_guard(self, chat_id: int, *, cooperation: bool = False,
                                advertisement: bool = False) -> str:
+        if advertisement:
+            await self.store.plan_groups()
         group = await self.store.group(chat_id)
         if (group is None or group["account_id"] != self.account_id or not group["enabled"]
                 or group["blocked"] or group["left_at"]):
@@ -3918,7 +4128,8 @@ class Poster:
         if advertisement:
             eligible_from = ad_eligible_from(group)
             if eligible_from is None or eligible_from > datetime.now(timezone.utc):
-                return "ارسال تبلیغ پس از گذشت ۱۲ ساعت از عضویت در گروه ممکن است."
+                hours = fa(math.ceil(group["ad_wait_h"] or AD_FIRST_WAIT_HOURS[1]))
+                return f"ارسال تبلیغ پس از گذشت {hours} ساعت از عضویت در این گروه ممکن است."
         return self.advertise_guard() if advertisement else self.reply_guard()
 
     async def post_once(self, group: sqlite3.Row, text: sqlite3.Row) -> tuple[bool, str]:
@@ -3942,7 +4153,7 @@ class Poster:
         if error := await self.group_send_guard(chat_id, advertisement=True):
             return False, error
         group = await self.store.group(chat_id) or group
-        limit = group["daily_limit"] or self.st.get("posts_per_group")
+        limit = group_day_limit(group, self.st)
         if await self.store.posts_today(chat_id) >= limit:
             return False, "سقف ارسال امروز این گروه پر شده."
         if await self.ad_daily_limit_reached():
@@ -3952,6 +4163,9 @@ class Poster:
         body = ad_body(text)
         if body is None:
             return False, "این متن خالی است یا لینک یا آیدی @ دارد. از «📝 متن‌ها» ویرایشش کن."
+        send_body = vary_ad_body(body, ad_variation_seed(self.account_id, chat_id, text["id"]))
+        if wait := self.ad_limiter.take():
+            return False, f"⏳ سقف سرعت همهٔ اکانت‌ها؛ {fa(math.ceil(wait))} ثانیه دیگر دوباره امتحان کن."
         pct = self.st.get("voice_pct")
         voice = pick_voice() if pct and not group["no_voice"] and random.randint(1, 100) <= pct else None
         sent_text = False
@@ -3968,9 +4182,11 @@ class Poster:
                     # only voice is closed here: remember it and send the text instead
                     await self.store.set_group_fields(chat_id, no_voice=1)
             if sent is None:
+                await self._bio_before_ad(text)
                 if error := await self.group_send_guard(chat_id, advertisement=True):
                     return False, error
-                sent = await self.client.send_message(chat_id, body, link_preview=False, parse_mode=None)
+                await self._simulate_typing(chat_id, send_body)
+                sent = await self.client.send_message(chat_id, send_body, link_preview=False, parse_mode=None)
                 sent_text = True
             msg_id = getattr(sent, "id", None)
             await self.store.log_post(
@@ -3993,14 +4209,22 @@ class Poster:
             await self.store.log_post(chat_id, text["id"], False, str(e)[:200], with_link=False)
             return False, str(e)[:80]
 
-        if sent_text and self.st.get("ad_bio") and text["bio_username"] and not self.advertise_guard():
-            try:
-                await self._set_ad_bio("@" + text["bio_username"])
-            except Exception as e:
-                log.warning("ad %s sent but its bio update failed", text["id"], exc_info=True)
-                await self._account_send_error(e)
-                await self._say(f"⚠️ تبلیغ #{text['id']} ارسال شد، ولی تغییر بایو انجام نشد.")
+        if sent_text:
+            await self.store.record_group_text(chat_id, text["id"])
         return True, ""
+
+    async def _bio_before_ad(self, text: sqlite3.Row) -> None:
+        """Show the ad's username in the bio. A failure here does not stop the ad,
+        unless Telegram says that the account itself is limited."""
+        if not self.st.get("ad_bio") or not text["bio_username"] or self.advertise_guard():
+            return
+        try:
+            await self._set_ad_bio("@" + text["bio_username"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("bio update before ad %s failed", text["id"], exc_info=True)
+            if not isinstance(e, FloodWaitError):  # that one is about the profile only
+                await self._account_send_error(e)
+            await self._say(f"⚠️ تغییر بایو برای تبلیغ #{text['id']} انجام نشد.")
 
     async def _set_ad_bio(self, about: str) -> None:
         if self._ad_bio_about is None:
@@ -4190,7 +4414,7 @@ class Poster:
                 if self.paused or self.memory.level != "ok":
                     await asyncio.sleep(60)
                     continue
-                if self.st.in_quiet_hours():
+                if self.in_quiet_hours():
                     await asyncio.sleep(600)
                     continue
                 if self.proxy_block:
@@ -4199,7 +4423,7 @@ class Poster:
                 now = time.monotonic()
                 wait = max(
                     self.limited_until - now, self._next_post_at - now, self.rest_until - time.time(),
-                    await self.ad_gap_remaining(),
+                    await self.ad_gap_remaining(), self.ad_limiter.remaining(),
                 )
                 if wait > 0:
                     await asyncio.sleep(min(wait, 600))
@@ -4209,13 +4433,13 @@ class Poster:
                     await asyncio.sleep(60)
                     continue
 
-                text = await pick_text(self.store)
-                if text is None:
-                    await asyncio.sleep(300)
-                    continue
                 group = await pick_group(self.store, self.cfg, self.st, self.account_id)
                 if group is None:
                     await asyncio.sleep(600)
+                    continue
+                text = await pick_text(self.store, group["chat_id"])
+                if text is None:
+                    await asyncio.sleep(300)
                     continue
                 await self.post_once(group, text)
 
@@ -4767,6 +4991,7 @@ class LoginFlow:
     qr_message_id: int | None = None
     qr_needs_password: bool = False
     proxy: ProxyEntry | None = None  # reserved until the login ends
+    fingerprint: dict[str, str] | None = None  # device shown during this login
 
     @property
     def email_purpose(self) -> Any:
@@ -4816,17 +5041,21 @@ class Accounts:
         self.logins: dict[int, LoginFlow] = {}  # admin user id -> login in progress
         self.client_factory = client_factory
         self.memory = MemoryGuard(cfg.memory_limit_mb)
+        self.ad_limiter = AdLimiter(cfg.global_ad_gap, cfg.global_ads_per_hour)
         self._photo_changes: set[int] = set()
         self._proxy_reserved: set[str] = set()  # being tried; not in the database yet
         self._proxy_checks: dict[int, asyncio.Lock] = {}
         self._pool_problem = ""
 
-    def _account_client(self, session: str, pair: tuple[int, str] | None = None, proxy: ProxyEntry | None = None):
+    def _account_client(self, session: str, pair: tuple[int, str] | None = None, proxy: ProxyEntry | None = None,
+                        fingerprint: dict[str, str] | None = None):
         if self.client_factory is not None:
             return self.client_factory(session)
+        fp = {key: value for key, value in (fingerprint or {}).items()
+              if key in ("device_model", "system_version", "app_version", "lang_code") and value}
         return TelegramClient(
             session, *(pair if pair is not None else account_api(self.cfg, session)), entity_cache_limit=80,
-            sequential_updates=True, flood_sleep_threshold=0, proxy=proxy.telethon() if proxy else None,
+            sequential_updates=True, flood_sleep_threshold=0, proxy=proxy.telethon() if proxy else None, **fp,
         )
 
     # -- pause ------------------------------------------------------------
@@ -4916,11 +5145,18 @@ class Accounts:
                     proxy = await self._saved_proxy(account_id) if client is None else None
                     if self._shutting_down or account_id in self._stopping:  # choosing a proxy takes a while
                         return False
-                client = client or self._account_client(row["session"], pair, proxy)
+                fingerprint = await self.store.ensure_fingerprint(account_id) if client is None else None
+                client = client or self._account_client(row["session"], pair, proxy, fingerprint)
                 poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
+                schedule = await self.store.ensure_account_schedule(account_id)
+                poster.quiet_shift_min = schedule["quiet_shift_min"]
+                poster.start_shift_sec = schedule["start_shift_sec"]
+                if poster.start_shift_sec and not poster._next_post_at:
+                    poster._next_post_at = time.monotonic() + poster.start_shift_sec
                 poster.proxy_key = proxy.key if proxy else ""
                 poster.proxy_block = await self._proxy_block(poster)
                 poster.memory = self.memory
+                poster.ad_limiter = self.ad_limiter
                 poster.api_sensitive = api_change or _api_file(row["session"]).exists()
                 self.posters[account_id] = poster
                 if api_change:
@@ -5621,10 +5857,11 @@ class Accounts:
         for row in await self.store.accounts():
             if row["phone"] and re.sub(r"\D", "", row["phone"]) == digits:
                 raise LoginError(f"این شماره قبلاً به‌عنوان «{row['label']}» اضافه شده.")
+        fingerprint = new_fingerprint()
         session = self._new_session()
         proxy = await self._reserve_proxy() if self.cfg.proxy_enabled else None
         try:
-            client = self._account_client(session, proxy=proxy)
+            client = self._account_client(session, proxy=proxy, fingerprint=fingerprint)
             try:
                 await client.connect()
             except (Exception, asyncio.CancelledError):
@@ -5633,7 +5870,7 @@ class Accounts:
         except BaseException:
             self._unreserve(proxy)
             raise
-        flow = self.logins[admin_id] = LoginFlow(client, "+" + digits, session, proxy=proxy)
+        flow = self.logins[admin_id] = LoginFlow(client, "+" + digits, session, proxy=proxy, fingerprint=fingerprint)
         return flow
 
     async def login_start(self, admin_id: int, phone: str) -> Any:
@@ -5756,7 +5993,8 @@ class Accounts:
                 # a second session of an account we already run: drop it
                 await self._reject_new_session(flow)
                 raise LoginError(f"این اکانت قبلاً به‌عنوان «{row['label']}» اضافه شده.")
-        account_id = await self.store.add_account(flow.session, phone=flow.phone, user_id=me.id)
+        account_id = await self.store.add_account(flow.session, phone=flow.phone, user_id=me.id,
+                                                  **(flow.fingerprint or {}))
         if flow.proxy is not None:
             await self.store.assign_account_proxy(account_id, flow.proxy.key)
         row = await self.store.account(account_id)
@@ -5876,6 +6114,66 @@ class Accounts:
             except Exception:
                 log.exception("photo loop error")
             await asyncio.sleep(random.uniform(*self.PHOTO_ROUND))
+
+    # -- @SpamBot: does Telegram limit the account? --------------------------
+
+    SPAMBOT_ROUND = 600  # seconds between two rounds; each asks for one account at most
+    SPAMBOT_TIMEOUT = 60
+
+    async def spambot_info(self, account_id: int) -> dict[str, Any]:
+        """The last check: at, state (free, limited, unknown, error), until."""
+        return json.loads(await self.store.get(f"spambot:{account_id}") or "{}")
+
+    async def check_spambot(self, account_id: int) -> str:
+        """Ask @SpamBot about one account; a limited account stops sending."""
+        poster = self.posters[account_id]
+        state, until = "error", None
+        try:
+            with poster.sending():  # a proxy change waits for it
+                async with asyncio.timeout(self.SPAMBOT_TIMEOUT):
+                    async with poster.client.conversation(SPAMBOT, timeout=self.SPAMBOT_TIMEOUT) as chat:
+                        await chat.send_message("/start")
+                        answer = await chat.get_response()
+            state, until = read_spambot(answer.raw_text or "")
+        except Exception as error:
+            log.warning("SpamBot check of account %s failed (%s)", account_id, type(error).__name__)
+            await poster._account_send_error(error)
+        before = (await self.spambot_info(account_id)).get("state")
+        await self.store.set(f"spambot:{account_id}", json.dumps({"at": time.time(), "state": state, "until": until}))
+        if state == "limited":
+            seconds = max(60.0, until - time.time()) if until else Poster.LIMIT_PAUSE
+            log.warning("SpamBot: account %s is limited", account_id)
+            poster.limited_until = max(poster.limited_until, time.monotonic() + seconds)
+            await self.store.hold_account_sends(account_id, time.time() + seconds)
+            if before != "limited":
+                await poster._event("peerflood")
+                await poster._say("⛔️ @SpamBot می‌گوید این اکانت محدود است. ارسالش تا پایان محدودیت متوقف شد.")
+        elif state == "free" and before == "limited":
+            await poster._say("✅ @SpamBot می‌گوید این اکانت دیگر محدود نیست.")
+        elif state == "unknown" and before != "unknown":
+            await poster._say("❔ جواب @SpamBot شناخته نشد. وضعیت این اکانت را خودت در @SpamBot ببین.")
+        return state
+
+    async def spambot_round(self) -> None:
+        """Check the account whose last check is the oldest, if it is due."""
+        if self.memory.level != "ok":
+            return
+        due = []
+        for account_id, poster in self.posters.items():
+            if poster.online and poster.enabled and not poster.switching:
+                at = (await self.spambot_info(account_id)).get("at", 0)
+                if at + SPAMBOT_EVERY <= time.time():
+                    due.append((at, account_id))
+        if due:
+            await self.check_spambot(min(due)[1])
+
+    async def spambot_loop(self) -> None:
+        while True:
+            try:
+                await self.spambot_round()
+            except Exception:
+                log.exception("SpamBot loop error")
+            await asyncio.sleep(self.SPAMBOT_ROUND)
 
     # -- joining: one queue, spread over the accounts -----------------------
 
@@ -6134,6 +6432,7 @@ class Accounts:
                 if error := poster.reply_guard():
                     return None, error, False
                 with poster.sending():
+                    await poster._simulate_typing(peer, text)
                     sent = await client.send_message(peer, text, link_preview=False, **format_args)
                 # if they answer, the conversation shows up in the DM bridge
                 await self.store.touch_dm(lead["sender_id"], lead["sender_username"], lead["sender_name"])
@@ -6142,6 +6441,7 @@ class Accounts:
                 if error := await poster.group_send_guard(gid):
                     return None, error, await self._group_mute_confirmed(poster.account_id, gid)
                 with poster.sending():
+                    await poster._simulate_typing(gid, text)
                     sent = await client.send_message(gid, text, reply_to=lead["msg_id"], link_preview=False, **format_args)
             return sent, "", False
         except Exception as e:  # noqa: BLE001
@@ -8911,6 +9211,7 @@ class Control:
             await m.answer("متنی برای ارسال نیست.")
             return
         group = await pick_group(self.store, self.cfg, self.st)
+        text = group and await pick_text(self.store, group["chat_id"]) or text
         poster = self.mgr.poster(group["account_id"]) if group else None
         if group is None or poster is None:
             await m.answer("الان هیچ گروهی واجد شرایط نیست (سقف روزانه یا فاصله زمانی).")
@@ -9328,8 +9629,8 @@ class Panel:
         "gap_min": "کمترین فاصله بین دو ارسال پشت سر هم در هر اکانت (هر اکانت جدا ارسال می‌کند).",
         "gap_max": "بیشترین فاصله بین دو ارسال. هر بار یک عدد تصادفی بین کمینه و بیشینه انتخاب می‌شود.",
         "ad_gap_floor": "وقتی روشن باشد، بین دو تبلیغ موفق هر اکانت حداقل ۱۰ دقیقه فاصله است. ارسال دستی /now هم این فاصله را رعایت می‌کند.",
-        "ad_bio": "بعد از ارسال موفق متن، آی‌دی ثبت‌شده برای همان تبلیغ جای بایوی اکانت فرستنده را می‌گیرد.",
-        "posts_per_group": "سقف پیش‌فرض ارسال در هر گروه در روز. هر گروه می‌تواند سقف جداگانه داشته باشد.",
+        "ad_bio": "قبل از ارسال متن، آی‌دی ثبت‌شده برای همان تبلیغ جای بایوی اکانت فرستنده را می‌گیرد. خطای بایو جلوی ارسال را نمی‌گیرد.",
+        "posts_per_group": "هر گروه هر روز سقفی تصادفی بین ۱ تا ۳ می‌گیرد که از این عدد بیشتر نمی‌شود. سقف جداگانهٔ هر گروه جای آن را می‌گیرد.",
         "posts_per_account": "حداکثر تبلیغ موفق هر اکانت در مجموع گروه‌ها، از نیمه‌شب به وقت تنظیم‌شدهٔ ربات.",
         "peak_boost": "در ساعات پیک (۲۲ تا ۲) فاصله ارسال‌ها به همین نسبت کوتاه‌تر می‌شود.",
         "quiet_start": "از این ساعت به بعد هیچ تبلیغی ارسال نمی‌شود.",
@@ -10065,12 +10366,12 @@ class Panel:
     # -- groups ---------------------------------------------------------
 
     async def v_groups(self, page: int, header: str = "") -> View:
+        await self.store.plan_groups()
         rows = await self.store.all_groups()
         live = [r for r in rows if r["left_at"] is None]
         gone = len(rows) - len(live)
         pruning = sum(1 for r in live if r["prune_at"])
         today = await self.store.posts_today_all()
-        default = self.st.get("posts_per_group")
         per = self.GROUPS_PER_PAGE
         pages = max(1, -(-len(live) // per))
         page = max(0, min(page, pages - 1))
@@ -10091,7 +10392,7 @@ class Panel:
             lines.append("<i>عدد داخل [ ] = شماره اکانتِ صاحب گروه</i>")
         buttons = []
         for g in live[page * per:(page + 1) * per]:
-            limit = g["daily_limit"] or default
+            limit = group_day_limit(g, self.st)
             done = today.get(g["chat_id"], 0)
             dot = "🔴" if done >= limit else "🟢"
             tag = f"[{fa(g['account_id'] or 1)}] " if multi else ""
@@ -10127,13 +10428,13 @@ class Panel:
         return View("\n".join(lines), kb)
 
     async def v_group(self, chat_id: int, page: int) -> View | None:
+        await self.store.plan_groups()
         g = await self.store.group(chat_id)
         if g is None:
             return None
         live = g["left_at"] is None
-        default = self.st.get("posts_per_group")
         custom = g["daily_limit"] is not None
-        limit = g["daily_limit"] or default
+        limit = group_day_limit(g, self.st)
         per_day = (await self.store.group_activity()).get(chat_id)
         today = await self.store.posts_today(chat_id)
         watched = await self.store.is_vpn_approved(chat_id)
@@ -10146,7 +10447,7 @@ class Panel:
             f"🤖 اکانت: <b>{_esc(owner['label'] if owner else '?')}</b>",
             f"👤 اعضا: <b>{fa(g['members'] or 0)}</b>",
             "💬 پیام روزانه: " + (f"<b>~{fa(per_day)}</b>" if per_day is not None else "<i>هنوز داده‌ای نیست</i>"),
-            f"📤 ارسال امروز: <b>{fa(today)}</b> از {fa(limit)}" + ("" if custom else " <i>(پیش‌فرض)</i>"),
+            f"📤 ارسال امروز: <b>{fa(today)}</b> از {fa(limit)}" + ("" if custom else " <i>(سقف امروز)</i>"),
             f"📈 کل ارسال‌ها: {fa(g['posts_total'] or 0)}",
             f"🕐 آخرین ارسال: {ago(g['last_post_at'])}",
             f"🔎 پایش سرنخ: {'روشن' if watched else 'خاموش'}",
@@ -10177,7 +10478,7 @@ class Panel:
                 _b("➕", f"h:glim:{chat_id}:{page}:1"),
             ])
             if custom:
-                rows.append([_b(f"↺ برگرد به پیش‌فرض ({fa(default)})", f"h:glim:{chat_id}:{page}:0")])
+                rows.append([_b("↺ برگرد به سقف تصادفی روزانه", f"h:glim:{chat_id}:{page}:0")])
             rows.append([_b(f"🔎 پایش سرنخ: {'روشن ✅' if watched else 'خاموش'}",
                             f"h:gvpn:{chat_id}:{page}")])
             rows.append([_b("📌 نگه‌داشته شده ✅" if g["keep"] else ("✋ خارج نشو، نگه‌دار" if g["prune_at"] else "📌 نگه‌دار"),
@@ -10203,7 +10504,7 @@ class Panel:
             await self.store.set_group_limit(chat_id, None)
             toast = "سقف به پیش‌فرض برگشت"
         else:
-            current = g["daily_limit"] or self.st.get("posts_per_group")
+            current = group_day_limit(g, self.st)
             new = max(lo, min(hi, current + delta))
             if new == current:
                 return View(toast=f"سقف باید بین {fa(lo)} و {fa(hi)} باشد")
@@ -11598,6 +11899,12 @@ class Panel:
             f"👥 گروه‌ها: <b>{fa(o.get('groups', 0))}</b> از {fa(self.cfg.max_groups)}",
             f"📤 تبلیغ امروز: <b>{fa(o.get('posts', 0))}</b> از {self.fmt('posts_per_account')}",
         ]
+        spam = await self.mgr.spambot_info(account_id)
+        if spam:
+            said = {"free": "✅ بدون محدودیت", "limited": "⛔️ محدود", "error": "⚠️ بررسی انجام نشد"}.get(
+                spam["state"], "❔ جواب ناشناخته")
+            at = datetime.fromtimestamp(spam["at"], timezone.utc).isoformat(timespec="seconds")
+            lines.append(f"🤖 @SpamBot: <b>{said}</b> · {ago(at)}")
         if row["rest_until"] > time.time():
             ends_at = datetime.fromtimestamp(row["rest_until"], timezone.utc).isoformat(timespec="seconds")
             lines.append(f"😴 استراحت تا {_until(ends_at)} — به آستانهٔ محدودیت در گروه‌ها رسیده.")
@@ -12356,6 +12663,7 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
             after_boot(mgr.speed_loop),
             after_boot(mgr.proxy_loop),
             after_boot(mgr.photo_loop),
+            after_boot(mgr.spambot_loop),
             after_boot(control.report_loop),
         )
     ]

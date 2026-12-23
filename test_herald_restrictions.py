@@ -185,6 +185,8 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.send_message.await_count, 1)
 
     async def test_bio_follows_each_successfully_sent_text_and_can_be_disabled(self):
+        self.poster.ad_limiter = herald.AdLimiter(0, 0)
+        await self.store.set_group_limit(self.chat_id, 3)
         await self.settings.set("ad_gap_floor", 0)
         await self.settings.set("ad_bio", 1)
         second_id = await self.store.add_text("Second ad")
@@ -236,6 +238,7 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_daily_limit_still_applies_when_minimum_gap_is_disabled(self):
         await self.settings.set("ad_gap_floor", 0)
+        self.poster.ad_limiter = herald.AdLimiter(0, 0)
         await self.store.set_group_limit(self.chat_id, 3)
         for _ in range(3):
             self.assertTrue((await self.poster.post_once(self.stale_group, self.text))[0])

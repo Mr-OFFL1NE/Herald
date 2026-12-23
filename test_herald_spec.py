@@ -330,7 +330,12 @@ class PlainAdTests(SpecCase):
     async def test_ad_is_sent_as_written(self):
         text = await self.ad("قیمت *ویژه* برای _امروز_")
         self.assertEqual(await self.poster.post_once(await self.group(), text), (True, ""))
-        self.client.send_message.assert_awaited_once_with(GROUP, text["body"], link_preview=False, parse_mode=None)
+        sent = self.client.send_message.await_args
+        self.assertEqual(sent.args[0], GROUP)
+        # only ordinary spaces may turn into no-break spaces (seeded variation)
+        self.assertEqual(sent.args[1].replace("\u00a0", " "), text["body"])
+        self.assertEqual(sent.kwargs, {"link_preview": False, "parse_mode": None})
+        self.client.send_typing.assert_awaited_once_with(GROUP)
         row, = await self.store.q("SELECT ok, with_link FROM post_log")
         self.assertEqual((row["ok"], row["with_link"]), (1, 0))
 
@@ -362,6 +367,8 @@ class PlainAdTests(SpecCase):
 
     async def test_old_ad_with_two_versions_is_sent_without_the_link(self):
         await self.st.set("ad_gap_floor", 0)
+        self.poster.ad_limiter = h.AdLimiter(0, 0)
+        await self.store.set_group_limit(GROUP, 20)
         for linked in self.LINKED:
             with self.subTest(linked):
                 text = await self.two_versions(linked, "پیوی پیام بدید")
@@ -526,7 +533,8 @@ class MemoryPressureTests(SpecCase):
                 self.assertIsNone(await self.mgr.send_reply(self.lead, "سلام", mode))
         self.mgr.memory.level = "ok"
         self.client.send_message.reset_mock()
-        await run_loop(self.poster.posting_loop(), 1)
+        # one nap is the typing pause before the message, the next is the loop waiting
+        await run_loop(self.poster.posting_loop(), 2)
         self.client.send_message.assert_awaited_once()
 
     async def test_panel_and_manual_messages_stay_open(self):
@@ -735,7 +743,7 @@ class SmallFixTests(SpecCase):
                     (h, "free_memory", Mock()), (h.gc, "freeze", Mock()), (h, "memory_loop", done),
                     (h, "maintenance_loop", done), (h, "_watch_control_bot", done), (self.mgr, "start_all", done),
                     (self.mgr, "retry_pending_leads_loop", done), (self.mgr, "join_loop", done),
-                    (self.mgr, "source_scan_loop", done), (self.mgr, "speed_loop", done), (self.mgr, "proxy_loop", done), (self.mgr, "photo_loop", done),
+                    (self.mgr, "source_scan_loop", done), (self.mgr, "speed_loop", done), (self.mgr, "proxy_loop", done), (self.mgr, "photo_loop", done), (self.mgr, "spambot_loop", done),
                     (h.Control, "ai_review_loop", done), (h.Control, "report_loop", done),
                 ):
                     stack.enter_context(patch.object(owner, name, value))
