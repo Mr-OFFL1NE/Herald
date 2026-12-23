@@ -7584,17 +7584,39 @@ class Control:
             await message.reply("این پیش‌نویس دیگه قابل ارسال نیست.")
             return
         self._manual_ai_prompts.pop(prompt, None)
-        key = f"{review_id}:{message.message_id}"
-        buttons = [[_b("✅ ارسال و یادگیری لحن", f"ar:sendtone:{key}")]]
-        notice = "لحن این متن برای جواب‌های بعدی به کار می‌ره."
-        if self.reusable_ai_example(body):
-            buttons.append([_b("📌 ارسال و ذخیره عین متن", f"ar:sendexact:{key}")])
-            notice += " فقط اگه متن عمومیه و اطلاعات شخصی نداره، عین متن رو ذخیره کن."
-        buttons.append([_b("↩️ برگشت به پیشنهاد مدل", f"ar:manualback:{key}")])
-        await self.bot.edit_message_text(
-            f"{self.ai_review_header(row)}\n\n<b>جواب تو</b>\n<blockquote>{_esc(body)}</blockquote>\n{_esc(notice)}",
-            self.cfg.control_chat_id, row["admin_msg_id"], parse_mode=ParseMode.HTML, reply_markup=_kb(*buttons),
+        row = dict(row, manual_body=body, manual_by=reviewer, manual_input_id=message.message_id)
+        alerts: list[str] = []
+
+        async def answer(text: str | None, alert: bool) -> None:
+            if alert and text:
+                alerts.append(text)
+
+        card = CallbackQuery("", message.from_user, Message(self.bot, row["admin_msg_id"], message.chat), answer=answer)
+        status = None
+        if self.ai_review_enabled():
+            status = await self.approve_ai_review(card, row, manual="tone")
+        else:
+            alerts.append("ساخت خودکار پیش‌نویس خاموشه؛ جوابت ارسال نشد.")
+        for text in (*alerts, *([status] if status else [])):
+            await message.reply(text)
+        # Not sent: keep the text on the card, so the admin can retry without typing it again.
+        waiting = await self.store.q(
+            "SELECT 1 FROM ai_reply_reviews WHERE id=? AND state='ready' AND manual_input_id=?",
+            (review_id, message.message_id),
         )
+        if waiting:
+            await self.show_ai_review_result(
+                card, dict(row, draft=body), "⚠️ جواب تو هنوز ارسال نشده. می‌تونی دوباره تلاش کنی.",
+                self.manual_ai_retry_buttons(row), answer=False,
+            )
+
+    def manual_ai_retry_buttons(self, row: Any) -> list:
+        key = f"{row['id']}:{row['manual_input_id']}"
+        buttons = [[_b("🔄 تلاش دوباره", f"ar:sendtone:{key}")]]
+        if self.reusable_ai_example(row["manual_body"]):
+            buttons.append([_b("📌 ارسال و ذخیره عین متن", f"ar:sendexact:{key}")])
+        buttons.append([_b("↩️ برگشت به پیشنهاد مدل", f"ar:manualback:{key}")])
+        return buttons
 
     async def on_ai_review(self, cq: CallbackQuery) -> None:
         if not self._admin_pm(cq.message.chat, cq.from_user) or cq.message.chat.id != self.cfg.control_chat_id:
@@ -7618,7 +7640,8 @@ class Control:
                                        if entry[2] > now and entry[0] != review_id}
             await cq.answer("جوابت رو بنویس.")
             prompt = await self.bot.send_message(
-                self.cfg.control_chat_id, "برای این پیش‌نویس، جواب خودت رو روی همین پیام ریپلای کن.",
+                self.cfg.control_chat_id,
+                "برای این پیش‌نویس، جواب خودت رو روی همین پیام ریپلای کن. به‌محض دریافت، برای مشتری ارسال می‌شه.",
                 reply_to=row["admin_msg_id"],
             )
             self._manual_ai_prompts[prompt.message_id] = (review_id, cq.from_user.id, now + 600)
@@ -7650,6 +7673,15 @@ class Control:
                 await cq.answer("این متن برای بازپخش مناسب نیست. می‌تونی یادگیری لحن رو انتخاب کنی.", show_alert=True)
                 return
             await self.approve_ai_review(cq, row, manual="exact" if action == "sendexact" else "tone")
+        elif action == "saveexact" and row["state"] == "sent" and row["feedback"] == "manual":
+            if not self.reusable_ai_example(row["sent_body"] or ""):
+                await cq.answer("این متن برای بازپخش مناسب نیست.", show_alert=True)
+                return
+            await self.store.ex("UPDATE ai_reply_examples SET mode='exact' WHERE review_id=?", (review_id,))
+            await cq.answer("عین متن ذخیره شد.")
+            await self.show_ai_review_result(
+                cq, dict(row, draft=row["sent_body"]), "✅ جواب تو ارسال شده و عین متن هم ذخیره شد.", answer=False,
+            )
         elif action == "reason" and len(args) == 2 and args[1] in AI_FEEDBACK_REASONS and row["state"] == "rejected":
             await self.store.ex("UPDATE ai_reply_reviews SET feedback=?,reviewed_at=? WHERE id=? AND state='rejected'",
                                 (args[1], utcnow(), review_id))
@@ -7669,7 +7701,9 @@ class Control:
         else:
             await cq.answer("این پیشنهاد قبلاً بررسی شده، قدیمی است یا ساخت خودکار خاموش است.", show_alert=True)
 
-    async def approve_ai_review(self, cq: CallbackQuery, row: Any, manual: str = "", *, private: bool = False) -> None:
+    async def approve_ai_review(self, cq: CallbackQuery, row: Any, manual: str = "", *, private: bool = False) -> str | None:
+        """Send one approved reply. Returns the final status shown on the card,
+        or None when the draft was not closed and the reason was already reported."""
         sent_body = row["manual_body"] if manual else row["draft"]
         if not manual and (LeadAI.has_model_commentary(sent_body or "") or (
             row["scope"] == "cooperation" and sent_body not in cooperation_replies(row["incoming"])
@@ -7756,7 +7790,10 @@ class Control:
         # Nothing went out: private is closed and the group is not open to us either.
         both_closed = error == PRIVATE_REPLY_PERMISSION_REQUIRED or (
             mode == "p" and error in (GROUP_STOPPED, GROUP_COOPERATION_ONLY, GROUP_WRITE_CLOSED))
-        if error == ACCOUNT_REPLY_PAUSED or both_closed:
+        # A manual answer that was refused stays open for another try. A cooperation group
+        # has its own rule above: it reopens only while that group is still monitored.
+        retryable = bool(manual and error and not uncertain and not (row["scope"] == "cooperation" and mode == "g"))
+        if error == ACCOUNT_REPLY_PAUSED or both_closed or retryable:
             reopened = await self.store.ex(
                 "UPDATE ai_reply_reviews SET state='ready',reviewer_id=NULL WHERE id=? AND state='sending'", (row["id"],),
             )
@@ -7776,7 +7813,13 @@ class Control:
                 status = "✅ ارسال در گروه محدود بود؛ پاسخ تأییدشده در پیوی فرستنده ارسال شد."
         elif mode == "p":
             status = "✅ پیوی این کاربر بسته بود؛ پاسخ تأییدشده در گروه ارسال شد."
-        await self.show_ai_review_result(cq, dict(row, draft=sent_body), f"⚠️ {error}" if error else status, answer=False)
+        status = f"⚠️ {error}" if error else status
+        buttons, hint = [], ""
+        if manual == "tone" and not error and self.reusable_ai_example(sent_body):
+            buttons.append([_b("📌 ذخیره عین متن برای آموزش", f"ar:saveexact:{row['id']}")])
+            hint = "\nفقط اگه متن عمومیه و اطلاعات شخصی نداره، عین متن رو ذخیره کن."
+        await self.show_ai_review_result(cq, dict(row, draft=sent_body), status + hint, buttons, answer=False)
+        return status
 
     async def show_ai_review_result(self, cq: CallbackQuery, row: Any, status: str,
                                     buttons: list | None = None, *, answer: bool = True) -> None:
