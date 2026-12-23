@@ -991,12 +991,12 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("accounts", "send_blocked_until", "REAL DEFAULT 0"),
     ("accounts", "rest_until", "REAL NOT NULL DEFAULT 0"),
     ("account_events", "restriction_until", "TEXT"),
-    # every ad has a with-link version (body) and optionally a no-link one
+    # the no-link columns date from when an ad had two versions; sent_nolink still counts every send
     ("ad_texts", "body_nolink", "TEXT"),
     ("ad_texts", "sent_nolink", "INTEGER DEFAULT 0"),
     ("ad_texts", "bio_username", "TEXT"),
     ("ad_texts", "ai_context", "TEXT"),
-    # per group: may we post links? link_mode = auto / on / off (by hand)
+    # link columns are no longer used: ads carry no links
     ("groups", "link_mode", "TEXT DEFAULT 'auto'"),
     ("groups", "links_ok", "INTEGER"),          # NULL unknown, 1 yes, 0 no (detected)
     ("groups", "links_note", "TEXT"),
@@ -1595,7 +1595,7 @@ class Store:
             return bool(expected_confirmed or matches_mute or indefinite or expired.rowcount)
 
     async def log_post(self, group_id: int, text_id: int, ok: bool, error: str = "",
-                       with_link: bool = True, msg_id: int | None = None, *,
+                       with_link: bool = False, msg_id: int | None = None, *,
                        account_id: int | None = None) -> None:
         await self.ex(
             "INSERT INTO post_log(group_id,text_id,sent_at,ok,error,with_link,msg_id,account_id) VALUES(?,?,?,?,?,?,?,?)",
@@ -1634,18 +1634,9 @@ class Store:
         cur = await self.ex("UPDATE ad_texts SET enabled=0 WHERE id=?", (text_id,))
         return cur.rowcount > 0
 
-    async def set_text(self, text_id: int, link: str | None = None, nolink: str | None = None,
-                       clear_nolink: bool = False) -> bool:
-        if link is not None:
-            cur = await self.ex("UPDATE ad_texts SET body=? WHERE id=? AND enabled=1", (link, text_id))
-            if not cur.rowcount:
-                return False
-        if nolink is not None or clear_nolink:
-            cur = await self.ex("UPDATE ad_texts SET body_nolink=? WHERE id=? AND enabled=1",
-                                (None if clear_nolink else nolink, text_id))
-            if not cur.rowcount:
-                return False
-        return True
+    async def set_text(self, text_id: int, body: str) -> bool:
+        cur = await self.ex("UPDATE ad_texts SET body=? WHERE id=? AND enabled=1", (body, text_id))
+        return cur.rowcount > 0
 
     async def set_text_bio(self, text_id: int, username: str | None) -> bool:
         cur = await self.ex(
@@ -1671,13 +1662,7 @@ class Store:
         )
         return rows[0]["text_id"] if rows else None
 
-    # -- links per group -------------------------------------------------
-
-    async def set_link_status(self, chat_id: int, ok: int | None, note: str, checked: bool = True) -> None:
-        await self.ex(
-            "UPDATE groups SET links_ok=?, links_note=?, links_checked=COALESCE(links_checked, ?) WHERE chat_id=?",
-            (ok, note, utcnow() if checked else None, chat_id),
-        )
+    # -- group activity --------------------------------------------------
 
     async def activity_window(self, days: int) -> tuple[int, dict[int, int]]:
         """(days we were watching, {group: messages}) for the last N local days."""
@@ -1718,15 +1703,15 @@ class Store:
             (chat_id, since),
         )
 
-    async def text_results(self, days: int = 30) -> dict[tuple[int, bool], dict[str, int]]:
-        """{(text id, with link): {sent, deleted, kicked}} over the last N days."""
+    async def text_results(self, days: int = 30) -> dict[int, dict[str, int]]:
+        """{text id: {sent, deleted, kicked}} over the last N days."""
         since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
         rows = await self.q(
-            "SELECT text_id, COALESCE(with_link,1) wl, COUNT(*) sent, COALESCE(SUM(deleted),0) del, "
-            "COALESCE(SUM(kicked),0) kick FROM post_log WHERE ok=1 AND sent_at>=? GROUP BY text_id, wl",
+            "SELECT text_id, COUNT(*) sent, COALESCE(SUM(deleted),0) del, "
+            "COALESCE(SUM(kicked),0) kick FROM post_log WHERE ok=1 AND sent_at>=? GROUP BY text_id",
             (since,),
         )
-        return {(r["text_id"], bool(r["wl"])): {"sent": r["sent"], "deleted": r["del"], "kicked": r["kick"]} for r in rows}
+        return {r["text_id"]: {"sent": r["sent"], "deleted": r["del"], "kicked": r["kick"]} for r in rows}
 
     def day_bounds(self, days_ago: int = 1) -> tuple[str, str, str]:
         """(local date, UTC start, UTC end) of the local day N days ago."""
@@ -1738,9 +1723,9 @@ class Store:
     async def day_summary(self, days_ago: int = 1) -> dict[str, Any]:
         day, a, b = self.day_bounds(days_ago)
         posts = await self.q(
-            "SELECT COALESCE(p.account_id,g.account_id,1) acc, COALESCE(p.with_link,1) wl, COUNT(*) n, "
+            "SELECT COALESCE(p.account_id,g.account_id,1) acc, COUNT(*) n, "
             "COALESCE(SUM(p.deleted),0) del, COALESCE(SUM(p.kicked),0) kick FROM post_log p "
-            "LEFT JOIN groups g ON g.chat_id=p.group_id WHERE p.ok=1 AND p.sent_at>=? AND p.sent_at<? GROUP BY acc, wl",
+            "LEFT JOIN groups g ON g.chat_id=p.group_id WHERE p.ok=1 AND p.sent_at>=? AND p.sent_at<? GROUP BY acc",
             (a, b),
         )
         events = await self.q(
@@ -1752,11 +1737,10 @@ class Store:
         )
         per: dict[int, dict[str, int]] = {}
         def bucket(acc: int) -> dict[str, int]:
-            return per.setdefault(acc or 1, {"posts": 0, "link": 0, "nolink": 0, "deleted": 0, "kicks": 0, "joins": 0})
+            return per.setdefault(acc or 1, {"posts": 0, "deleted": 0, "kicks": 0, "joins": 0})
         for r in posts:
             x = bucket(r["acc"])
             x["posts"] += r["n"]
-            x["link" if r["wl"] else "nolink"] += r["n"]
             x["deleted"] += r["del"]
         for r in events:
             if r["kind"] in ("kick", "mute"):
@@ -1785,31 +1769,6 @@ class Store:
                 f"UPDATE groups SET {', '.join(f'{c}=?' for c in cols)} WHERE chat_id=?",
                 tuple(fields[c] for c in cols) + (chat_id,),
             )
-
-    async def set_link_mode(self, chat_id: int, mode: str) -> None:
-        await self.ex("UPDATE groups SET link_mode=? WHERE chat_id=?", (mode, chat_id))
-
-    async def reset_link_detection(self) -> int:
-        cur = await self.ex(
-            "UPDATE groups SET links_ok=NULL, links_note=NULL, links_checked=NULL "
-            "WHERE COALESCE(link_mode,'auto')='auto'"
-        )
-        return cur.rowcount
-
-    async def link_summary(self) -> dict[str, int]:
-        rows = await self.q(
-            "SELECT COALESCE(link_mode,'auto') m, links_ok k, COUNT(*) c FROM groups "
-            "WHERE enabled=1 AND left_at IS NULL GROUP BY m, k"
-        )
-        out = {"yes": 0, "no": 0, "unknown": 0}
-        for r in rows:
-            if r["m"] == "on" or (r["m"] == "auto" and r["k"] == 1):
-                out["yes"] += r["c"]
-            elif r["m"] == "off" or (r["m"] == "auto" and r["k"] == 0):
-                out["no"] += r["c"]
-            else:
-                out["unknown"] += r["c"]
-        return out
 
     async def post_checked(self, chat_id: int, msg_id: int, deleted: bool) -> None:
         await self.ex("UPDATE post_log SET deleted=? WHERE group_id=? AND msg_id=?", (int(deleted), chat_id, msg_id))
@@ -2559,7 +2518,6 @@ class Settings:
         "gap_min": ("فاصله کمینه ارسال", "دقیقه", 1, 240, 2),
         "gap_max": ("فاصله بیشینه ارسال", "دقیقه", 2, 480, 5),
         "ad_gap_floor": ("حداقل ۱۰ دقیقه بین تبلیغ‌ها", "", 0, 1, 1),
-        "ad_links": ("ارسال تبلیغ لینک‌دار", "", 0, 1, 1),
         "ad_bio": ("تغییر بایو بر اساس متن تبلیغ", "", 0, 1, 1),
         "posts_per_group": ("سقف روزانه هر گروه", "بار", 1, 20, 1),
         "posts_per_account": ("سقف روزانه هر اکانت", "بار", 1, 1440, 1),
@@ -2580,7 +2538,6 @@ class Settings:
         "kick_limit": ("حد مجاز اخراج", "در ۱۰۰ ارسال", 1, 30, 1),
         "rest_threshold": ("آستانهٔ استراحت", "گروه", 1, 100, 1),
         "rest_hours": ("مدت استراحت", "ساعت", 1, 168, 1),
-        "link_probe": ("گروه‌های نامشخص", "", 0, 1, 1),
         "free_reply": ("جواب خودکار به درخواست رایگان", "", 0, 1, 1),
         "free_delay_min": ("کمترین تأخیر جواب", "ثانیه", 0, 600, 5),
         "free_delay_max": ("بیشترین تأخیر جواب", "ثانیه", 1, 1800, 5),
@@ -2594,8 +2551,8 @@ class Settings:
         "lead_ai": ("پیشنهاد پاسخ با هوش مصنوعی", "", 0, 1, 1),
         "lead_ai_auto": ("ساخت خودکار پیش‌نویس لید و پیوی", "", 0, 1, 1),
     }
-    BOOLEAN = {"auto_leave", "lead_free", "lead_proxy", "lead_reply_pv", "auto_brake", "link_probe",
-               "free_reply", "report_on", "ad_links", "ad_bio", "ad_gap_floor", "lead_ai", "lead_ai_auto"}
+    BOOLEAN = {"auto_leave", "lead_free", "lead_proxy", "lead_reply_pv", "auto_brake",
+               "free_reply", "report_on", "ad_bio", "ad_gap_floor", "lead_ai", "lead_ai_auto"}
 
     def __init__(self, store: "Store", cfg: Config) -> None:
         self.store = store
@@ -2607,7 +2564,6 @@ class Settings:
             "gap_min": self.cfg.gap_min,
             "gap_max": self.cfg.gap_max,
             "ad_gap_floor": 1,
-            "ad_links": 1,
             "ad_bio": 0,
             "posts_per_group": self.cfg.posts_per_group,
             "posts_per_account": 60,
@@ -2628,7 +2584,6 @@ class Settings:
             "kick_limit": 5,
             "rest_threshold": 5,
             "rest_hours": 24,
-            "link_probe": 1,  # unknown group: try the with-link version and watch
             "free_reply": 0,
             "free_delay_min": 10,
             "free_delay_max": 60,
@@ -2728,7 +2683,6 @@ def ad_eligible_from(group: Any) -> datetime | None:
 
 async def pick_group(
     store: Store, cfg: Config, st: "Settings", account_id: int | None = None,
-    allow_nolink: bool = True,
 ) -> sqlite3.Row | None:
     """Choose the next group to post in.
 
@@ -2753,8 +2707,6 @@ async def pick_group(
             continue
         if g["muted_until"] and g["muted_until"] > now_iso:
             continue  # restricted for now; tried again when it ends
-        if not allow_nolink and not group_wants_link(g, st):
-            continue  # no-link group, but no no-link text to send
         limit = g["daily_limit"] or st.get("posts_per_group")
         if today.get(g["chat_id"], 0) >= limit:
             continue
@@ -2786,19 +2738,7 @@ async def pick_group(
     return eligible[0][1]
 
 
-# A link is a URL or an @username: either one gets deleted in no-link groups.
-LINK_IN_TEXT_RE = re.compile(
-    r"(?:https?://|www\.|t\.me/|telegram\.(?:me|dog)/|tg://)\S+"
-    r"|(?<![\w.])@[A-Za-z][A-Za-z0-9_]{3,}"
-    r"|\b[a-z0-9-]{2,}\.(?:com|ir|net|org|me|io|xyz|app|site|link|info)\b",
-    re.I,
-)
-
-
-def has_link(text: str | None) -> bool:
-    return bool(LINK_IN_TEXT_RE.search(text or ""))
-
-
+# A link is a URL, a domain or an @username. Groups delete all of them, so nothing sent to a group has one.
 AD_LINK_RE = re.compile(
     r"(?:[a-z][a-z0-9+.-]*://|(?:mailto|tel|tg):)\S+"
     r"|@[a-z0-9_]{4,}"
@@ -2810,61 +2750,19 @@ AD_BIO_USERNAME_RE = re.compile(r"(?:(?:https?://)?t\.me/|@)?([a-z][a-z0-9_]{3,3
 AD_GAP_FLOOR_SECONDS = 10 * 60
 
 
-def nolink_body(t: Any) -> str | None:
-    """The version to send where links are not allowed. A text that has no link
-    in it is fine everywhere, so it doubles as its own no-link version."""
-    for body in (t["body_nolink"], t["body"]):
-        if body and not AD_LINK_RE.search(body):
-            return body
-    return None
+def text_sends(t: Any) -> int:
+    """How often an ad was sent, including the two counters of the old versions."""
+    return (t["times_sent"] or 0) + (t["sent_nolink"] or 0)
 
 
-def group_wants_link(g: Any, st: "Settings") -> bool:
-    mode = g["link_mode"] or "auto"
-    if mode in ("on", "off"):
-        return mode == "on"
-    if g["links_ok"] is not None:
-        return bool(g["links_ok"])
-    return bool(st.get("link_probe"))  # not known yet
-
-
-# Group rules that say what is allowed. Checked once per group, before the first post.
-NO_LINK_RULE_RE = re.compile(
-    r"لینک\s*(?:ممنوع|ممنوعه|نذارید|نزارید|نفرستید|نزنید|=\s*(?:ریمو|بن|اخراج|سیک))"
-    r"|ارسال\s+(?:هرگونه\s+)?(?:لینک|آیدی|ایدی)\s*(?:ممنوع|مجاز\s+نیست|ممنوعه|ممنوع\s+است)"
-    r"|(?:آیدی|ایدی)\s*(?:ممنوع|ممنوعه)|بدون\s+لینک|ضد\s*لینک|anti\s?-?links?|no\s+links?\b|links?\s+(?:are\s+)?not\s+allowed",
-    re.I,
-)
-LINK_OK_RULE_RE = re.compile(
-    r"(?:ارسال\s+)?لینک\s*(?:آزاد|مجاز)|تبلیغ(?:ات)?\s*(?:آزاد|با\s+لینک)|links?\s+(?:are\s+)?allowed",
-    re.I,
-)
-
-
-def link_rule_from_text(text: str | None) -> int | None:
-    t = (text or "").replace("\u200c", " ")
-    if NO_LINK_RULE_RE.search(t):
-        return 0
-    if LINK_OK_RULE_RE.search(t):
-        return 1
-    return None
-
-
-async def pick_text(store: Store, with_link: bool = True) -> sqlite3.Row | None:
-    """Least-used text of the wanted kind wins, with randomness so the rotation
-    is not a cycle."""
-    texts = await store.texts()
-    if with_link:
-        # where links are allowed, an ad that carries one is worth more
-        texts = [t for t in texts if AD_LINK_RE.search(t["body"] or "")] or texts
-    else:
-        texts = [t for t in texts if nolink_body(t)]
+async def pick_text(store: Store) -> sqlite3.Row | None:
+    """Least-used text wins, with randomness so the rotation is not a cycle.
+    An old text that still has a link is never sent."""
+    texts = [t for t in await store.texts() if not AD_LINK_RE.search(t["body"] or "")]
     if not texts:
         return None
-    count = (lambda t: t["times_sent"] or 0) if with_link else (lambda t: t["sent_nolink"] or 0)
-    fewest = min(count(t) for t in texts)
-    pool = [t for t in texts if count(t) <= fewest + 1]
-    return random.choice(pool)
+    fewest = min(text_sends(t) for t in texts)
+    return random.choice([t for t in texts if text_sends(t) <= fewest + 1])
 
 
 VOICES_DIR = pathlib.Path(__file__).parent / "voices"
@@ -2902,6 +2800,7 @@ async def pace_factor(store: Store, cfg: Config, st: "Settings") -> tuple[float,
 VOICE_BLOCKED = {"ChatSendVoicesForbiddenError", "ChatSendMediaForbiddenError", "VoiceMessagesForbiddenError"}
 PERMANENT_MUTE = datetime.max.replace(tzinfo=timezone.utc)
 ACCOUNT_REPLY_PAUSED = "ارسال پاسخ از این اکانت متوقف است."
+TEXT_HAS_LINK = "این متن لینک یا آیدی @ دارد؛ برای گروه باید بدون آن باشد"
 ACCOUNT_LIMITED = "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
 PRIVATE_REPLY_PERMISSION_REQUIRED = "تلگرام اجازهٔ پیوی به این کاربر را نداد و در گروه هم قابل نوشتن نبود."
 DM_PEER_NOT_FOUND = "تلگرام این کاربر را پیدا نکرد. باید خودش دوباره پیام بدهد."
@@ -3764,9 +3663,9 @@ class Poster:
                 return "ارسال تبلیغ پس از گذشت ۱۲ ساعت از عضویت در گروه ممکن است."
         return self.advertise_guard() if advertisement else self.reply_guard()
 
-    async def post_once(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool = True) -> tuple[bool, str]:
+    async def post_once(self, group: sqlite3.Row, text: sqlite3.Row) -> tuple[bool, str]:
         async with self._ad_send_lock:
-            return await self._post_ad(group, text, with_link)
+            return await self._post_ad(group, text)
 
     async def ad_gap_remaining(self) -> int:
         if not self.st.get("ad_gap_floor"):
@@ -3780,7 +3679,7 @@ class Poster:
     async def ad_daily_limit_reached(self) -> bool:
         return await self.store.account_posts_today(self.account_id) >= self.st.get("posts_per_account")
 
-    async def _post_ad(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool) -> tuple[bool, str]:
+    async def _post_ad(self, group: sqlite3.Row, text: sqlite3.Row) -> tuple[bool, str]:
         chat_id = group["chat_id"]
         if error := await self.group_send_guard(chat_id, advertisement=True):
             return False, error
@@ -3792,14 +3691,13 @@ class Poster:
             return False, "سقف ارسال امروز این اکانت پر شده."
         if remaining := await self.ad_gap_remaining():
             return False, f"⏳ تا ارسال تبلیغ بعدی این اکانت {fa(remaining)} ثانیه مانده."
-        with_link = with_link and bool(self.st.get("ad_links"))
-        if not (text["body"] if with_link else nolink_body(text)):
-            return False, "برای این تبلیغ نسخهٔ قابل ارسال وجود ندارد."
+        if not text["body"] or AD_LINK_RE.search(text["body"]):
+            return False, "این متن خالی است یا لینک یا آیدی @ دارد. از «📝 متن‌ها» ویرایشش کن."
         pct = self.st.get("voice_pct")
         voice = pick_voice() if pct and not group["no_voice"] and random.randint(1, 100) <= pct else None
         sent_text = False
         try:
-            sent, link_used = None, False
+            sent = None
             if voice:
                 if error := await self.group_send_guard(chat_id, advertisement=True):
                     return False, error
@@ -3813,22 +3711,14 @@ class Poster:
             if sent is None:
                 if error := await self.group_send_guard(chat_id, advertisement=True):
                     return False, error
-                with_link = with_link and bool(self.st.get("ad_links"))
-                body = text["body"] if with_link else nolink_body(text)
-                if not body:
-                    return False, "برای این تبلیغ نسخهٔ بدون لینک وجود ندارد."
-                if with_link:
-                    sent = await self.client.send_message(chat_id, body, link_preview=False)
-                else:
-                    sent = await self.client.send_message(chat_id, body, link_preview=False, parse_mode=None)
+                sent = await self.client.send_message(chat_id, text["body"], link_preview=False, parse_mode=None)
                 sent_text = True
-                link_used = with_link and bool(AD_LINK_RE.search(body))
             msg_id = getattr(sent, "id", None)
             await self.store.log_post(
-                group["chat_id"], text["id"], True, with_link=with_link, msg_id=msg_id, account_id=self.account_id,
+                group["chat_id"], text["id"], True, with_link=False, msg_id=msg_id, account_id=self.account_id,
             )
             if isinstance(msg_id, int):
-                self._check_later(group["chat_id"], msg_id, link_used)
+                self._check_later(group["chat_id"], msg_id)
             await self.store.bump_stat("posts")
             log.info("posted in %s", group["title"])
 
@@ -3838,10 +3728,10 @@ class Poster:
             else:
                 reason = await self.group_send_error(chat_id, e)
             if reason:
-                await self.store.log_post(chat_id, text["id"], False, type(e).__name__, with_link=with_link)
+                await self.store.log_post(chat_id, text["id"], False, type(e).__name__, with_link=False)
                 return False, reason
             log.exception("post failed in %s", group["chat_id"])
-            await self.store.log_post(chat_id, text["id"], False, str(e)[:200], with_link=with_link)
+            await self.store.log_post(chat_id, text["id"], False, str(e)[:200], with_link=False)
             return False, str(e)[:80]
 
         if sent_text and self.st.get("ad_bio") and text["bio_username"] and not self.advertise_guard():
@@ -3977,15 +3867,18 @@ class Poster:
         await self.store.defer_group(chat_id, self.account_id, now + timedelta(hours=24))
         return "مجوز ارسال در این گروه تأیید نشد. ارسال به گروه فعلاً متوقف است."
 
-    CHECK_AFTER = 90  # seconds; anti-link bots delete within a few seconds
+    CHECK_AFTER = 90    # seconds; cleaning bots delete within a few seconds
+    CHECK_SHARE = 0.5   # share of the posts that are looked up again
 
-    def _check_later(self, chat_id: int, msg_id: int, link_used: bool) -> None:
-        task = asyncio.create_task(self._check_post(chat_id, msg_id, link_used))
+    def _check_later(self, chat_id: int, msg_id: int) -> None:
+        task = asyncio.create_task(self._check_post(chat_id, msg_id))
         self._checks.add(task)
         task.add_done_callback(self._checks.discard)
 
-    async def _check_post(self, chat_id: int, msg_id: int, link_used: bool) -> None:
-        """Was the post deleted? A deleted link post means: no links in this group."""
+    async def _check_post(self, chat_id: int, msg_id: int) -> None:
+        """Was the post deleted? Only a sample is checked, to keep the calls few."""
+        if random.random() >= self.CHECK_SHARE:
+            return
         try:
             await asyncio.sleep(self.CHECK_AFTER)
             msg = await self.client.get_messages(chat_id, ids=msg_id)
@@ -3994,48 +3887,7 @@ class Poster:
         except Exception:
             log.debug("post check failed", exc_info=True)
             return
-        deleted = msg is None or type(msg).__name__ == "MessageEmpty"
-        await self.store.post_checked(chat_id, msg_id, deleted)
-        g = await self.store.group(chat_id)
-        if g is None or (g["link_mode"] or "auto") != "auto" or not link_used:
-            return
-        if deleted and g["links_ok"] != 0:
-            await self.store.set_link_status(chat_id, 0, "پیام لینک‌دار پاک شد")
-            await self.store.bump_stat("link_deleted")
-            log.info("links not allowed in %s: our post was deleted", g["title"])
-        elif not deleted and g["links_ok"] is None:
-            await self.store.set_link_status(chat_id, 1, "پیام لینک‌دار ماند")
-
-    async def probe_links(self, g: Any) -> None:
-        """Before the first post: read the rules and the last messages of the
-        group (read only) to tell whether links are allowed."""
-        chat_id = g["chat_id"]
-        verdict, note = None, "نامشخص"
-        try:
-            entity = await self.client.get_entity(chat_id)
-            if isinstance(entity, Channel):
-                full = await self.client(functions.channels.GetFullChannelRequest(entity))
-            else:
-                full = await self.client(functions.messages.GetFullChatRequest(entity.id))
-            about = getattr(getattr(full, "full_chat", None), "about", "") or ""
-            verdict = link_rule_from_text(f"{getattr(entity, 'title', '')}\n{about}")
-            if verdict is not None:
-                note = "طبق قوانین گروه"
-        except Exception:
-            log.debug("could not read group rules", exc_info=True)
-        if verdict is None:
-            try:
-                msgs = await self.client.get_messages(chat_id, limit=40)
-                texts = [m for m in msgs if getattr(m, "message", None)]
-                linked = [m for m in texts if has_link(m.message) and m.sender_id not in self.own_ids]
-                senders = {m.sender_id for m in linked}
-                if len(linked) >= 3 and len(senders) >= 2:
-                    verdict, note = 1, "لینکِ دیگران در گروه می‌ماند"
-                elif len(texts) >= 15 and not linked:
-                    verdict, note = 0, "در پیام‌های اخیر هیچ لینکی نیست"
-            except Exception:
-                log.debug("could not read group history", exc_info=True)
-        await self.store.set_link_status(chat_id, verdict, note)
+        await self.store.post_checked(chat_id, msg_id, msg is None or type(msg).__name__ == "MessageEmpty")
 
     async def leave(self, chat_id: int, reason: str, blocked: bool = False, quiet: bool = False,
                     *, require_confirmation: bool = False) -> None:
@@ -4095,24 +3947,15 @@ class Poster:
                     await asyncio.sleep(60)
                     continue
 
-                links_enabled = bool(self.st.get("ad_links"))
-                if await pick_text(self.store, with_link=links_enabled) is None:
+                text = await pick_text(self.store)
+                if text is None:
                     await asyncio.sleep(300)
                     continue
-                has_nolink = await pick_text(self.store, with_link=False) is not None
-                group = await pick_group(self.store, self.cfg, self.st, self.account_id, allow_nolink=has_nolink)
+                group = await pick_group(self.store, self.cfg, self.st, self.account_id)
                 if group is None:
                     await asyncio.sleep(600)
                     continue
-                if links_enabled and (group["link_mode"] or "auto") == "auto" and not group["links_checked"]:
-                    await self.probe_links(group)
-                    group = await self.store.group(group["chat_id"]) or group
-                with_link = bool(self.st.get("ad_links")) and group_wants_link(group, self.st)
-                text = await pick_text(self.store, with_link)
-                if text is None:  # the group turned out to be no-link and there is no such text
-                    await asyncio.sleep(60)
-                    continue
-                await self.post_once(group, text, with_link)
+                await self.post_once(group, text)
 
             except (RPCError, OSError):
                 log.exception("posting loop error")
@@ -4404,6 +4247,10 @@ class Poster:
 
     PRUNE_GRACE = timedelta(hours=24)  # warning before leaving
     PRUNE_PER_DAY = 10                  # at most this many low-activity leaves per account per day
+    ADS_DELETED_MIN_POSTS = 6           # judge deletions only after this many ads
+    ADS_DELETED_SHARE = 0.5             # leave when this share of them was deleted
+    ADS_DELETED_AFTER = timedelta(days=7)  # never in the first week of membership
+    ADS_DELETED_REASON = "اکثر تبلیغ‌ها پاک می‌شود"
     PRUNE_CONFIRMS = 15                 # Telegram look-ups per round, to stay gentle
 
     async def _msgs_per_day(self, chat_id: int, days: int) -> float | None:
@@ -4430,16 +4277,21 @@ class Poster:
         """Why this group is not worth its slot, or None."""
         if g["keep"] or g["chat_id"] in leads or (g["muted_until"] and g["muted_until"] > utcnow()):
             return None
-        joined = g["joined_at"]
+        joined, member_for = g["joined_at"], None
         if joined:
             try:
                 j = datetime.fromisoformat(joined)
-                if datetime.now(timezone.utc) - (j if j.tzinfo else j.replace(tzinfo=timezone.utc)) < timedelta(days=days):
+                member_for = datetime.now(timezone.utc) - (j if j.tzinfo else j.replace(tzinfo=timezone.utc))
+                if member_for < timedelta(days=days):
                     return None  # too soon to judge
             except ValueError:
                 pass
         if g["members"] and g["members"] < self.st.get("min_members"):
             return f"فقط {fa(g['members'])} عضو"
+        posts = g["posts_total"] or 0
+        if (member_for is not None and member_for >= self.ADS_DELETED_AFTER and posts >= self.ADS_DELETED_MIN_POSTS
+                and (g["deleted_posts"] or 0) / posts >= self.ADS_DELETED_SHARE):
+            return self.ADS_DELETED_REASON
         if observed < days:
             return None  # we have not been watching long enough
         per_day = counts.get(g["chat_id"], 0) / observed
@@ -4497,7 +4349,7 @@ class Poster:
             latest = await self.store.group(g["chat_id"])
             if not latest or latest["left_at"] or (latest["muted_until"] and latest["muted_until"] > utcnow()):
                 continue
-            await self.leave(g["chat_id"], f"کم‌فعالیت: {reason}", quiet=True)
+            await self.leave(g["chat_id"], reason if reason == self.ADS_DELETED_REASON else f"کم‌فعالیت: {reason}", quiet=True)
             await self.store.bump_stat(stat_key)
             done_today += 1
             left.append(g["title"] or str(g["chat_id"]))
@@ -5588,8 +5440,8 @@ class Accounts:
         is tried once. Returns None on success, otherwise a reason the team can
         read. used_mode receives the destination that was really used."""
         mode = "p" if mode == "p" else "g"
-        has_link = bool(AD_LINK_RE.search(text))
-        if mode == "g" and has_link:
+        linked = bool(AD_LINK_RE.search(text))
+        if mode == "g" and linked:
             return "جواب گروه باید بدون لینک و @آیدی باشه."
         poster = self.poster(lead["account_id"])
         if poster is None or not poster.online:
@@ -5604,7 +5456,7 @@ class Accounts:
             if mode == "g":
                 if await poster.group_send_guard(lead["group_id"]):
                     return poster.reply_guard() or PRIVATE_REPLY_PERMISSION_REQUIRED
-                if has_link:
+                if linked:
                     return "پیوی این کاربر بسته است و جواب گروه باید بدون لینک و @آیدی باشه."
             sent, error, closed = await self._try_reply(poster, lead, text, mode, plain=plain)
             if sent is None:
@@ -6578,17 +6430,17 @@ class Control:
     # -- morning report and backup -------------------------------------
 
     async def best_texts(self, min_sent: int = 20) -> tuple[list[tuple], list[tuple]]:
-        """([(rate, deleted rate, text id, with link, numbers)] best first, [too little data])."""
+        """([(rate, deleted rate, text id, numbers)] best first, [(text id, numbers)] with too little data)."""
         live = {t["id"] for t in await self.store.texts()}
         ranked, thin = [], []
-        for (tid, wl), r in (await self.store.text_results()).items():
+        for tid, r in (await self.store.text_results()).items():
             if tid not in live:
                 continue
             if r["sent"] < min_sent:
-                thin.append((tid, wl, r))
+                thin.append((tid, r))
                 continue
-            ranked.append((100 * r["kicked"] / r["sent"], 100 * r["deleted"] / r["sent"], tid, wl, r))
-        ranked.sort(key=lambda x: (x[0], x[1], -x[4]["sent"]))
+            ranked.append((100 * r["kicked"] / r["sent"], 100 * r["deleted"] / r["sent"], tid, r))
+        ranked.sort(key=lambda x: (x[0], x[1], -x[3]["sent"]))
         return ranked, thin
 
     async def build_report(self, days_ago: int = 1) -> str:
@@ -6602,7 +6454,7 @@ class Control:
         lines = [
             f"📬 <b>گزارش {when}</b> — {jalali_label(d['day'])}",
             _SEP,
-            f"📤 ارسال: <b>{fa(tot('posts'))}</b>   (🔗 {fa(tot('link'))} با لینک · 🚫 {fa(tot('nolink'))} بدون لینک)",
+            f"📤 ارسال: <b>{fa(tot('posts'))}</b>",
             f"➕ عضویت: {fa(tot('joins'))}   🚪 خروج: {fa(s.get('left_groups', 0))}",
             f"🛑 اخراج/سکوت: {fa(tot('kicks'))}   🗑 پیام پاک‌شده: {fa(tot('deleted'))}",
             f"🔎 سرنخ: {fa(s.get('lead_reported', 0))} گزارش · {fa(s.get('lead_replies', 0))} پاسخ"
@@ -6633,17 +6485,14 @@ class Control:
                 warnings.append(f"{label} اخراج زیاد دارد ({sp.health_name})")
         ranked, _ = await self.best_texts()
         if ranked:
-            rate, dele, tid, wl, r = ranked[0]
-            lines += ["", f"🏆 کم‌دردسرترین متن (۳۰ روز): #{fa(tid)} {'🔗' if wl else '🚫'} — "
+            rate, dele, tid, r = ranked[0]
+            lines += ["", f"🏆 کم‌دردسرترین متن (۳۰ روز): #{fa(tid)} — "
                           f"{fa(rate, 1)}٪ اخراج · {fa(dele, 1)}٪ پاک‌شده از {fa(r['sent'])} ارسال"]
         texts = await self.store.texts()
-        links = await self.store.link_summary()
         if not texts:
             warnings.append("هیچ متن تبلیغی نیست")
-        elif not self.st.get("ad_links") and not any(nolink_body(t) for t in texts):
-            warnings.append("ارسال لینک‌دار خاموش است و هیچ تبلیغ بدون لینک آماده نیست")
-        elif links["no"] and not any(nolink_body(t) for t in texts):
-            warnings.append(f"متن بدون لینک نداری؛ {fa(links['no'])} گروه بی‌تبلیغ ماندند")
+        elif linked := sum(bool(AD_LINK_RE.search(t["body"] or "")) for t in texts):
+            warnings.append(f"{fa(linked)} متن لینک یا آیدی @ دارد و ارسال نمی‌شود")
         pending = await self.store.prune_list()
         if pending:
             warnings.append(f"{fa(len(pending))} گروه کم‌فعالیت در صف خروج است")
@@ -8129,6 +7978,9 @@ class Control:
                 parse_mode=ParseMode.HTML,
             )
             return
+        if AD_LINK_RE.search(body):
+            await m.answer(f"⚠️ {TEXT_HAS_LINK}")
+            return
         tid = await self.store.add_text(body)
         await m.answer(f"✅ متن #{tid} اضافه شد.")
 
@@ -8268,22 +8120,16 @@ class Control:
         await m.answer("▶️ ارسال شروع شد.")
 
     async def cmd_now(self, m: Message) -> None:
-        links_enabled = bool(self.st.get("ad_links"))
-        if await pick_text(self.store, with_link=links_enabled) is None:
-            await m.answer("متنی برای ارسال نیست." if links_enabled else "یک متن بدون لینک به تبلیغ‌ها اضافه کن.")
+        text = await pick_text(self.store)
+        if text is None:
+            await m.answer("متنی برای ارسال نیست.")
             return
-        has_nolink = await pick_text(self.store, with_link=False) is not None
-        group = await pick_group(self.store, self.cfg, self.st, allow_nolink=has_nolink)
+        group = await pick_group(self.store, self.cfg, self.st)
         poster = self.mgr.poster(group["account_id"]) if group else None
         if group is None or poster is None:
             await m.answer("الان هیچ گروهی واجد شرایط نیست (سقف روزانه یا فاصله زمانی).")
             return
-        with_link = links_enabled and group_wants_link(group, self.st)
-        text = await pick_text(self.store, with_link)
-        if text is None:
-            await m.answer("متنی برای ارسال نیست.")
-            return
-        ok, err = await poster.post_once(group, text, with_link)
+        ok, err = await poster.post_once(group, text)
         await m.answer(
             f"✅ در «{_esc(group['title'])}» ارسال شد" if ok else f"❌ نشد: {_esc(err)}"
         )
@@ -8443,7 +8289,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 
 <b>فقط این چند قدم:</b>
 ۱. <b>👤 اکانت‌ها</b>: اکانتی که تبلیغ می‌کند باید 🟢 باشد. اکانت قبلی‌ات «اکانت ۱» است. برای اکانت بیشتر «➕ افزودن اکانت» را بزن.
-۲. <b>📝 متن‌ها</b>: «➕ افزودن متن جدید» را بزن و تبلیغت را دو بار بفرست: یک بار با آیدی یا لینک، یک بار بدون آن (مثلاً «پیوی پیام بدید»).
+۲. <b>📝 متن‌ها</b>: «➕ افزودن متن جدید» را بزن و تبلیغت را بدون لینک و آیدی @ بفرست (مثلاً «پیوی پیام بدید»).
 ۳. <b>📥 صف عضویت</b>: لینک گروه‌های تبلیغاتی را همین‌جا بفرست. ربات آرام‌آرام عضو می‌شود.
 ۴. در صفحه اصلی <b>«▶️ شروع ارسال»</b> را بزن.
 ۵. (اختیاری) <b>🔎 سرنخ‌ها › 💬 پاسخ‌های آماده</b>: چند جواب آماده برای مشتری‌ها بنویس.
@@ -8475,18 +8321,14 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 
     ("texts", "📝 متن‌ها و ویس", """📝 <b>متن‌های تبلیغ</b>
 
-هر متن یک شماره دارد و <b>دو نسخه</b>:
-🔗 <b>با لینک</b>: برای گروه‌هایی که لینک را پاک نمی‌کنند. لینک یعنی هر آدرس، t.me یا آیدی @.
-🚫 <b>بدون لینک</b>: برای گروه‌هایی که لینک را پاک می‌کنند. هیچ لینک و آیدی نباید داشته باشد.
-ربات خودش می‌فهمد هر گروه کدام را قبول می‌کند (راهنمای 👥 گروه‌ها).
+هر متن یک شماره دارد و در همهٔ گروه‌ها فرستاده می‌شود. متن نباید لینک، آدرس سایت یا آیدی @ داشته باشد؛ مثلاً بنویس «پیوی پیام بدید».
 
-<b>افزودن:</b> «➕ افزودن متن جدید» ← نسخه با لینک را بفرست ← نسخه بدون لینک را بفرست (یا «⏭ بعداً»).
+<b>افزودن:</b> «➕ افزودن متن جدید» ← متن را بفرست.
 <b>ویرایش:</b> روی متن بزن ← «✏️ ویرایش». متن فعلی نشان داده می‌شود؛ با یک ضربه کپی‌اش کن، اصلاحش کن و بفرست.
-<b>حذف:</b> «🗑 حذف نسخه بدون لینک» یا «🗑 حذف کل متن». هر دو قبلش تأیید می‌خواهند.
-متنی که اصلاً لینک ندارد، همه‌جا فرستاده می‌شود و نسخه دوم لازم ندارد.
+<b>حذف:</b> «🗑 حذف متن». قبلش تأیید می‌خواهد.
 
 <b>عددها:</b> «۱۲×» یعنی چند بار فرستاده شده. «🛑۳» یعنی بعد از این متن چند بار اخراج یا سکوت شدیم (۳۰ روز اخیر).
-<b>🏆 مقایسه متن‌ها</b>: نسخه‌ها را از کم‌دردسرترین مرتب می‌کند. متنی که زیاد اخراج می‌آورد را عوض کن.
+<b>🏆 مقایسه متن‌ها</b>: متن‌ها را از کم‌دردسرترین مرتب می‌کند. متنی که زیاد اخراج می‌آورد را عوض کن.
 
 🎤 <b>ویس:</b> «🎤 ویس‌ها» › «➕ افزودن ویس» و یک ویس بفرست. «⚙️ درصد ویس» تعیین می‌کند چند درصد ارسال‌ها ویس باشد؛ پیش‌فرض خاموش است. در گروهی که ویس را بسته، متن فرستاده می‌شود."""),
 
@@ -8499,12 +8341,11 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 <b>فهرست گروه‌ها:</b>
 🟢 / 🔴 یعنی امروز هنوز جا دارد / به سقف روزانه رسیده
 «۱/۳» یعنی ارسال امروز / سقف روزانه
-🔗 🚫 ❔ یعنی با لینک / بدون لینک / هنوز نامشخص
 [۲] یعنی شماره اکانتی که در این گروه است
 
-<b>صفحه هر گروه:</b> سقف روزانه همان گروه (➖ ➕)، لینک (🤖 خودکار / 🔗 همیشه با لینک / 🚫 همیشه بدون لینک)، 🔎 پایش سرنخ، 📌 نگه‌دار و 🚪 خروج.
+<b>صفحه هر گروه:</b> سقف روزانه همان گروه (➖ ➕)، 🔎 پایش سرنخ، 📌 نگه‌دار و 🚪 خروج.
 
-<b>تشخیص لینک:</b> قبل از اولین ارسال، قوانین و پیام‌های اخیر گروه خوانده می‌شود. بعد از هر ارسالِ لینک‌دار هم چک می‌شود که پاک شد یا نه. اگر پاک شده باشد، آن گروه از آن به بعد نسخه بدون لینک می‌گیرد.
+<b>پاک شدن تبلیغ:</b> بعد از حدود نیمی از ارسال‌ها چک می‌شود که پیام پاک شد یا نه. بعد از هفتهٔ اول عضویت، گروهی که از حداقل ۶ تبلیغ نصف یا بیشترش پاک شده باشد در صف خروج می‌رود.
 
 <b>وقتی اجازه نوشتن نداریم:</b>
 • محدودیت موقت: صبر می‌کند تا تمام شود
@@ -8565,7 +8406,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 • هر نفر فقط یک بار در ۶ ساعت جواب می‌گیرد
 • بین دو جواب یک اکانت حداقل ۳۰ ثانیه فاصله است
 • وقتی ارسال متوقف است، جواب نمی‌دهد
-• اگر متنت آیدی یا لینک دارد، در گروه‌هایی که لینک ممنوع است جواب نمی‌دهد
+• متن جواب نباید لینک یا آیدی @ داشته باشد
 
 گزارش این درخواست‌ها به گروه مدیریت جداگانه است و در صفحه «🔎 سرنخ‌ها» با دکمه «🆓 رایگان» روشن یا خاموش می‌شود."""),
 
@@ -8583,14 +8424,13 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 همه تغییرها فوری‌اند و ری‌استارت لازم ندارند.
 روی <b>اسم</b> هر گزینه بزن تا توضیحش بیاید. با ➖ و ➕ مقدارش عوض می‌شود. «↺ بازگشت به پیش‌فرض» آن بخش را برمی‌گرداند.
 
-⏱ <b>زمان‌بندی ارسال</b>: فاصله دو ارسال هر اکانت (یک زمان تصادفی بین کمینه و بیشینه)، سقف روزانه هر گروه، و کوتاه‌تر شدن فاصله در ساعات پیک
+⏱ <b>زمان‌بندی ارسال</b>: فاصله دو ارسال هر اکانت (یک زمان تصادفی بین کمینه و بیشینه)، سقف روزانه هر گروه، کوتاه‌تر شدن فاصله در ساعات پیک و تغییر بایو
 🌙 <b>ساعات سکوت</b>: ساعت‌هایی که تبلیغ نمی‌شود
 ➕ <b>عضویت</b>: سقف عضویت روزانه هر اکانت و فاصله بین عضویت‌ها
 🎤 <b>ویس</b>: چند درصد ارسال‌ها ویس باشد
 🧹 <b>پاکسازی</b>: خروج از گروه‌های خیلی کوچک یا کم‌پیام و حدهایش
 🔎 <b>سرنخ‌ها</b>: فاصله گزارش از هر نفر، گزارش پروکسی و رایگان، جای پیش‌فرض پاسخ
 🌱 <b>گرم‌کردن و ترمز</b>: سرعت اکانت جدید و کم شدن خودکار سرعت با اخراج
-🔗 <b>لینک</b>: در گروه‌های نامشخص اول نسخه با لینک امتحان شود یا نه، و تشخیص دوباره همه
 🤖 <b>جواب خودکار رایگان</b> و 📬 <b>گزارش و بکاپ</b>: راهنمای خودشان را ببین
 
 اگر مطمئن نیستی، به تنظیمات دست نزن. پیش‌فرض‌ها برای شروع مناسب‌اند."""),
@@ -8619,7 +8459,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 <i>اگر اسم سرویست herald نیست، اسم خودش را بنویس.</i>
 
 <b>چیزی ارسال نمی‌شود</b>
-صفحه اصلی را ببین: متوقف است؟ ساعت سکوت است؟ متن تبلیغ داری؟ گروه‌های بدون لینک، نسخه بدون لینک می‌خواهند. هر گروه سقف روزانه دارد. گروه‌های محدودشده تا پایان محدودیت صبر می‌کنند.
+صفحه اصلی را ببین: متوقف است؟ ساعت سکوت است؟ متن تبلیغ داری؟ متنی که لینک یا آیدی @ دارد ارسال نمی‌شود. هر گروه سقف روزانه دارد. گروه‌های محدودشده تا پایان محدودیت صبر می‌کنند.
 
 <b>اکانت 🔴 است</b>
 خودش دوباره وصل می‌شود. اگر نشد، «🔄 اتصال دوباره» را بزن. اگر 🔑 بود، اکانت را حذف و دوباره اضافه کن.
@@ -8650,7 +8490,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 /panel یعنی پنل · /help یعنی راهنما · /cancel یعنی لغو کار نیمه‌تمام
 /stats /groups /texts /queue /leads /settings /voices /peak هر کدام مستقیم همان صفحه را باز می‌کند
 
-<code>/addtext متن</code> متن با لینک اضافه می‌کند (یا روی یک پیام ریپلای کن و /addtext بزن)
+<code>/addtext متن</code> متن تبلیغ اضافه می‌کند (یا روی یک پیام ریپلای کن و /addtext بزن)
 <code>/deltext 3</code> متن شماره ۳ را حذف می‌کند
 <code>/join لینک</code> لینک را به صف عضویت اضافه می‌کند (فقط فرستادن لینک هم کافی است)
 <code>/leave -1001234567890</code> از گروهی با این آیدی عددی خارج می‌شود
@@ -8679,7 +8519,7 @@ class Panel:
     INPUT_TTL = 600  # how long a "send me X" prompt stays open, in seconds
 
     CATEGORIES: dict[str, tuple[str, str, list[str]]] = {
-        "post": ("⏱", "زمان‌بندی ارسال", ["gap_min", "gap_max", "ad_gap_floor", "posts_per_group", "posts_per_account", "peak_boost"]),
+        "post": ("⏱", "زمان‌بندی ارسال", ["gap_min", "gap_max", "ad_gap_floor", "posts_per_group", "posts_per_account", "peak_boost", "ad_bio"]),
         "quiet": ("🌙", "ساعات سکوت", ["quiet_start", "quiet_end"]),
         "join": ("➕", "عضویت در گروه", ["joins_per_day", "join_gap_min", "join_gap_max"]),
         "voice": ("🎤", "ارسال ویس", ["voice_pct"]),
@@ -8688,7 +8528,6 @@ class Panel:
         "ai": ("🤖", "هوش مصنوعی لید", ["lead_ai", "lead_ai_auto"]),
         "warm": ("🌱", "گرم‌کردن و ترمز", ["warmup_days", "warmup_start", "auto_brake", "kick_limit"]),
         "rest": ("😴", "استراحت اکانت", ["rest_threshold", "rest_hours"]),
-        "link": ("🔗", "لینک و بایو", ["ad_links", "ad_bio", "link_probe"]),
         "free": ("🤖", "جواب خودکار رایگان", ["free_reply", "free_delay_min", "free_delay_max"]),
         "report": ("📬", "گزارش و بکاپ", ["report_on", "report_hour", "backup_days"]),
     }
@@ -8699,7 +8538,6 @@ class Panel:
         "gap_min": "کمترین فاصله بین دو ارسال پشت سر هم در هر اکانت (هر اکانت جدا ارسال می‌کند).",
         "gap_max": "بیشترین فاصله بین دو ارسال. هر بار یک عدد تصادفی بین کمینه و بیشینه انتخاب می‌شود.",
         "ad_gap_floor": "وقتی روشن باشد، بین دو تبلیغ موفق هر اکانت حداقل ۱۰ دقیقه فاصله است. ارسال دستی /now هم این فاصله را رعایت می‌کند.",
-        "ad_links": "وقتی خاموش باشد، در همهٔ گروه‌ها فقط نسخهٔ بدون لینک ارسال می‌شود. جواب خودکارِ لینک‌دار هم فرستاده نمی‌شود.",
         "ad_bio": "بعد از ارسال موفق متن، آی‌دی ثبت‌شده برای همان تبلیغ جای بایوی اکانت فرستنده را می‌گیرد.",
         "posts_per_group": "سقف پیش‌فرض ارسال در هر گروه در روز. هر گروه می‌تواند سقف جداگانه داشته باشد.",
         "posts_per_account": "حداکثر تبلیغ موفق هر اکانت در مجموع گروه‌ها، از نیمه‌شب به وقت تنظیم‌شدهٔ ربات.",
@@ -8720,7 +8558,6 @@ class Panel:
         "warmup_start": "سرعت اکانت جدید در روز اول، نسبت به تنظیمات عادی.",
         "auto_brake": "در حالت خودکار، اخراج و محدودیت اکانت در امتیاز سلامت اثر دارند. محدودیت فعال گروه فقط با سابقهٔ ارسال موفق در ۲۴ ساعت اخیر شمرده می‌شود.",
         "kick_limit": "اخراج و محدودیت در هر ۱۰۰ ارسال (۲۴ ساعت اخیر). نصف این عدد = زیر نظر، بیشتر = ترمز ۷۵٪، ۵۰٪ یا ۲۵٪.",
-        "link_probe": "گروهی که هنوز معلوم نیست لینک را قبول می‌کند یا نه: روشن = اول نسخه با لینک فرستاده و بعد چک می‌شود پاک شد یا نه؛ خاموش = تا معلوم شدن، بدون لینک.",
         "free_reply": "به کسی که در گروه کانفیگ یا فیلترشکن رایگان می‌خواهد، از همان اکانت روی پیامش با متن خودت جواب داده شود.",
         "free_delay_min": "جواب بعد از یک زمان تصادفی بین کمینه و بیشینه فرستاده می‌شود تا طبیعی باشد.",
         "free_delay_max": "بیشترین زمان صبر قبل از جواب.",
@@ -8769,16 +8606,12 @@ class Panel:
             "text": self.r_text,
             "tdel": self.r_tdel,
             "tdel!": self.r_tdel_yes,
-            "tdeln": self.r_tdel_nolink,
-            "tdeln!": self.r_tdel_nolink_yes,
-            "glink": self.r_glink,
             "gkeep": self.r_gkeep,
             "rnow": self.r_report_now,
             "bnow": self.r_backup_now,
             "trank": self.r_text_rank,
             "prune": self.r_prune,
             "prunex": self.r_prune_cancel,
-            "lreset": self.r_link_reset,
             "groups": self.r_groups,
             "gone": self.r_gone,
             "grp": self.r_group,
@@ -8879,15 +8712,15 @@ class Panel:
         await self._answer(cq, "این منو قدیمی است. /panel را بزن تا پنل جدید باز شود.", True)
 
     @staticmethod
-    def _pager(route: str, page: int, pages: int, suffix: str = "") -> list:
+    def _pager(route: str, page: int, pages: int) -> list:
         if pages <= 1:
             return []
         row = []
         if page > 0:
-            row.append(_b("« قبلی", f"h:{route}:{page - 1}{suffix}"))
+            row.append(_b("« قبلی", f"h:{route}:{page - 1}"))
         row.append(_b(f"{fa(page + 1)} از {fa(pages)}", "h:noop"))
         if page < pages - 1:
-            row.append(_b("بعدی »", f"h:{route}:{page + 1}{suffix}"))
+            row.append(_b("بعدی »", f"h:{route}:{page + 1}"))
         return row
 
     def _stamp(self) -> str:
@@ -8997,11 +8830,8 @@ class Panel:
             lines.append("🌱 گرم‌کردن: " + "، ".join(f"{_esc(p.label)} روز {fa(p.speed.warm_day)}" for p in warming))
         if not texts:
             lines += ["", "⚠️ هنوز متن تبلیغی نیست — از «📝 متن‌ها» اضافه کن."]
-        elif not any(nolink_body(t) for t in texts):
-            if not st.get("ad_links"):
-                lines += ["", "⚠️ ارسال لینک‌دار خاموش است. از «📝 متن‌ها» یک نسخهٔ بدون لینک اضافه کن."]
-            elif no_link_groups := (await store.link_summary())["no"]:
-                lines += ["", f"⚠️ متن بدون لینک نداری؛ {fa(no_link_groups)} گروه بدون لینک تبلیغ نمی‌گیرند — از «📝 متن‌ها» اضافه کن."]
+        elif linked := sum(bool(AD_LINK_RE.search(t["body"] or "")) for t in texts):
+            lines += ["", f"⚠️ {fa(linked)} متن لینک یا آیدی @ دارد و ارسال نمی‌شود — از «📝 متن‌ها» ویرایشش کن."]
         if not groups:
             lines += ["", "⚠️ هنوز عضو هیچ گروهی نیستیم — از «📥 صف عضویت» لینک بده."]
         lines += [_SEP, self._stamp()]
@@ -9108,16 +8938,16 @@ class Panel:
 
     # which guide topic explains which screen
     HELP_OF_ROUTE = {
-        **dict.fromkeys(("texts", "text", "tdel", "tdel!", "tdeln", "tdeln!", "trank", "voices", "voice",
+        **dict.fromkeys(("texts", "text", "tdel", "tdel!", "trank", "voices", "voice",
                          "vplay", "vdel", "vdel!"), "texts"),
-        **dict.fromkeys(("groups", "grp", "glim", "gvpn", "gleave", "gleave!", "glink", "gkeep", "gone",
+        **dict.fromkeys(("groups", "grp", "glim", "gvpn", "gleave", "gleave!", "gkeep", "gone",
                          "prune", "prunex", "queue", "qretry"), "groups"),
         **dict.fromkeys(("accs", "acc", "aen", "aspd", "aspn", "awarm", "arecon", "adel", "adel!"), "accounts"),
         **dict.fromkeys(("leads", "tpls", "tpl", "tpldel", "ltog", "leadcsv"), "leads"),
         **dict.fromkeys(("stats", "peak"), "home"),
         "set": "settings",
     }
-    HELP_OF_CATEGORY = {"prune": "groups", "link": "groups", "warm": "accounts", "lead": "leads",
+    HELP_OF_CATEGORY = {"prune": "groups", "warm": "accounts", "lead": "leads",
                         "free": "free", "report": "report"}
 
     def _help_for(self, route: str, args: list[str]) -> str:
@@ -9285,53 +9115,33 @@ class Panel:
 
     # -- texts ----------------------------------------------------------
 
-    async def v_texts(self, page: int, header: str = "", tab: str = "l") -> View:
+    async def v_texts(self, page: int, header: str = "") -> View:
         rows = await self.store.texts()
-        tab = "n" if tab == "n" else "l"
         per = self.TEXTS_PER_PAGE
         pages = max(1, -(-len(rows) // per))
         page = max(0, min(page, pages - 1))
-        links = await self.store.link_summary()
-        usable_nolink = [r for r in rows if nolink_body(r)]
         lines = [header] if header else []
         lines += ["📝 <b>متن‌های تبلیغ</b>", _SEP]
         if rows:
-            lines += [
-                f"{fa(len(rows))} متن   ·   🔗 با لینک: {fa(len(rows))}   ·   🚫 بدون لینک: {fa(len(usable_nolink))}",
-                f"گروه‌ها: 🔗 {fa(links['yes'])} با لینک  ·  🚫 {fa(links['no'])} بدون لینک  ·  ❔ {fa(links['unknown'])} نامشخص",
-            ]
-            missing = [r for r in rows if not nolink_body(r)]
-            if not usable_nolink and links["no"]:
-                lines += ["", f"⚠️ هیچ متن بدون لینکی نداری؛ در {fa(links['no'])} گروه بدون لینک چیزی ارسال نمی‌شود."]
-            elif missing:
-                lines += ["", "ℹ️ نسخه بدون لینک ندارند: " + "، ".join(f"#{fa(r['id'])}" for r in missing[:10])]
-            lines += ["", "<i>هر متن دو نسخه دارد: با لینک برای گروه‌هایی که لینک آزاد است، بدون لینک برای بقیه. "
-                          "ربات خودش تشخیص می‌دهد کجا کدام را بفرستد. روی هر متن بزن تا ببینی، ویرایش یا حذفش کنی. "
+            lines.append(f"{fa(len(rows))} متن")
+            linked = [r for r in rows if AD_LINK_RE.search(r["body"] or "")]
+            if linked:
+                lines += ["", "⚠️ لینک یا آیدی @ دارند و ارسال نمی‌شوند: "
+                          + "، ".join(f"#{fa(r['id'])}" for r in linked[:10])]
+            lines += ["", "<i>روی هر متن بزن تا ببینی، ویرایش یا حذفش کنی. "
                           "🛑 = اخراج/سکوت بعد از ارسال همین متن (۳۰ روز اخیر).</i>"]
         else:
             lines.append("هنوز متنی نیست. با «➕ افزودن متن جدید» اولین را بساز.")
         results = await self.store.text_results()
-        tabs = [
-            _b(("● " if tab == "l" else "") + "🔗 با لینک", f"h:texts:{page}:l"),
-            _b(("● " if tab == "n" else "") + "🚫 بدون لینک", f"h:texts:{page}:n"),
-        ]
         buttons = []
         for r in rows[page * per:(page + 1) * per]:
-            k = results.get((r["id"], tab == "l"), {}).get("kicked", 0)
+            k = results.get(r["id"], {}).get("kicked", 0)
             kicked = f" · 🛑{fa(k)}" if k else ""
-            if tab == "l":
-                label = f"#{fa(r['id'])}  {_short(r['body'], 22)}  ·  {fa(r['times_sent'] or 0)}×{kicked}"
-            elif r["body_nolink"]:
-                label = f"#{fa(r['id'])}  {_short(r['body_nolink'], 22)}  ·  {fa(r['sent_nolink'] or 0)}×{kicked}"
-            elif nolink_body(r):
-                label = f"#{fa(r['id'])}  (همان متن؛ لینک ندارد)  ·  {fa(r['sent_nolink'] or 0)}×"
-            else:
-                label = f"#{fa(r['id'])}  ⚠️ ندارد — بزن تا اضافه کنی"
-            buttons.append([_b(label, f"h:text:{r['id']}:{page}:{tab}")])
+            buttons.append([_b(f"#{fa(r['id'])}  {_short(r['body'], 22)}  ·  {fa(text_sends(r))}×{kicked}",
+                               f"h:text:{r['id']}:{page}")])
         kb = _kb(
-            tabs if rows else [],
             *buttons,
-            self._pager("texts", page, pages, suffix=f":{tab}"),
+            self._pager("texts", page, pages),
             [_b("➕ افزودن متن جدید", "h:in:text")],
             [_b("🏆 مقایسه متن‌ها", "h:trank")] if rows else [],
             [_b(*HOME_BTN)],
@@ -9350,21 +9160,20 @@ class Panel:
         lines = [
             "🏆 <b>مقایسه متن‌ها</b>  <i>(۳۰ روز اخیر)</i>",
             _SEP,
-            "هرچه درصد اخراج/سکوت و پاک‌شدن کمتر، متن کم‌دردسرتر. هر نسخه (با لینک / بدون لینک) جدا حساب می‌شود؛ "
-            "فقط نسخه‌هایی با حداقل ۲۰ ارسال رتبه می‌گیرند.",
+            "هرچه درصد اخراج/سکوت و پاک‌شدن کمتر، متن کم‌دردسرتر. "
+            "فقط متن‌هایی با حداقل ۲۰ ارسال رتبه می‌گیرند.",
             "",
         ]
         medals = ["🥇", "🥈", "🥉"]
         buttons = []
-        for i, (rate, dele, tid, wl, r) in enumerate(ranked[:12]):
+        for i, (rate, dele, tid, r) in enumerate(ranked[:12]):
             badge = medals[i] if i < 3 else f"{fa(i + 1)}."
-            kind = "🔗" if wl else "🚫"
-            lines.append(f"{badge} #{fa(tid)} {kind} — 🛑 {fa(rate, 1)}٪ · 🗑 {fa(dele, 1)}٪ · {fa(r['sent'])} ارسال")
-            buttons.append([_b(f"{badge} متن #{fa(tid)} {kind}", f"h:text:{tid}:0:{'l' if wl else 'n'}")])
+            lines.append(f"{badge} #{fa(tid)} — 🛑 {fa(rate, 1)}٪ · 🗑 {fa(dele, 1)}٪ · {fa(r['sent'])} ارسال")
+            buttons.append([_b(f"{badge} متن #{fa(tid)}", f"h:text:{tid}:0")])
         if not ranked:
-            lines.append("هنوز هیچ نسخه‌ای ۲۰ ارسال نداشته؛ چند روز بعد دوباره ببین.")
+            lines.append("هنوز هیچ متنی ۲۰ ارسال نداشته؛ چند روز بعد دوباره ببین.")
         if thin:
-            lines += ["", "<i>داده کم: " + "، ".join(f"#{fa(t)} {'🔗' if w else '🚫'} ({fa(r['sent'])})" for t, w, r in thin[:10]) + "</i>"]
+            lines += ["", "<i>داده کم: " + "، ".join(f"#{fa(t)} ({fa(r['sent'])})" for t, r in thin[:10]) + "</i>"]
         kb = _kb(*buttons[:8], [_b("🔙 متن‌ها", "h:texts:0"), _b(*HOME_BTN)])
         return View("\n".join(lines), kb)
 
@@ -9372,13 +9181,13 @@ class Panel:
         return await self.v_text_rank()
 
     async def r_texts(self, cq, args) -> View:
-        return await self.v_texts(_arg(args, 0), tab=args[1] if len(args) > 1 else "l")
+        return await self.v_texts(_arg(args, 0))
 
     @staticmethod
     def _clip(text: str, n: int = 1700) -> str:
         return text if len(text) <= n else text[:n] + "…"
 
-    async def v_text(self, text_id: int, page: int, tab: str = "l", header: str = "") -> View | None:
+    async def v_text(self, text_id: int, page: int, header: str = "") -> View | None:
         r = await self.store.text_by_id(text_id)
         if r is None:
             return None
@@ -9387,58 +9196,27 @@ class Panel:
         lines += [
             f"📝 <b>متن #{fa(r['id'])}</b>   <i>ساخته‌شده {ago(r['created_at'])}</i>",
             "",
-            f"🔗 <b>با لینک</b> — {fa(r['times_sent'] or 0)} بار ارسال",
-            self._numbers(results.get((text_id, True))),
+            f"📤 {fa(text_sends(r))} بار ارسال",
+            self._numbers(results.get(text_id)),
             f"<blockquote>{_esc(self._clip(r['body'] or ''))}</blockquote>",
         ]
-        if not AD_LINK_RE.search(r["body"] or ""):
-            lines.append("<i>ℹ️ این نسخه لینک یا آیدی ندارد.</i>")
-        lines += ["", f"🚫 <b>بدون لینک</b> — {fa(r['sent_nolink'] or 0)} بار ارسال"]
-        if nolink_body(r):
-            lines.append(self._numbers(results.get((text_id, False))))
-        if r["body_nolink"]:
-            lines.append(f"<blockquote>{_esc(self._clip(r['body_nolink']))}</blockquote>")
-        elif nolink_body(r):
-            lines.append("<i>همان متن بالا (لینک ندارد، پس همه‌جا قابل ارسال است).</i>")
-        else:
-            lines.append("⚠️ <i>ندارد؛ در گروه‌های بدون لینک از متن‌های دیگر استفاده می‌شود.</i>")
+        if AD_LINK_RE.search(r["body"] or ""):
+            lines.append("⚠️ این متن لینک یا آیدی @ دارد و ارسال نمی‌شود؛ ویرایشش کن.")
         bio = f"@{r['bio_username']}" if r["bio_username"] else "تنظیم نشده"
         lines += ["", f"👤 آی‌دی بایو: <code>{_esc(bio)}</code>"]
         lines.append(f"🎯 اطلاعات و هدف تبلیغ: {'ثبت شده' if r['ai_context'] else 'تنظیم نشده'}")
-        rows = [[
-            _b("✏️ ویرایش با لینک", f"h:in:tedl:{text_id}"),
-            _b("✏️ ویرایش بدون لینک" if r["body_nolink"] else "➕ افزودن بدون لینک", f"h:in:tedn:{text_id}"),
-        ]]
-        if r["body_nolink"]:
-            rows.append([_b("🗑 حذف نسخه بدون لینک", f"h:tdeln:{text_id}:{page}")])
+        rows = [[_b("✏️ ویرایش", f"h:in:tedl:{text_id}")]]
         rows.append([_b("👤 تنظیم آی‌دی بایو", f"h:in:tbio:{text_id}")])
         rows.append([_b("🎯 اطلاعات و هدف این تبلیغ", f"h:in:adfacts:{text_id}")])
-        rows.append([_b(f"🗑 حذف کل متن #{fa(text_id)}", f"h:tdel:{text_id}:{page}")])
-        rows.append([_b("🔙 متن‌ها", f"h:texts:{page}:{tab}"), _b(*HOME_BTN)])
+        rows.append([_b(f"🗑 حذف متن #{fa(text_id)}", f"h:tdel:{text_id}:{page}")])
+        rows.append([_b("🔙 متن‌ها", f"h:texts:{page}"), _b(*HOME_BTN)])
         return View("\n".join(lines), _kb(*rows))
 
     async def r_text(self, cq, args) -> View:
-        view = await self.v_text(_arg(args, 0), _arg(args, 1), args[2] if len(args) > 2 else "l")
+        view = await self.v_text(_arg(args, 0), _arg(args, 1))
         if view is None:
             view = await self.v_texts(_arg(args, 1))
             view.toast, view.alert = "این متن دیگر وجود ندارد.", True
-        return view
-
-    async def r_tdel_nolink(self, cq, args) -> View:
-        tid, page = _arg(args, 0), _arg(args, 1)
-        r = await self.store.text_by_id(tid)
-        if r is None or not r["body_nolink"]:
-            return await self.r_text(cq, args)
-        text = (f"🗑 <b>حذف نسخه بدون لینکِ متن #{fa(tid)}</b>\n\n"
-                f"<blockquote>{_esc(_short(r['body_nolink'], 300))}</blockquote>\n\n"
-                "نسخه با لینک می‌ماند. مطمئنی؟")
-        return View(text, _kb([_b("✅ بله، حذف کن", f"h:tdeln!:{tid}:{page}"), _b("✖️ انصراف", f"h:text:{tid}:{page}:n")]))
-
-    async def r_tdel_nolink_yes(self, cq, args) -> View:
-        tid, page = _arg(args, 0), _arg(args, 1)
-        await self.store.set_text(tid, clear_nolink=True)
-        view = await self.v_text(tid, page, "n") or await self.v_texts(page)
-        view.toast = "🗑 نسخه بدون لینک حذف شد"
         return view
 
     async def r_tdel(self, cq, args) -> View:
@@ -9447,7 +9225,7 @@ class Panel:
         if r is None:
             return await self.r_text(cq, args)
         text = (
-            f"🗑 <b>حذف کل متن #{fa(tid)}</b> (هر دو نسخه)\n\n"
+            f"🗑 <b>حذف متن #{fa(tid)}</b>\n\n"
             f"<blockquote>{_esc(_short(r['body'], 300))}</blockquote>\n\n"
             "مطمئنی؟"
         )
@@ -9491,7 +9269,7 @@ class Panel:
         ]
         if live:
             lines += ["", "<i>روی هر گروه بزن تا جزئیات و تنظیماتش باز شود.\n"
-                          "عدد کنار نام = ارسال امروز / سقف روزانه · 🔗 با لینک · 🚫 بدون لینک · ❔ نامشخص</i>"]
+                          "عدد کنار نام = ارسال امروز / سقف روزانه</i>"]
         else:
             lines += ["", "هنوز گروهی نیست. با «➕ افزودن گروه» لینک بفرست."]
         multi = len(await self.store.accounts()) > 1
@@ -9503,11 +9281,8 @@ class Panel:
             done = today.get(g["chat_id"], 0)
             dot = "🔴" if done >= limit else "🟢"
             tag = f"[{fa(g['account_id'] or 1)}] " if multi else ""
-            lm = g["link_mode"] or "auto"
-            link = "🔗" if lm == "on" or (lm == "auto" and g["links_ok"] == 1) else (
-                "🚫" if lm == "off" or (lm == "auto" and g["links_ok"] == 0) else "❔")
             buttons.append([_b(
-                f"{dot} {tag}{_short(g['title'] or str(g['chat_id']), 22)}  ·  {fa(done)}/{fa(limit)} {link}",
+                f"{dot} {tag}{_short(g['title'] or str(g['chat_id']), 22)}  ·  {fa(done)}/{fa(limit)}",
                 f"h:grp:{g['chat_id']}:{page}",
             )])
         kb = _kb(
@@ -9562,18 +9337,6 @@ class Panel:
             f"🕐 آخرین ارسال: {ago(g['last_post_at'])}",
             f"🔎 پایش سرنخ: {'روشن' if watched else 'خاموش'}",
         ]
-        mode = g["link_mode"] or "auto"
-        if mode == "on":
-            lines.append("🔗 لینک: همیشه نسخه با لینک <i>(دستی)</i>")
-        elif mode == "off":
-            lines.append("🚫 لینک: همیشه نسخه بدون لینک <i>(دستی)</i>")
-        elif g["links_ok"] == 1:
-            lines.append(f"🔗 لینک: مجاز <i>({_esc(g['links_note'] or 'تشخیص خودکار')})</i>")
-        elif g["links_ok"] == 0:
-            lines.append(f"🚫 لینک: ممنوع <i>({_esc(g['links_note'] or 'تشخیص خودکار')})</i>")
-        else:
-            lines.append("❔ لینک: هنوز مشخص نیست — " + (
-                "اولین ارسال با لینک امتحان می‌شود" if self.st.get("link_probe") else "فعلاً بدون لینک"))
         if g["deleted_posts"]:
             lines.append(f"🗑 پیام‌های پاک‌شده‌ی ما در این گروه: {fa(g['deleted_posts'])}")
         if g["muted_until"] == PERMANENT_MUTE.isoformat(timespec="seconds"):
@@ -9600,11 +9363,6 @@ class Panel:
             ])
             if custom:
                 rows.append([_b(f"↺ برگرد به پیش‌فرض ({fa(default)})", f"h:glim:{chat_id}:{page}:0")])
-            rows.append([
-                _b(("● " if mode == "auto" else "") + "🤖 خودکار", f"h:glink:{chat_id}:{page}:auto"),
-                _b(("● " if mode == "on" else "") + "🔗 با لینک", f"h:glink:{chat_id}:{page}:on"),
-                _b(("● " if mode == "off" else "") + "🚫 بدون لینک", f"h:glink:{chat_id}:{page}:off"),
-            ])
             rows.append([_b(f"🔎 پایش سرنخ: {'روشن ✅' if watched else 'خاموش'}",
                             f"h:gvpn:{chat_id}:{page}")])
             rows.append([_b("📌 نگه‌داشته شده ✅" if g["keep"] else ("✋ خارج نشو، نگه‌دار" if g["prune_at"] else "📌 نگه‌دار"),
@@ -9638,15 +9396,6 @@ class Panel:
             toast = f"سقف روزانه: {fa(new)}"
         view = await self.v_group(chat_id, page)
         view.toast = toast
-        return view
-
-    async def r_glink(self, cq, args) -> View:
-        chat_id, page = _arg(args, 0), _arg(args, 1)
-        mode = args[2] if len(args) > 2 and args[2] in ("auto", "on", "off") else "auto"
-        await self.store.set_link_mode(chat_id, mode)
-        view = await self.v_group(chat_id, page) or await self.v_groups(page)
-        view.toast = {"auto": "🤖 ربات خودش تشخیص می‌دهد", "on": "🔗 همیشه با لینک",
-                      "off": "🚫 همیشه بدون لینک"}[mode]
         return view
 
     async def r_report_now(self, cq, args) -> View:
@@ -9692,12 +9441,6 @@ class Panel:
         n = await self.store.clear_prunes()
         view = await self.v_prune()
         view.toast = f"✋ خروج از {fa(n)} گروه لغو شد (دور بعد دوباره بررسی می‌شوند)"
-        return view
-
-    async def r_link_reset(self, cq, args) -> View:
-        n = await self.store.reset_link_detection()
-        view = await self.v_setcat("link")
-        view.toast = f"🔄 تشخیص لینک برای {fa(n)} گروه از اول انجام می‌شود"
         return view
 
     async def r_gvpn(self, cq, args) -> View:
@@ -9942,8 +9685,6 @@ class Panel:
             return "خاموش" if not value else ("هر روز" if value == 1 else f"هر {fa(value)} روز")
         if key == "lead_reply_pv":
             return "پیوی" if value else "ریپلای در گروه"
-        if key == "link_probe":
-            return "اول با لینک امتحان شود" if value else "بدون لینک تا مشخص شود"
         if key in Settings.BOOLEAN:
             return "روشن" if value else "خاموش"
         if key == "lead_cooldown_h" and not value:
@@ -9970,7 +9711,7 @@ class Panel:
             f"فاصله {fa(st.get('join_gap_min'))} تا {fa(st.get('join_gap_max'))} دقیقه",
             f"🎤 ویس: {fa(st.get('voice_pct'))}٪ ارسال‌ها",
             f"🧹 پاکسازی کم‌فعالیت‌ها: {self.fmt('auto_leave')}",
-            f"🔗 ارسال لینک‌دار: {self.fmt('ad_links')}  ·  👤 تغییر بایو: {self.fmt('ad_bio')}",
+            f"👤 تغییر بایو: {self.fmt('ad_bio')}",
             f"⏱ حداقل ۱۰ دقیقه بین تبلیغ‌ها: {self.fmt('ad_gap_floor')}",
             f"🌱 گرم‌کردن اکانت جدید: {self.fmt('warmup_days')} از {self.fmt('warmup_start')}  ·  ترمز خودکار: {self.fmt('auto_brake')}",
             f"🤖 جواب خودکار رایگان: {self.fmt('free_reply')}  ·  📬 گزارش: {self.fmt('report_on')} ساعت {self.fmt('report_hour')}  ·  💾 بکاپ: {self.fmt('backup_days')}",
@@ -10013,7 +9754,7 @@ class Panel:
                 "• از همان اکانتی که پیام را دیده، به‌صورت ریپلای روی پیام همان نفر در گروه",
                 "• هر نفر حداکثر یک بار در هر بازه سرنخ (مثل گزارش‌ها)",
                 "• بین دو جواب خودکار هر اکانت حداقل ۳۰ ثانیه فاصله",
-                "• اگر متن لینک یا آیدی دارد، در گروه‌هایی که لینک ممنوع است فرستاده نمی‌شود تا اکانت سکوت نشود",
+                "• متن نباید لینک یا آیدی @ داشته باشد؛ وگرنه فرستاده نمی‌شود تا اکانت سکوت نشود",
                 f"• گزارش این درخواست‌ها به گروه مدیریت جداگانه است: {self.fmt('lead_free')}",
             ]
         elif cat == "report":
@@ -10025,20 +9766,6 @@ class Panel:
                 f"آخرین گزارش: {jalali_label(last_r) if last_r else 'هنوز نه'}",
                 f"آخرین بکاپ: {ago(last_b) if last_b else 'هنوز نه'}",
                 "<i>نشست اکانت‌ها و .env داخل بکاپ نیست؛ آن‌ها دسترسی کامل به اکانت‌ها هستند.</i>",
-            ]
-        elif cat == "link":
-            ls = await self.store.link_summary()
-            lines += [
-                "",
-                self.HINTS["ad_links"],
-                "آی‌دی بایو را در صفحهٔ هر متن تبلیغ وارد کن. روشن کردن تغییر بایو، بایوی حساب فرستنده را با آن آی‌دی جایگزین می‌کند.",
-                "", f"گروه‌ها: 🔗 {fa(ls['yes'])} با لینک  ·  🚫 {fa(ls['no'])} بدون لینک  ·  ❔ {fa(ls['unknown'])} نامشخص",
-                "",
-                "<b>تشخیص خودکار:</b>",
-                "۱. قبل از اولین ارسال، قوانین و ۴۰ پیام آخر گروه خوانده می‌شود (فقط خواندن).",
-                "۲. بعد از هر ارسالِ لینک‌دار، یک و نیم دقیقه بعد چک می‌شود پیام هنوز هست یا پاک شده؛ "
-                "اگر پاک شده باشد، آن گروه از آن به بعد نسخه بدون لینک می‌گیرد.",
-                "برای هر گروه هم می‌شود در صفحه خودش دستی «همیشه با لینک» یا «همیشه بدون لینک» گذاشت.",
             ]
         elif cat == "warm":
             warming = [p.label for p in self.mgr.online() if p.speed.warm_day is not None]
@@ -10086,6 +9813,7 @@ class Panel:
                 "<b>قانون‌ها:</b>",
                 f"• فقط گروهی که حداقل {fa(max(3, self.cfg.judge_after_days))} روز عضوش بوده‌ایم",
                 "• کم‌پیام بودن قبل از خروج از خود تلگرام هم چک می‌شود",
+                "• بعد از هفتهٔ اول عضویت، گروهی که از حداقل ۶ تبلیغ نصف یا بیشترش پاک شده هم در صف خروج می‌رود",
                 "• گروه «📌 نگه‌دار» شده و گروهی که در ۳۰ روز اخیر سرنخ داده دست نمی‌خورد",
                 "• اول خبر می‌دهد و ۲۴ ساعت صبر می‌کند؛ حداکثر ۱۰ خروج در روز برای هر اکانت",
                 "",
@@ -10107,8 +9835,6 @@ class Panel:
             rows.append([_b(f"{label}:  {self.fmt(key)}", f"h:hint:{key}")])
             rows.append([_b(f"➖ {fa(step)}", f"h:setn:{key}:-1"), _b(f"➕ {fa(step)}", f"h:setn:{key}:1")])
         rows.append([_b("↺ بازگشت به پیش‌فرض", f"h:setrst:{cat}")])
-        if cat == "link":
-            rows.insert(-1, [_b("🔄 تشخیص دوباره همه گروه‌ها", "h:lreset")])
         if cat == "prune":
             rows.insert(-1, [_b("🧹 گروه‌های در صف خروج", "h:prune")])
         if cat == "free":
@@ -10312,21 +10038,18 @@ class Panel:
                  "یا یک پست فوروارد کن که لینک دارد."),
         "voice": ("🎤 <b>افزودن ویس</b>",
                   "یک ویس یا فایل صوتی بفرست."),
-        "text": ("📝 <b>افزودن متن جدید</b> — مرحله ۱ از ۲",
-                 "نسخه <b>با لینک</b> را بفرست (با آیدی یا لینک کانال/ربات).\n\nبعدش نسخه بدون لینک را می‌پرسم."),
-        "tnl": ("🚫 <b>نسخه بدون لینک</b> — مرحله ۲ از ۲",
-                "همین تبلیغ را <b>بدون هیچ لینک و آیدی @</b> بفرست؛ مثلاً به‌جای آیدی بنویس «پیوی پیام بدید».\n"
-                "این نسخه در گروه‌هایی فرستاده می‌شود که لینک را پاک می‌کنند."),
-        "tedl": ("✏️ <b>ویرایش نسخه با لینک</b>", "متن جدید را بفرست؛ جای نسخه فعلی را می‌گیرد."),
-        "tedn": ("✏️ <b>نسخه بدون لینک</b>", "متن جدید را <b>بدون لینک و آیدی @</b> بفرست؛ جای نسخه فعلی را می‌گیرد."),
+        "text": ("📝 <b>افزودن متن جدید</b>",
+                 "متن تبلیغ را <b>بدون لینک و آیدی @</b> بفرست؛ مثلاً به‌جای آیدی بنویس «پیوی پیام بدید»."),
+        "tedl": ("✏️ <b>ویرایش متن</b>",
+                 "متن جدید را <b>بدون لینک و آیدی @</b> بفرست؛ جای متن فعلی را می‌گیرد."),
         "tbio": ("👤 <b>آی‌دی بایو برای این تبلیغ</b>",
                  "آی‌دی یا لینک عمومی کانال را بفرست، مثلاً <code>@YourChannel</code>. برای پاک کردن آی‌دی، <code>-</code> بفرست."),
         "adfacts": ("🎯 <b>اطلاعات و هدف این تبلیغ</b>",
                     "نام سرویس یا کانال، مخاطب، قیمت یا شرایط واقعی و هدف پاسخ را در یک پیام بفرست. "
                     "می‌توانی چند خط بنویسی. برای پاک کردن، <code>-</code> بفرست."),
         "freetxt": ("🤖 <b>متن جواب خودکار به درخواست رایگان</b>",
-                    "متن را بفرست؛ مثلاً معرفی ربات کانفیگ رایگانت. هرجا <code>{name}</code> بنویسی اسم همان نفر جایش می‌نشیند.\n\n"
-                    "مثال: <code>سلام {name} جان 🌹 کانفیگ رایگان و تست‌شده رو از @YourFreeBot بگیر</code>"),
+                    "متن را <b>بدون لینک و آیدی @</b> بفرست. هرجا <code>{name}</code> بنویسی اسم همان نفر جایش می‌نشیند.\n\n"
+                    "مثال: <code>سلام {name} جان 🌹 کانفیگ رایگان و تست‌شده داریم؛ پیوی پیام بده</code>"),
         "leadapi": ("🔗 <b>آدرس API مدل</b>",
                     "آدرس OpenAI-compatible را بفرست، مثل <code>http://127.0.0.1:8080/v1</code>. "
                     "برای پاک کردن آدرس، <code>-</code> بفرست."),
@@ -10370,7 +10093,7 @@ class Panel:
         "text": "h:texts:0", "join": "h:queue", "source": "h:sources:0",
         "coopgroup": "h:cgroups:0", "voice": "h:voices",
     }
-    STEP_LABEL = {"tnl": "⏭ بعداً اضافه می‌کنم", "radar": "✔️ پایان"}
+    STEP_LABEL = {"radar": "✔️ پایان"}
 
     def is_awaited(self, m: Message) -> bool:
         """aiogram filter: is this message the answer to an open prompt?"""
@@ -10403,12 +10126,11 @@ class Panel:
             row = await self.store.account(_arg([arg], 0))
             if row is None or row["removed_at"]:
                 return View(toast="این اکانت فعال نیست.", alert=True)
-        elif base in ("tedl", "tedn", "adfacts"):
+        elif base in ("tedl", "adfacts"):
             r = await self.store.text_by_id(_arg([arg], 0))
             if r is None:
                 return View(toast="این متن دیگر وجود ندارد.", alert=True)
-            field = {"tedl": "body", "tedn": "body_nolink", "adfacts": "ai_context"}[base]
-            now = r[field]
+            now = r["body" if base == "tedl" else "ai_context"]
         elif base == "leadfacts":
             now = await self.c.lead_ai.business_context()
         elif base in ("aibusiness", "aibizterms", "aibiztone") and (business_id := _arg([arg], 0)):
@@ -10437,11 +10159,8 @@ class Panel:
     async def r_cancel(self, cq, args) -> View:
         self._waiting.pop((cq.message.chat.id, cq.from_user.id), None)
         mode, _, arg = ":".join(args).partition(":")
-        if mode in ("tnl", "tedl", "tedn", "tbio", "adfacts"):
-            view = await self.v_text(_arg([arg], 0), 0, "n" if mode in ("tnl", "tedn") else "l") or await self.v_texts(0)
-            if mode == "tnl":
-                view.toast = "⏭ بعداً از صفحه همین متن «➕ افزودن بدون لینک» را بزن"
-                return view
+        if mode in ("tedl", "tbio", "adfacts"):
+            view = await self.v_text(_arg([arg], 0), 0) or await self.v_texts(0)
         elif mode == "text":
             view = await self.v_texts(0)
         elif mode == "join":
@@ -10479,9 +10198,7 @@ class Panel:
         mode, _, arg = full_mode.partition(":")
         takers = {
             "text": lambda m, a: self._take_text(m),
-            "tnl": lambda m, a: self._take_text_version(m, a, "tnl"),
-            "tedl": lambda m, a: self._take_text_version(m, a, "tedl"),
-            "tedn": lambda m, a: self._take_text_version(m, a, "tedn"),
+            "tedl": self._take_text_version,
             "tbio": self._take_text_bio,
             "adfacts": self._take_lead_ai_context,
             "join": lambda m, a: self._take_links(m),
@@ -10544,38 +10261,33 @@ class Panel:
         if view.text:
             await m.answer(view.text, parse_mode=ParseMode.HTML, reply_markup=view.kb)
 
-    async def _take_text(self, m: Message) -> tuple[View, bool | str]:
+    @staticmethod
+    def _link_refusal(body: str) -> View | None:
+        """What to answer when a text meant for groups has a link, or None."""
+        found = AD_LINK_RE.search(body)
+        if found is None:
+            return None
+        return View(f"⚠️ {TEXT_HAS_LINK}.\nاین قسمت: <code>{_esc(found.group(0)[:60])}</code>\nاصلاحش کن و دوباره بفرست.")
+
+    async def _take_text(self, m: Message) -> tuple[View, bool]:
         body = (m.text or m.caption or "").strip()
         if not body:
-            return View("⚠️ این پیام متن نداشت. نسخه با لینک را بفرست."), False
+            return View("⚠️ این پیام متن نداشت؛ دوباره بفرست."), False
+        if refusal := self._link_refusal(body):
+            return refusal, False
         tid = await self.store.add_text(body)
-        if not AD_LINK_RE.search(body):
-            view = await self.v_text(tid, 0, header=(
-                f"✅ <b>متن #{fa(tid)} ذخیره شد.</b>\nℹ️ لینک یا آیدی ندارد، پس همین متن در گروه‌های بدون لینک هم "
-                "فرستاده می‌شود و نسخه دوم لازم نیست.\n"))
-            return view, True
-        title, body_text = self.PROMPTS["tnl"]
-        return View(f"✅ <b>نسخه با لینکِ متن #{fa(tid)} ذخیره شد.</b>\n\n{title}\n{_SEP}\n{body_text}"), f"tnl:{tid}"
+        return await self.v_text(tid, 0, header=f"✅ <b>متن #{fa(tid)} ذخیره شد.</b>\n"), True
 
-    async def _take_text_version(self, m: Message, arg: str, mode: str) -> tuple[View, bool]:
+    async def _take_text_version(self, m: Message, arg: str) -> tuple[View, bool]:
         tid = _arg([arg], 0)
         body = (m.text or m.caption or "").strip()
         if not body:
             return View("⚠️ این پیام متن نداشت؛ دوباره بفرست."), False
-        if await self.store.text_by_id(tid) is None:
+        if refusal := self._link_refusal(body):
+            return refusal, False
+        if not await self.store.set_text(tid, body):
             return View("⚠️ این متن دیگر وجود ندارد.", _kb([_b("🔙 متن‌ها", "h:texts:0"), _b(*HOME_BTN)])), True
-        if mode in ("tnl", "tedn"):
-            found = AD_LINK_RE.search(body)
-            if found:
-                return View(f"⚠️ این متن هنوز لینک یا آیدی دارد: <code>{_esc(found.group(0)[:60])}</code>\n"
-                            "نسخه بدون لینک نباید هیچ لینک یا آیدی @ داشته باشد. اصلاحش کن و دوباره بفرست."), False
-            await self.store.set_text(tid, nolink=body)
-            header = (f"✅ <b>متن #{fa(tid)} کامل شد</b> (هر دو نسخه).\n" if mode == "tnl"
-                      else "✏️ <b>نسخه بدون لینک ذخیره شد.</b>\n")
-            return await self.v_text(tid, 0, "n", header=header), True
-        await self.store.set_text(tid, link=body)
-        note = "" if AD_LINK_RE.search(body) else "ℹ️ این نسخه لینک یا آیدی ندارد.\n"
-        return await self.v_text(tid, 0, "l", header="✏️ <b>نسخه با لینک ذخیره شد.</b>\n" + note), True
+        return await self.v_text(tid, 0, header="✏️ <b>متن ذخیره شد.</b>\n"), True
 
     async def _take_text_bio(self, m: Message, arg: str) -> tuple[View, bool]:
         text_id = _arg([arg], 0)
@@ -10704,7 +10416,10 @@ class Panel:
         if len(body) > 3000:
             return View("⚠️ خیلی طولانی است؛ حداکثر ۳۰۰۰ حرف."), False
         tid = await self.store.add_template(body)
-        return await self.v_templates(header=f"✅ <b>پاسخ #{fa(tid)} ذخیره شد.</b>\n"), True
+        header = f"✅ <b>پاسخ #{fa(tid)} ذخیره شد.</b>\n"
+        if AD_LINK_RE.search(body):
+            header += "⚠️ لینک یا آیدی @ دارد؛ فقط در پیوی قابل ارسال است، نه در گروه.\n"
+        return await self.v_templates(header=header), True
 
     async def _take_free_text(self, m: Message) -> tuple[View, bool]:
         body = (m.text or m.caption or "").strip()
@@ -10712,6 +10427,8 @@ class Panel:
             return View("⚠️ این پیام متن نداشت."), False
         if len(body) > 1000:
             return View("⚠️ خیلی طولانی است؛ حداکثر ۱۰۰۰ حرف."), False
+        if refusal := self._link_refusal(body):
+            return refusal, False
         await self.store.set("free_reply_text", body)
         view = await self.v_setcat("free")
         view.text = "✅ <b>متن جواب ذخیره شد.</b>\n" + view.text
@@ -11373,7 +11090,7 @@ async def cmd_list_texts(cfg: Config) -> None:
     if not rows:
         print("هیچ متنی ثبت نشده. از پیوی ربات با /addtext اضافه کن.")
     for r in rows:
-        print(f"#{r['id']} ({r['times_sent']} بار)\n{r['body']}\n{'-'*50}")
+        print(f"#{r['id']} ({text_sends(r)} بار)\n{r['body']}\n{'-'*50}")
     store.close()
 
 

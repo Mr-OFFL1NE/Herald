@@ -169,34 +169,26 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.send_message.await_count, 1)
         await self.manager.stop(self.account_id)
 
-    async def test_global_switch_overrides_group_links_and_skips_unsafe_alternatives(self):
+    async def test_ads_are_sent_as_plain_text_and_texts_with_links_are_refused(self):
         await self.settings.set("ad_gap_floor", 0)
-        await self.store.set_link_mode(self.chat_id, "on")
         text_id = self.text["id"]
-        await self.store.set_text(text_id, link="VPN https://t.me/YourChannel", nolink="Free VPN")
-        await self.settings.set("ad_links", 0)
+        await self.store.set_text(text_id, "Free VPN")
         text = await self.store.text_by_id(text_id)
-        self.assertTrue((await self.poster.post_once(self.stale_group, text, with_link=True))[0])
+        self.assertTrue((await self.poster.post_once(self.stale_group, text))[0])
         self.client.send_message.assert_awaited_once_with(
             self.chat_id, "Free VPN", link_preview=False, parse_mode=None,
         )
 
-        await self.store.set_text(text_id, nolink="Visit example.de")
-        text = await self.store.text_by_id(text_id)
-        self.assertIsNone(herald.nolink_body(text))
-        self.assertFalse((await self.poster.post_once(self.stale_group, text, with_link=True))[0])
+        for body in ("Visit example.de", "VPN https://t.me/YourChannel"):
+            await self.store.set_text(text_id, body)
+            text = await self.store.text_by_id(text_id)
+            self.assertIsNone(await herald.pick_text(self.store))
+            self.assertFalse((await self.poster.post_once(self.stale_group, text))[0])
         self.assertEqual(self.client.send_message.await_count, 1)
-
-        await self.settings.set("ad_links", 1)
-        self.assertTrue((await self.poster.post_once(self.stale_group, text, with_link=True))[0])
-        self.client.send_message.assert_awaited_with(
-            self.chat_id, "VPN https://t.me/YourChannel", link_preview=False,
-        )
 
     async def test_bio_follows_each_successfully_sent_text_and_can_be_disabled(self):
         await self.settings.set("ad_gap_floor", 0)
         await self.settings.set("ad_bio", 1)
-        await self.settings.set("ad_links", 0)
         second_id = await self.store.add_text("Second ad")
         await self.store.set_text_bio(self.text["id"], "FreeVpnChannel")
         await self.store.set_text_bio(second_id, "OtherChannel")
