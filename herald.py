@@ -665,6 +665,8 @@ class Config:
         self.proxy_subscription_url = os.getenv("PROXY_SUBSCRIPTION_URL", "").strip()
         self.proxy_source_interval = max(60, _env_int("PROXY_SOURCE_INTERVAL", 21600))
         self.proxy_pool_min = max(0, _env_int("PROXY_POOL_MIN", 5))
+        self.proxy_ban_hours = max(1, _env_int("PROXY_BAN_HOURS", 24))
+        self.proxy_direct_max = max(60, _env_int("PROXY_DIRECT_MAX", 3600))
 
         # Limits on the ads of all accounts together (see docs/pacing.md); 0 turns one off.
         self.global_ad_gap = max(0, _env_int("GLOBAL_AD_GAP_SECONDS", 60))
@@ -2576,11 +2578,24 @@ class Store:
 
     async def proxy_info(self, account_id: int) -> dict[str, Any]:
         """What the table has no column for: direct, failing_since (Unix time) and ip."""
-        return {"direct": False, "failing_since": 0, "ip": ""} | json.loads(
+        return {"direct": False, "failing_since": 0, "direct_since": 0, "ip": ""} | json.loads(
             await self.get(f"proxy_info:{account_id}") or "{}")
 
     async def set_proxy_info(self, account_id: int, **fields: Any) -> None:
         await self.set(f"proxy_info:{account_id}", json.dumps(await self.proxy_info(account_id) | fields))
+
+    async def proxy_infos(self) -> dict[int, dict[str, Any]]:
+        """Every account's proxy details, for the exit-IP collision check."""
+        rows = await self.q("SELECT key,value FROM settings WHERE key LIKE 'proxy_info:%'")
+        out: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            try:
+                account_id = int(row["key"].split(":", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            out[account_id] = {"direct": False, "failing_since": 0, "direct_since": 0, "ip": ""} | json.loads(
+                row["value"] or "{}")
+        return out
 
     # -- proxy pool --------------------------------------------------------
 
@@ -4244,8 +4259,18 @@ class Poster:
         last = await self.store.last_account_post_since(self.account_id, now - floor)
         return max(0, math.ceil((last + floor - now).total_seconds())) if last else 0
 
+    async def proxy_daily_cap(self) -> int:
+        """The account's ad cap; half of it while it is on a temporary direct connection."""
+        cap = self.st.get("posts_per_account")
+        if cap and await self.proxy_direct_active():
+            cap = max(1, (cap + 1) // 2)
+        return cap
+
+    async def proxy_direct_active(self) -> bool:
+        return bool(self.cfg.proxy_enabled and (await self.store.proxy_info(self.account_id)).get("direct"))
+
     async def ad_daily_limit_reached(self) -> bool:
-        return await self.store.account_posts_today(self.account_id) >= self.st.get("posts_per_account")
+        return await self.store.account_posts_today(self.account_id) >= await self.proxy_daily_cap()
 
     async def _post_ad(self, group: sqlite3.Row, text: sqlite3.Row) -> tuple[bool, str]:
         chat_id = group["chat_id"]
@@ -4253,6 +4278,8 @@ class Poster:
             return False, error
         group = await self.store.group(chat_id) or group
         limit = group_day_limit(group, self.st)
+        if await self.proxy_direct_active():
+            limit = max(1, (limit + 1) // 2)
         if await self.store.posts_today(chat_id) >= limit:
             return False, "سقف ارسال امروز این گروه پر شده."
         if await self.ad_daily_limit_reached():
@@ -5827,10 +5854,13 @@ class Accounts:
             return ""
         row = await self.store.account_proxy(poster.account_id)
         if row is None:
-            if not self.proxy_pool():
-                return PROXY_POOL_EMPTY
-            # With every proxy taken, the account may advertise directly.
-            return "این اکانت هنوز پروکسی ندارد؛ تبلیغ بعد از تخصیص پروکسی شروع می‌شود." if await self._free_proxies() else ""
+            return PROXY_POOL_EMPTY if not self.proxy_pool() else "این اکانت هنوز پروکسی ندارد؛ تبلیغ بعد از تخصیص پروکسی شروع می‌شود."
+        info = await self.store.proxy_info(poster.account_id)
+        if info["direct"]:
+            started = info.get("direct_since") or info.get("failing_since") or 0
+            if not started or time.time() - started >= self.cfg.proxy_direct_max:
+                return "اتصال مستقیم موقت تمام شد؛ تبلیغ تا برگشت پروکسی متوقف است."
+            return ""
         if not row["enabled"]:
             return "پروکسی این اکانت خاموش است و تبلیغ نمی‌فرستد."
         if row["state"] != "ok":
@@ -5932,6 +5962,15 @@ class Accounts:
                 account_id, enabled=int(on), state="ok" if on else "off", fail_count=0, ok_count=0)
             await self.store.set_proxy_info(account_id, direct=False, failing_since=0)
 
+    async def _ip_used_elsewhere(self, account_id: int, ip: str) -> bool:
+        """Another account already exits through this address."""
+        if not ip:
+            return False
+        for other, info in (await self.store.proxy_infos()).items():
+            if other != account_id and info.get("ip") == ip:
+                return True
+        return False
+
     async def check_account_proxy(self, account_id: int, *, manual: bool = False) -> bool | None:
         """Test the account's proxy and act on the result; None when there is nothing to test."""
         async with self._proxy_checks.setdefault(account_id, asyncio.Lock()):
@@ -5940,9 +5979,9 @@ class Accounts:
                 return None
             entry = self.proxy_pool().get(row["proxy_url"])
             works = entry is not None and await check_proxy(entry)
-            ip = ""
-            if works and (manual or row["state"] != "ok" or not (await self.store.proxy_info(account_id))["ip"]):
-                ip = await proxy_exit_ip(entry)
+            ip = await proxy_exit_ip(entry) if works and entry is not None else ""
+            if works and (not ip or await self._ip_used_elsewhere(account_id, ip)):
+                works = False
             now = await self.store.account_proxy(account_id)
             if now is None or not now["enabled"] or now["proxy_url"] != row["proxy_url"]:
                 return works  # the panel changed it during the test
@@ -5969,11 +6008,35 @@ class Accounts:
         if count < self.cfg.proxy_recover_threshold:
             return
         if (await self.store.proxy_info(account_id))["direct"]:
+            await self.store.unban_proxy(row["proxy_url"])
             if await self.change_account_proxy(account_id, "back") != "saved":
                 return  # the next check tries again
+            await self.store.set_proxy_info(account_id, direct_since=0)
         else:
             await self.store.update_account_proxy(account_id, state="ok")
         await self._say(f"🟢 {await self._proxy_label(account_id)}: پروکسی دوباره وصل شد و تبلیغ ادامه پیدا می‌کند.")
+
+    async def _failover_to_next_proxy(self, account_id: int, old_url: str, old_ip: str) -> bool:
+        """Give the account the next free working proxy and keep it only when the exit IP changed."""
+        for _ in range(3):
+            result = await self.change_account_proxy(account_id, "new")
+            if result != "saved":
+                return False
+            row = await self.store.account_proxy(account_id)
+            entry = self.proxy_pool().get(row["proxy_url"]) if row is not None else None
+            new_ip = await proxy_exit_ip(entry) if entry is not None else ""
+            changed = bool(new_ip) and new_ip != old_ip and not await self._ip_used_elsewhere(account_id, new_ip)
+            if changed:
+                await self.store.set_proxy_info(account_id, ip=new_ip, direct=False, direct_since=0, failing_since=0)
+                await self.store.update_account_proxy(account_id, state="ok")
+                await self.store.log_proxy_switch(account_id, old_url, row["proxy_url"], "failover")
+                await self._say(f"🟠 {await self._proxy_label(account_id)}: پروکسی خراب کنار گذاشته شد و اکانت "
+                                f"به پروکسی بعدی با IP خروجی {new_ip} رفت.")
+                return True
+            if row is not None:
+                await self.store.ban_proxy(row["proxy_url"], time.time() + self.cfg.proxy_ban_hours * 3600)
+                old_url, old_ip = row["proxy_url"], new_ip or old_ip
+        return False
 
     async def _proxy_failed(self, row: sqlite3.Row) -> None:
         account_id, count = row["account_id"], row["fail_count"] + 1
@@ -5981,20 +6044,27 @@ class Accounts:
         since = info["failing_since"] or time.time()
         await self.store.update_account_proxy(account_id, fail_count=count, ok_count=0, last_fail=utcnow())
         await self.store.set_proxy_info(account_id, failing_since=since)
-        if row["state"] == "ok":
-            if count < self.cfg.proxy_fail_threshold:
-                return
-            await self.store.update_account_proxy(account_id, state="degraded")
-            await self.refresh_proxy_blocks()  # stop ads before anything slow
-            await self._say(f"🟠 {await self._proxy_label(account_id)}: پروکسی {fa(count)} بار پشت‌سرهم جواب نداد؛ "
-                            "تبلیغ این اکانت متوقف شد.")
-        if not info["direct"] and time.time() - since >= self.cfg.proxy_direct_after:
+        if count < self.cfg.proxy_fail_threshold:
+            return
+        if count > self.cfg.proxy_fail_threshold and info["direct"]:
+            return  # already on the temporary direct connection
+        await self.store.update_account_proxy(account_id, state="degraded")
+        old_url, old_ip = row["proxy_url"], info.get("ip") or ""
+        if not info["direct"]:
+            await self.store.ban_proxy(old_url, time.time() + self.cfg.proxy_ban_hours * 3600)
+        switched = await self._failover_to_next_proxy(account_id, old_url, old_ip)
+        if not switched and self.cfg.proxy_subscription_url:
+            await self.source_round()
+            switched = await self._failover_to_next_proxy(account_id, old_url, old_ip)
+        if not switched and not info["direct"]:
             if await self.change_account_proxy(account_id, "direct") == "saved":
-                await self._say(f"🟠 {await self._proxy_label(account_id)}: پروکسی همچنان قطع است و اکانت موقتاً "
-                                "مستقیم وصل شد. پیام‌ها و پاسخ‌ها کار می‌کنند؛ تبلیغ تا برگشت پروکسی متوقف است.")
+                await self.store.set_proxy_info(account_id, direct=True, direct_since=time.time())
+                await self._say(f"🟠 {await self._proxy_label(account_id)}: پروکسی آزادی نماند و اکانت موقتاً مستقیم "
+                                "وصل شد؛ تبلیغ با نصف سقف و حداکثر یک ساعت ادامه دارد.")
+        await self.refresh_proxy_blocks()
 
     async def proxy_round(self) -> None:
-        """Check every proxy, then give one to each connected account that has none."""
+        """Check every proxy, then give one to each account that has none (even a paused one)."""
         for account in await self.store.accounts():
             account_id = account["id"]
             if account["status"] == "needs_login":
@@ -6002,8 +6072,16 @@ class Accounts:
             try:
                 if await self._account_proxy(account_id) is not None:
                     await self.check_account_proxy(account_id)
-                elif (poster := self.posters.get(account_id)) is not None and poster.online and await self._free_proxies():
-                    await self.change_account_proxy(account_id, "new")
+                else:
+                    poster = self.posters.get(account_id)
+                    if poster is not None and poster.online:
+                        if await self._free_proxies():
+                            await self.change_account_proxy(account_id, "new")
+                    else:
+                        entry = await self._reserve_proxy()
+                        if entry is not None:
+                            await self.store.assign_account_proxy(account_id, entry.key)
+                            self._unreserve(entry)
             except Exception as error:
                 log.error("proxy check of account %s failed (%s)", account_id, type(error).__name__)
         await self.refresh_proxy_blocks()

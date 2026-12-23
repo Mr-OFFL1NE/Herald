@@ -154,7 +154,7 @@ class AssignmentTests(ProxyCase):
         await self.start()
         await self.start(second)
         self.assertIsNone(self.route(second))
-        self.assertEqual(self.mgr.poster(second).advertise_guard(), "")  # nothing is free
+        self.assertIn("هنوز پروکسی ندارد", self.mgr.poster(second).advertise_guard())  # never direct for ads
         await self.mgr.remove(self.aid)
         self.assertIn("هنوز پروکسی ندارد", self.mgr.poster(second).advertise_guard())
         await self.mgr.proxy_round()
@@ -241,19 +241,20 @@ class HealthTests(ProxyCase):
         await self.start()
         self.dead = {1001}
 
-    async def test_three_failures_stop_ads(self):
+    async def test_three_failures_ban_and_switch(self):
         for count in (1, 2):
             await self.proxy_fails()
             self.assertEqual(((await self.row())["state"], (await self.row())["fail_count"]), ("ok", count))
-            self.assertEqual(self.mgr.poster(self.aid).advertise_guard(), "")
         await self.proxy_fails()
-        self.assertEqual((await self.row())["state"], "degraded")
-        self.assertIsNotNone((await self.row())["last_fail"])
-        self.assertEqual(self.route(), 1001)  # ten minutes have not passed
+        row = await self.row()
+        self.assertEqual((row["proxy_url"], row["state"]), (key(1002), "ok"))
+        self.assertEqual(self.route(), 1002)
+        self.assertIn(key(1001), await self.store.proxy_bans())
+        switches = await self.store.proxy_switches(self.aid)
+        self.assertEqual((switches[0]["old_proxy"], switches[0]["new_proxy"], switches[0]["reason"]),
+                         (key(1001), key(1002), "failover"))
         poster = self.mgr.poster(self.aid)
-        self.assertFalse((await poster.post_once(await self.group(), await self.ad()))[0])
-        poster.client.send_message.assert_not_awaited()
-        self.assertEqual(poster.reply_guard(), "")
+        self.assertEqual((poster.proxy_block, poster.advertise_guard()), ("", ""))
         self.mgr.notify.assert_awaited_once()
 
     async def test_a_success_starts_the_count_again(self):
@@ -267,29 +268,38 @@ class HealthTests(ProxyCase):
         row = await self.row()
         self.assertEqual((row["state"], row["fail_count"], row["ok_count"]), ("ok", 2, 0))
 
-    async def degrade_to_direct(self):
+    async def test_same_exit_ip_is_not_accepted(self):
+        second = await self.account("two", 20)
+        await self.store.assign_account_proxy(second, key(1002))
+        await self.store.set_proxy_info(second, ip="203.0.113.7")
+        await self.mgr.check_account_proxy(self.aid)
+        self.assertEqual((await self.row())["fail_count"], 1)
+
+    async def make_direct(self):
+        self.pool(1001)  # no other free proxy to switch to
+        self.dead = {1001}
         for _ in range(3):
             await self.proxy_fails()
-        await self.proxy_fails(first_failure_age=599)
-        self.assertEqual(self.route(), 1001)
-        await self.proxy_fails(first_failure_age=600)
         self.assertIsNone(self.route())
 
-    async def test_ten_minutes_of_failure_connect_directly(self):
-        await self.degrade_to_direct()
-        self.assertEqual((await self.row())["state"], "degraded")
-        self.assertIn("قطع است", self.mgr.poster(self.aid).advertise_guard())
+    async def test_direct_only_when_no_proxy_is_free(self):
+        await self.make_direct()
+        row = await self.row()
+        self.assertEqual((row["state"], self.route()), ("degraded", None))
+        self.assertIn(key(1001), await self.store.proxy_bans())
         text = (await self.panel.v_account(self.aid)).text
         self.assertIn("🟠 قطع؛ اتصال موقتاً مستقیم", text)
         self.assertIn("🌐 پروکسی قطع", (await self.panel.v_home()).text)
-        clients = len(self.clients)
-        await self.proxy_fails()
-        self.assertEqual(len(self.clients), clients)  # already direct
-        await self.mgr.reconnect(self.aid)
-        self.assertIsNone(self.route())  # a restart keeps it
+        poster = self.mgr.poster(self.aid)
+        self.assertEqual(poster.proxy_block, "")
+        cap = self.st.get("posts_per_account")
+        self.assertEqual(await poster.proxy_daily_cap(), max(1, (cap + 1) // 2))
+        await self.store.set_proxy_info(self.aid, direct_since=time.time() - self.cfg.proxy_direct_max - 1)
+        await self.mgr.refresh_proxy_blocks()
+        self.assertIn("اتصال مستقیم موقت تمام شد", poster.advertise_guard())
 
     async def test_two_successes_return_to_the_proxy(self):
-        await self.degrade_to_direct()
+        await self.make_direct()
         self.dead.clear()
         await self.mgr.check_account_proxy(self.aid)
         self.assertEqual((self.route(), (await self.row())["state"]), (None, "degraded"))
@@ -297,12 +307,11 @@ class HealthTests(ProxyCase):
         self.assertEqual((self.route(), (await self.row())["state"]), (1001, "ok"))
         self.assertEqual(self.mgr.poster(self.aid).advertise_guard(), "")
 
-    async def test_recovery_before_the_direct_switch_keeps_the_connection(self):
-        for _ in range(3):
-            await self.proxy_fails()
+    async def test_recovery_before_threshold_keeps_the_connection(self):
+        await self.proxy_fails()
+        await self.proxy_fails()
         self.dead.clear()
-        for _ in range(2):
-            await self.mgr.check_account_proxy(self.aid)
+        await self.mgr.check_account_proxy(self.aid)
         self.assertEqual(((await self.row())["state"], len(self.clients)), ("ok", 1))
         self.assertEqual(self.mgr.poster(self.aid).advertise_guard(), "")
 
