@@ -44,6 +44,7 @@ from telethon.errors import PeerFloodError, RPCError
 import argparse
 import asyncio
 import gc
+import hashlib
 import pathlib
 import html
 import io
@@ -967,6 +968,15 @@ CREATE TABLE IF NOT EXISTS accounts (
     removed_at  TEXT
 );
 
+-- Profile photos an account has used; ok=0 means Telegram refused the file.
+CREATE TABLE IF NOT EXISTS photo_history (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id  INTEGER NOT NULL,
+    photo       TEXT NOT NULL,
+    ok          INTEGER NOT NULL DEFAULT 1,
+    set_at      TEXT NOT NULL
+);
+
 -- proxy_url has no user or password: this database is sent to Telegram as a backup.
 CREATE TABLE IF NOT EXISTS account_proxies (
     account_id  INTEGER PRIMARY KEY,
@@ -1037,6 +1047,8 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("accounts", "health_level", "INTEGER DEFAULT 0"),
     ("accounts", "send_blocked_until", "REAL DEFAULT 0"),
     ("accounts", "rest_until", "REAL NOT NULL DEFAULT 0"),
+    ("accounts", "next_photo_at", "REAL NOT NULL DEFAULT 0"),  # Unix time; 0 = not planned
+    ("accounts", "last_photo", "TEXT"),
     ("account_events", "restriction_until", "TEXT"),
     # from when an ad had two versions: body_nolink replaces a body with a link (see ad_body),
     # sent_nolink still counts every send
@@ -2397,6 +2409,27 @@ class Store:
             (session, utcnow()),
         )
 
+    # -- profile photos ----------------------------------------------------
+
+    async def plan_photo(self, account_id: int, at: float) -> None:
+        await self.ex("UPDATE accounts SET next_photo_at=? WHERE id=?", (at, account_id))
+
+    async def record_photo(self, account_id: int, photo: str, ok: bool, next_at: float) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("INSERT INTO photo_history(account_id,photo,ok,set_at) VALUES(?,?,?,?)",
+                               (account_id, photo, int(ok), utcnow()))
+            self._conn.execute("UPDATE accounts SET next_photo_at=?, last_photo=CASE WHEN ? THEN ? ELSE last_photo END "
+                               "WHERE id=?", (next_at, int(ok), photo, account_id))
+
+    async def recent_photos(self, account_id: int) -> list[str]:
+        """Names this account has tried, the latest first."""
+        return [row["photo"] for row in await self.q(
+            "SELECT photo FROM photo_history WHERE account_id=? GROUP BY photo ORDER BY MAX(id) DESC", (account_id,))]
+
+    async def photo_set_at(self, account_id: int) -> str | None:
+        return (await self.q("SELECT MAX(set_at) at FROM photo_history WHERE account_id=? AND ok=1",
+                             (account_id,)))[0]["at"]
+
     # -- account proxies ---------------------------------------------------
 
     async def account_proxies(self) -> dict[int, sqlite3.Row]:
@@ -2884,6 +2917,61 @@ def pick_voice():
         return None
     files = [f for f in VOICES_DIR.iterdir() if f.suffix.lower() in VOICE_EXT]
     return random.choice(files) if files else None
+
+PHOTOS_DIR = HERE / "photos"
+PHOTO_MAX_BYTES = 10 * 1024 * 1024
+PHOTO_MAGIC = {".jpg": b"\xff\xd8\xff", ".png": b"\x89PNG\r\n\x1a\n"}
+PHOTO_GAP_HOURS = (24, 80)          # random time between two photos of an account
+PHOTO_MIN_ACCOUNT_AGE = 48 * 3600
+PHOTO_RETRY = 6 * 3600              # after a failure that says nothing about the photo
+
+
+def photo_folder(account_id: int, create: bool = False) -> Path:
+    """The photos of one account; 0 is the shared pool."""
+    folder = PHOTOS_DIR / (f"acc_{account_id}" if account_id else "global")
+    if create:
+        for path in (PHOTOS_DIR, folder):
+            path.mkdir(mode=0o700, exist_ok=True)
+            path.chmod(0o700)
+    return folder
+
+
+def list_photos(account_id: int) -> list[Path]:
+    """Usable photos in the order they were added. Files copied in by hand count too."""
+    folder, found = photo_folder(account_id), []
+    if not folder.is_dir():
+        return []
+    for path in folder.iterdir():
+        if path.suffix.lower() in PHOTO_MAGIC and _SAFE_FILE.match(path.name) and path.is_file() and not path.is_symlink():
+            info = path.stat()
+            if 0 < info.st_size <= PHOTO_MAX_BYTES:
+                found.append((info.st_mtime_ns, path.name, path))
+    return [path for *_, path in sorted(found)]
+
+
+def photo_pool(account_id: int) -> list[Path]:
+    """An account with photos of its own uses only those."""
+    return list_photos(account_id) or list_photos(0)
+
+
+def pick_photo(pool: list[Path], recent: list[str]) -> Path | None:
+    """A random photo, leaving out the half of the pool this account used last."""
+    names = {path.name for path in pool}
+    avoid = [name for name in recent if name in names][:(len(pool) + 1) // 2]
+    choices = [path for path in pool if path.name not in avoid]
+    return random.choice(choices) if choices else None
+
+
+def photo_too_early(account: sqlite3.Row) -> float:
+    """Seconds until a new account may change its photo."""
+    try:
+        added = datetime.fromisoformat(account["added_at"])
+    except (TypeError, ValueError):  # an old account without a date
+        return 0
+    if added.tzinfo is None:
+        added = added.replace(tzinfo=timezone.utc)
+    return max(0, added.timestamp() + PHOTO_MIN_ACCOUNT_AGE - time.time())
+
 
 PEAK_START = 22   # شروع پیک به وقت محلی
 PEAK_END = 2      # پایان پیک
@@ -4728,6 +4816,7 @@ class Accounts:
         self.logins: dict[int, LoginFlow] = {}  # admin user id -> login in progress
         self.client_factory = client_factory
         self.memory = MemoryGuard(cfg.memory_limit_mb)
+        self._photo_changes: set[int] = set()
         self._proxy_reserved: set[str] = set()  # being tried; not in the database yet
         self._proxy_checks: dict[int, asyncio.Lock] = {}
         self._pool_problem = ""
@@ -5711,6 +5800,83 @@ class Accounts:
         except Exception:
             pass
 
+    # -- profile photos ----------------------------------------------------
+
+    PHOTO_TIMEOUT = 120
+    PHOTO_ROUND = (300, 900)  # seconds between two rounds; each changes one photo at most
+
+    async def change_photo(self, account_id: int) -> tuple[bool, str]:
+        """Give the account another profile photo and plan the next one: (done, reason if not)."""
+        poster, account = self.posters.get(account_id), await self.store.account(account_id)
+        if account is None or poster is None or not poster.online:
+            return False, "این اکانت الان وصل نیست."
+        if account_id in self._photo_changes or poster.switching:
+            return False, "کار قبلی روی این اکانت هنوز تمام نشده."
+        if early := photo_too_early(account):
+            return False, f"تا ۴۸ ساعت بعد از افزودن اکانت، عکسش عوض نمی‌شود ({fa(math.ceil(early / 3600))} ساعت مانده)."
+        if poster.limited_until > time.monotonic():
+            return False, ACCOUNT_LIMITED
+        pool = photo_pool(account_id)
+        if not pool:
+            return False, "هنوز عکسی اضافه نشده."
+        gap = random.uniform(*PHOTO_GAP_HOURS) * 3600
+        photo = pick_photo(pool, await self.store.recent_photos(account_id))
+        if photo is None:
+            await self.store.plan_photo(account_id, time.time() + gap)
+            return False, "تنها عکس موجود قبلاً برای این اکانت استفاده شده؛ عکس دیگری اضافه کن."
+        self._photo_changes.add(account_id)
+        try:
+            with poster.sending():  # a proxy change waits for it
+                async with asyncio.timeout(self.PHOTO_TIMEOUT):
+                    file = await poster.client.upload_file(str(photo))
+                    await poster.client(functions.photos.UploadProfilePhotoRequest(file=file))
+        except Exception as error:
+            cause = type(error).__name__
+            log.warning("profile photo of account %s not changed (%s)", account_id, cause)
+            if isinstance(error, FloodWaitError):  # about photos only: sending goes on
+                await self.store.plan_photo(account_id, time.time() + error.seconds + gap)
+                return False, f"تلگرام برای تغییر عکس {fa(math.ceil(error.seconds / 60))} دقیقه محدودیت گذاشت."
+            if await poster._account_send_error(error):
+                await self.store.plan_photo(account_id, time.time() + gap)
+                return False, ACCOUNT_LIMITED
+            if isinstance(error, RPCError) and (error.code or 0) == 400:
+                # do not pick a file again that Telegram does not take
+                await self.store.record_photo(account_id, photo.name, False, time.time() + PHOTO_RETRY)
+                return False, f"تلگرام عکس {photo.name} را قبول نکرد ({cause})."
+            await self.store.plan_photo(account_id, time.time() + PHOTO_RETRY)
+            return False, f"عکس عوض نشد ({cause})."
+        finally:
+            self._photo_changes.discard(account_id)
+        await self.store.record_photo(account_id, photo.name, True, time.time() + gap)
+        return True, ""
+
+    async def photo_round(self) -> None:
+        """Plan missing dates and change the photo of the account that has waited longest."""
+        if self.memory.level != "ok" or self.st.in_quiet_hours():
+            return
+        now, due = time.time(), []
+        for account in await self.store.accounts():
+            account_id, at = account["id"], account["next_photo_at"]
+            if not photo_pool(account_id):
+                if at:  # start over once there are photos, or every account would change at once
+                    await self.store.plan_photo(account_id, 0)
+            elif not at:
+                await self.store.plan_photo(account_id, now + max(
+                    random.uniform(*PHOTO_GAP_HOURS) * 3600, photo_too_early(account)))
+            elif at <= now and (poster := self.posters.get(account_id)) is not None and poster.online \
+                    and not poster.advertise_guard() and not photo_too_early(account):
+                due.append((at, account_id))
+        if due:
+            await self.change_photo(min(due)[1])
+
+    async def photo_loop(self) -> None:
+        while True:
+            try:
+                await self.photo_round()
+            except Exception:
+                log.exception("photo loop error")
+            await asyncio.sleep(random.uniform(*self.PHOTO_ROUND))
+
     # -- joining: one queue, spread over the accounts -----------------------
 
     async def pick_join_account(self, link: str = "", *, source: Any = None) -> Poster | None:
@@ -6179,12 +6345,12 @@ class Message:
 
     __slots__ = ("bot", "message_id", "chat", "from_user", "text", "caption", "entities",
                  "caption_entities", "reply_markup", "reply_to_message", "voice", "audio",
-                 "contact", "forwarded", "forwarded_from_channel", "_raw", "_reply")
+                 "contact", "forwarded", "forwarded_from_channel", "image", "_raw", "_reply")
 
     def __init__(self, bot: Any, message_id: int, chat: TgChat, from_user: TgUser | None = None,
                  text: str | None = None, raw: Any = None, reply_to: Any = None, voice: Any = None,
                  audio: Any = None, contact: Any = None, entities: Any = (), reply_markup: Any = None,
-                 forwarded: bool = False, forwarded_from_channel: bool = False) -> None:
+                 forwarded: bool = False, forwarded_from_channel: bool = False, image: Any = None) -> None:
         self.bot, self.message_id, self.chat, self.from_user = bot, message_id, chat, from_user
         self.text, self.caption = text, None
         self.entities, self.caption_entities = list(entities or []), []
@@ -6194,6 +6360,7 @@ class Message:
         self.reply_to_message = MsgRef(rid) if rid else None
         self.voice, self.audio, self.contact = voice, audio, contact
         self.forwarded, self.forwarded_from_channel = forwarded, forwarded_from_channel
+        self.image = image  # (file name, size) of a photo or any other file
         self._raw = raw
 
     @classmethod
@@ -6209,11 +6376,14 @@ class Message:
         contact = None
         if type(media).__name__ == "MessageMediaContact":
             contact = SimpleNamespace(phone_number=media.phone_number)
+        image = None
+        if type(media).__name__ in ("MessageMediaPhoto", "MessageMediaDocument") and getattr(msg, "file", None):
+            image = ("photo.jpg" if msg.photo else msg.file.name or "", msg.file.size or 0)
         fwd = getattr(msg, "fwd_from", None)
         return cls(
             bot, msg.id, TgChat.of(msg.chat_id), TgUser.of(sender, msg.sender_id), msg.message or "",
             raw=msg, reply_to=msg.reply_to_msg_id, voice=msg.voice, audio=msg.audio, contact=contact,
-            entities=msg.entities, reply_markup=markup, forwarded=fwd is not None,
+            entities=msg.entities, reply_markup=markup, forwarded=fwd is not None, image=image,
             forwarded_from_channel=fwd is not None and (
                 type(getattr(fwd, "from_id", None)).__name__ == "PeerChannel" or bool(getattr(fwd, "channel_post", None))
             ),
@@ -6330,6 +6500,12 @@ class Bot:
 
     async def send_voice(self, chat_id: int, voice: FSInputFile, caption: str | None = None) -> None:
         await self._call(self.client.send_file(chat_id, str(voice.path), voice_note=True, caption=caption))
+
+    async def send_photos(self, chat_id: int, photos: list[Path], captions: list[str]) -> None:
+        """Up to ten photos, shown as photos and not as files."""
+        await self._call(self.client.send_file(
+            chat_id, [str(p) for p in photos] if len(photos) > 1 else str(photos[0]),
+            caption=captions if len(photos) > 1 else captions[0], force_document=False))
 
     async def download(self, message: Message, destination: Any) -> None:
         await self.client.download_media(message._raw, file=str(destination))
@@ -8672,6 +8848,36 @@ class Control:
         await self.bot.download(message, destination=dest)
         return dest
 
+    async def save_photo(self, message: Message, account_id: int) -> bool:
+        """Add a photo to a pool; False when it is already there. ValueError says what is wrong with the file."""
+        if message.image is None:
+            raise ValueError("این پیام عکس نبود")
+        name, size = message.image
+        suffix = Path(name).suffix.lower()
+        if suffix not in PHOTO_MAGIC:
+            raise ValueError("فقط فایل .jpg و .png قبول است")
+        if size > PHOTO_MAX_BYTES:
+            raise ValueError("حجم بیشتر از ۱۰ مگابایت است")
+        folder = photo_folder(account_id, create=True)
+        part = folder / f"{os.urandom(8).hex()}.part"
+        try:
+            await self.bot.download(message, destination=part)
+            if not part.is_file() or not 0 < part.stat().st_size <= PHOTO_MAX_BYTES:
+                raise ValueError("فایل خالی یا بزرگ‌تر از ۱۰ مگابایت است")
+            with open(part, "rb") as file:
+                if not file.read(8).startswith(PHOTO_MAGIC[suffix]):
+                    raise ValueError("محتوای فایل با پسوندش نمی‌خواند")
+                file.seek(0)
+                # Named after its content: the same photo is stored once and recognised in the history.
+                target = folder / (hashlib.file_digest(file, "sha256").hexdigest()[:16] + suffix)
+            if target.exists():
+                return False
+            part.chmod(0o600)
+            os.replace(part, target)
+            return True
+        finally:
+            part.unlink(missing_ok=True)
+
     async def cmd_delvoice(self, m: Message) -> None:
         parts = (m.text or "").split(maxsplit=1)
         if len(parts) < 2:
@@ -8952,6 +9158,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 <b>🛑 ترمز خودکار:</b> با اولین اخراج یا محدودیت گروه، سرعت اکانت در حالت خودکار به ۷۵٪ یا کمتر می‌رسد. اخراج یا محدودیت‌های بیشتر در ۲۴ ساعت اخیر ممکن است سرعت را به ۵۰ یا ۲۵٪ برساند. در حالت بحرانی عضویت در گروه جدید متوقف می‌شود.
 <b>✋ سرعت دستی:</b> از ۱۰٪ تا ۱۵۰٪. در حالت دستی ترمز خودکار عمل نمی‌کند، ولی هشدار می‌دهد.
 <b>⛔️ محدودیت ارسال تلگرام:</b> ارسال آن اکانت ۶ ساعت متوقف می‌شود. برای FloodWait تا پایان زمان تعیین‌شده از طرف تلگرام صبر می‌کند. وضعیت محدودیت حساب را در @SpamBot ببین.
+<b>📷 عکس پروفایل:</b> عکس هر اکانت هر ۲۴ تا ۸۰ ساعت، بیرون از ساعات سکوت، خودکار عوض می‌شود. اکانتی که عکس اختصاصی دارد فقط از همان‌ها استفاده می‌کند؛ بقیه از «📷 عکس‌های همگانی». در ۴۸ ساعت اول، عکس اکانت عوض نمی‌شود.
 <b>🗑 حذف اکانت:</b> Herald از آن اکانت خارج می‌شود. خود اکانت در گروه‌ها می‌ماند."""),
 
     ("leads", "🔎 سرنخ‌ها", """🔎 <b>سرنخ‌ها (مشتری‌های احتمالی)</b>
@@ -9174,6 +9381,7 @@ class Panel:
         self.mgr = control.mgr
         # (chat_id, user_id) -> (mode, expires_at, prompt_message_id)
         self._waiting: dict[tuple[int, int], tuple[str, float, int]] = {}
+        self._photo_batches: dict[tuple[int, int, str], dict[str, Any]] = {}
         self._qr_tasks: set[asyncio.Task] = set()
         self._routes = {
             "home": self.r_home,
@@ -9240,6 +9448,12 @@ class Panel:
             "arecon": self.r_acc_reconnect,
             "ashared": self.r_api_shared,
             "aproxy": self.r_acc_proxy,
+            "photos": self.r_photos,
+            "photo": self.r_photo,
+            "photoshow": self.r_photo_show,
+            "photodel": self.r_photo_delete,
+            "photodel!": self.r_photo_delete_yes,
+            "photonow": self.r_photo_now,
             "adel": self.r_acc_delete,
             "adel!": self.r_acc_delete_yes,
         }
@@ -9537,7 +9751,8 @@ class Panel:
                          "vplay", "vdel", "vdel!"), "texts"),
         **dict.fromkeys(("groups", "grp", "glim", "gvpn", "gleave", "gleave!", "gkeep", "gone",
                          "prune", "prunex", "queue", "qretry"), "groups"),
-        **dict.fromkeys(("accs", "acc", "aen", "aspd", "aspn", "awarm", "arecon", "adel", "adel!"), "accounts"),
+        **dict.fromkeys(("accs", "acc", "aen", "aspd", "aspn", "awarm", "arecon", "adel", "adel!",
+                         "aproxy", "photos", "photo", "photodel", "photodel!", "photonow"), "accounts"),
         **dict.fromkeys(("leads", "tpls", "tpl", "tpldel", "ltog", "leadcsv"), "leads"),
         **dict.fromkeys(("stats", "peak"), "home"),
         "set": "settings",
@@ -10275,6 +10490,157 @@ class Panel:
         view.toast = f"🗑 {path.name} حذف شد" if path else "پیدا نشد"
         return view
 
+    # -- profile photos: owner 0 is the shared pool, otherwise an account id --
+
+    PHOTOS_PER_PAGE = 10  # as many as one Telegram album
+    PHOTO_BATCH_WAIT = 1.5  # seconds without a new photo before one answer is sent for all
+
+    async def _photo_owner(self, args: list[str]) -> tuple[int, str] | None:
+        """(id, name) of the pool a button is about; None if the account is gone."""
+        owner = _arg(args, 0, -1)
+        if owner == 0:
+            return 0, "همگانی"
+        row = await self.store.account(owner)
+        return None if row is None or row["removed_at"] else (owner, row["label"])
+
+    async def v_photos(self, owner: int, page: int = 0, header: str = "") -> View | None:
+        found = await self._photo_owner([str(owner)])
+        if found is None:
+            return None
+        photos, size = list_photos(owner), self.PHOTOS_PER_PAGE
+        pages = max(1, math.ceil(len(photos) / size))
+        page = max(0, min(page, pages - 1))
+        lines = [header] if header else []
+        lines += ["📷 <b>عکس‌های همگانی</b>" if not owner else f"📷 <b>عکس‌های {_esc(found[1])}</b>", _SEP]
+        lines.append(f"{fa(len(photos))} عکس" if photos else "هنوز عکسی نیست. با «➕ افزودن عکس» چندتا بفرست.")
+        lines += ["", "<i>" + (
+            "اکانت‌هایی که عکس اختصاصی ندارند از این عکس‌ها استفاده می‌کنند." if not owner else
+            "تا وقتی این اکانت عکس اختصاصی دارد، فقط از همین‌ها استفاده می‌کند؛ وگرنه از عکس‌های همگانی."
+        ) + f"\nعکس هر اکانت هر {fa(PHOTO_GAP_HOURS[0])} تا {fa(PHOTO_GAP_HOURS[1])} ساعت، بیرون از ساعات سکوت عوض می‌شود.</i>"]
+        rows = [[_b(f"🖼 {fa(n)}  ·  {fa(math.ceil(photo.stat().st_size / 1024))} KB", f"h:photo:{owner}:{photo.name}")]
+                for n, photo in enumerate(photos[page * size:(page + 1) * size], page * size + 1)]
+        rows.append(self._pager(f"photos:{owner}", page, pages))
+        rows.append([_b("➕ افزودن عکس", f"h:in:photo:{owner}")]
+                    + ([_b("👁 پیش‌نمایش", f"h:photoshow:{owner}:{page}")] if photos else []))
+        if owner:
+            rows.append([_b("🔄 همین حالا عوض کن", f"h:photonow:{owner}")])
+        rows.append([_b("🔙 این اکانت", f"h:acc:{owner}") if owner else _b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
+        return View("\n".join(lines), _kb(*rows))
+
+    async def _photos_or_accounts(self, args: list[str], toast: str = "", alert: bool = False) -> View:
+        view = await self.v_photos(_arg(args, 0, -1), _arg(args, 1))
+        if view is None:
+            view, toast, alert = await self.v_accounts(), "این اکانت دیگر وجود ندارد.", True
+        view.toast, view.alert = toast, alert
+        return view
+
+    async def _find_photo(self, args: list[str]) -> Path | None:
+        if len(args) != 2 or await self._photo_owner(args) is None:
+            return None
+        return next((path for path in list_photos(_arg(args, 0)) if path.name == args[1]), None)
+
+    async def r_photos(self, cq, args) -> View:
+        return await self._photos_or_accounts(args)
+
+    async def r_photo(self, cq, args) -> View:
+        path = await self._find_photo(args)
+        if path is None:
+            return await self._photos_or_accounts(args[:1], "این عکس دیگر وجود ندارد.", True)
+        owner, info = args[0], path.stat()
+        added = datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat()
+        return View(
+            f"🖼 <b>{_esc(path.name)}</b>\n"
+            f"حجم: {fa(math.ceil(info.st_size / 1024))} KB   ·   افزوده‌شده: {ago(added)}",
+            _kb([_b("👁 پیش‌نمایش", f"h:photoshow:{owner}:{path.name}"), _b("🗑 حذف", f"h:photodel:{owner}:{path.name}")],
+                [_b("🔙 عکس‌ها", f"h:photos:{owner}"), _b(*HOME_BTN)]))
+
+    async def r_photo_show(self, cq, args) -> View:
+        """Send one photo, or a page of them with the numbers of the list."""
+        path = await self._find_photo(args)
+        if path is not None:
+            await self.bot.send_photos(cq.from_user.id, [path], [path.name])
+            return View(toast="👁 ارسال شد")
+        page = _arg(args, 1, -1)
+        photos = list_photos(_arg(args, 0)) if page >= 0 and await self._photo_owner(args) else []
+        start = page * self.PHOTOS_PER_PAGE
+        photos = photos[start:start + self.PHOTOS_PER_PAGE]
+        if not photos:
+            return View(toast="عکس پیدا نشد", alert=True)
+        await self.bot.send_photos(cq.from_user.id, photos, [f"🖼 {fa(n)}" for n in range(start + 1, start + 1 + len(photos))])
+        return View(toast="👁 ارسال شد")
+
+    async def r_photo_delete(self, cq, args) -> View:
+        path = await self._find_photo(args)
+        if path is None:
+            return await self.r_photo(cq, args)
+        return View(
+            f"🗑 <b>حذف عکس</b>\n\n«{_esc(path.name)}» حذف شود؟ عکس پروفایل فعلی اکانت‌ها تغییری نمی‌کند.",
+            _kb([_b("✅ بله، حذف کن", f"h:photodel!:{args[0]}:{path.name}"),
+                 _b("✖️ انصراف", f"h:photo:{args[0]}:{path.name}")]))
+
+    async def r_photo_delete_yes(self, cq, args) -> View:
+        path = await self._find_photo(args)
+        if path is not None:
+            path.unlink(missing_ok=True)
+        return await self._photos_or_accounts(args[:1], "🗑 عکس حذف شد" if path else "پیدا نشد")
+
+    async def r_photo_now(self, cq, args) -> View:
+        account_id = _arg(args, 0)
+        done, reason = await self.mgr.change_photo(account_id)
+        view = await self.v_account(account_id) or await self.v_accounts()
+        view.toast, view.alert = ("📷 عکس پروفایل عوض شد" if done else f"⚠️ {reason}"), not done
+        return view
+
+    async def _photo_section(self, row: sqlite3.Row) -> tuple[list[str], list[list]]:
+        """Lines and buttons about the account's profile photo."""
+        account_id = row["id"]
+        own, shared = len(list_photos(account_id)), len(list_photos(0))
+        source = f"اختصاصی ({fa(own)})" if own else f"همگانی ({fa(shared)})" if shared else "هنوز عکسی اضافه نشده"
+        lines = [f"📷 <b>عکس پروفایل:</b> {source}"]
+        if own or shared:
+            at = row["next_photo_at"]
+            upcoming = _until(datetime.fromtimestamp(at, timezone.utc).isoformat()) if at else "هنوز برنامه‌ریزی نشده"
+            lines.append(f"   آخرین تغییر: {ago(await self.store.photo_set_at(account_id))}  ·  بعدی: {upcoming}")
+        rows = [[_b("📷 عکس‌های این اکانت", f"h:photos:{account_id}")]]
+        if own or shared:
+            rows[0].append(_b("🔄 همین حالا عوض کن", f"h:photonow:{account_id}"))
+        return lines, rows
+
+    async def _take_photo(self, m: Message, owner: int, waiting: tuple[str, float, int]) -> None:
+        """Save one photo; the last one of a batch answers for all of them."""
+        key = (m.chat.id, m.from_user.id)
+        batch = self._photo_batches.setdefault((*key, waiting[0]), {"active": 0, "seen": 0, "saved": 0, "same": 0, "bad": []})
+        batch["active"] += 1
+        try:
+            if await self._photo_owner([str(owner)]) is None:
+                raise ValueError("این اکانت دیگر وجود ندارد")
+            batch["saved" if await self.c.save_photo(m, owner) else "same"] += 1
+        except ValueError as error:
+            batch["bad"].append(str(error))
+        except Exception as error:
+            log.warning("photo upload failed (%s)", type(error).__name__)
+            batch["bad"].append("دریافت فایل کامل نشد")
+        finally:
+            batch["active"] -= 1
+            batch["seen"] += 1
+        if (current := self._waiting.get(key)) and current[0] == waiting[0]:  # not after «پایان»
+            self._waiting[key] = (current[0], time.monotonic() + self.INPUT_TTL, current[2])
+        seen = batch["seen"]
+        await asyncio.sleep(self.PHOTO_BATCH_WAIT)
+        if batch["active"] or batch["seen"] != seen:
+            return
+        self._photo_batches.pop((*key, waiting[0]), None)
+        lines = [f"✅ {fa(batch['saved'])} عکس ذخیره شد."] if batch["saved"] else []
+        if batch["same"]:
+            lines.append(f"↪️ {fa(batch['same'])} عکس تکراری بود.")
+        lines += [f"⚠️ {fa(batch['bad'].count(reason))} مورد ذخیره نشد: {reason}." for reason in dict.fromkeys(batch["bad"])]
+        if self._waiting.get(key, ("",))[0] == waiting[0]:
+            lines.append("\n<i>عکس بعدی را بفرست، یا «✔️ پایان».</i>")
+            buttons = [_b(self.STEP_LABEL["photo"], f"h:cancel:{waiting[0]}")]
+        else:
+            buttons = [_b("🔙 عکس‌ها", f"h:photos:{owner}"), _b(*HOME_BTN)]
+        await m.answer("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_kb(buttons))
+
     # -- settings -------------------------------------------------------
 
     def fmt(self, key: str) -> str:
@@ -10644,6 +11010,9 @@ class Panel:
         "join": ("📥 <b>افزودن گروه</b>",
                  "لینک گروه را بفرست. چند لینک هم در یک پیام می‌شود، "
                  "یا یک پست فوروارد کن که لینک دارد."),
+        "photo": ("📷 <b>افزودن عکس پروفایل</b>",
+                  "یک یا چند عکس را با هم بفرست؛ فقط <code>.jpg</code> و <code>.png</code> تا ۱۰ مگابایت.\n"
+                  "برای حفظ کیفیت، عکس را به‌صورت فایل بفرست."),
         "voice": ("🎤 <b>افزودن ویس</b>",
                   "یک ویس یا فایل صوتی بفرست."),
         "text": ("📝 <b>افزودن متن جدید</b>",
@@ -10697,7 +11066,7 @@ class Panel:
                          "شمارهٔ اکانتی رو که الان در تلگرام گوشی فعاله با کد کشور بفرست. "
                          "برای اسکن، تصویر QR رو روی یک دستگاه دیگه باز کن."),
     }
-    STEP_LABEL = {"radar": "✔️ پایان"}
+    STEP_LABEL = {"radar": "✔️ پایان", "photo": "✔️ پایان"}
 
     #: Prompts that take even an answer that looks like an API hash: it never reaches
     #: customers, groups or the AI. "tedl" is the exception: an edited ad is published.
@@ -10742,6 +11111,9 @@ class Panel:
             if r is None:
                 return View(toast="این متن دیگر وجود ندارد.", alert=True)
             now = (ad_body(r) or r["body"]) if base == "tedl" else r["ai_context"]
+        elif base == "photo":
+            if await self._photo_owner([arg]) is None:
+                return View(toast="این اکانت دیگر وجود ندارد.", alert=True)
         elif base == "leadfacts":
             now = await self.c.lead_ai.business_context()
         elif base in ("aibusiness", "aibizterms", "aibiztone") and (business_id := _arg([arg], 0)):
@@ -10782,6 +11154,10 @@ class Panel:
             view = await self.v_sources(kind="cooperation")
         elif mode == "voice":
             view = self.v_voices()
+        elif mode == "photo":
+            view = await self.v_photos(_arg([arg], 0)) or await self.v_accounts()
+            view.toast = "✔️ تمام شد"
+            return view
         elif mode == "accountapi":
             view = await self.v_account(_arg([arg], 0)) or await self.v_accounts()
         elif mode.startswith("acc_"):
@@ -10807,6 +11183,9 @@ class Panel:
         waiting = self._waiting.get(key, ("", 0.0, 0))
         full_mode, _, prompt_id = waiting
         mode, _, arg = full_mode.partition(":")
+        if mode == "photo":  # an album arrives as many messages at once
+            await self._take_photo(m, _arg([arg], 0), waiting)
+            return
         takers = {
             "text": lambda m, a: self._take_text(m),
             "tedl": self._take_text_version,
@@ -11191,6 +11570,7 @@ class Panel:
                 f"h:acc:{r['id']}",
             )])
         kb = _kb(*buttons, [_b("➕ افزودن اکانت", "h:in:acc_phone"), _b("📷 ورود با QR", "h:in:acc_qr_phone")],
+                 [_b("📷 عکس‌های همگانی", "h:photos:0")],
                  [_b("🔄 بروزرسانی", "h:accs"), _b(*HOME_BTN)])
         return View("\n".join(lines), kb)
 
@@ -11279,6 +11659,9 @@ class Panel:
         elif row["status"] != "needs_login":
             rows.append([_b("🔄 اتصال دوباره", f"h:arecon:{account_id}")])
         custom = _api_file(row["session"]).exists()
+        photo_lines, photo_rows = await self._photo_section(row)
+        lines += photo_lines
+        rows += photo_rows
         proxy_lines, proxy_rows = await self._proxy_section(account_id)
         lines += proxy_lines
         rows += proxy_rows
@@ -11972,6 +12355,7 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
             after_boot(mgr.source_scan_loop),
             after_boot(mgr.speed_loop),
             after_boot(mgr.proxy_loop),
+            after_boot(mgr.photo_loop),
             after_boot(control.report_loop),
         )
     ]
