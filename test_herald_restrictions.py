@@ -91,7 +91,7 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         self.client.send_message.side_effect = SlowModeWaitError(request=None, capture=60)
         self.assertFalse((await self.poster.post_once(self.stale_group, self.text))[0])
         self.assertTrue(await self.poster.group_send_guard(self.chat_id))
-        self.assertFalse(self.poster.account_send_guard())
+        self.assertFalse(self.poster.advertise_guard())
         self.assertEqual((await self.store.account_health_inputs(self.account_id))[1], {})
 
     async def test_crashed_posting_worker_disconnects_and_reconnects(self):
@@ -164,7 +164,7 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         self.client.disconnect = AsyncMock(side_effect=lambda: setattr(self.client.is_connected, "return_value", False))
         self.assertTrue(await self.manager.start(row, client=self.client))
         restarted = self.manager.poster(self.account_id)
-        self.assertTrue(restarted.account_send_guard())
+        self.assertTrue(restarted.advertise_guard())
         self.assertFalse((await restarted.post_once(self.stale_group, self.text))[0])
         self.assertEqual(self.client.send_message.await_count, 1)
         await self.manager.stop(self.account_id)

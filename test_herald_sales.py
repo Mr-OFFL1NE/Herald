@@ -664,7 +664,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
     async def test_dm_continues_the_same_sale_but_ignores_greetings_and_new_unrelated_topics(self):
         sender = SimpleNamespace(id=321, username="test")
         client = SimpleNamespace(get_messages=AsyncMock(return_value=[]), send_message=AsyncMock(return_value=SimpleNamespace(id=90)))
-        self.mgr.posters[2] = SimpleNamespace(online=True, client=client, account_send_guard=lambda: None, reply_send_guard=lambda: '')
+        self.mgr.posters[2] = SimpleNamespace(online=True, client=client, reply_guard=lambda: '')
         for message_id, text, expected in (
             (1, "سلام خوبی؟", "obsolete"), (2, "فیلترشکن دارین؟", "ready"),
             (3, "قیمت سیب‌زمینی چنده؟", "obsolete"), (4, "قیمت ۳۰ گیگ ماهانه چقدره؟", "ready"),

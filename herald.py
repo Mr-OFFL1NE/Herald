@@ -2895,6 +2895,7 @@ async def pace_factor(store: Store, cfg: Config, st: "Settings") -> tuple[float,
 VOICE_BLOCKED = {"ChatSendVoicesForbiddenError", "ChatSendMediaForbiddenError", "VoiceMessagesForbiddenError"}
 PERMANENT_MUTE = datetime.max.replace(tzinfo=timezone.utc)
 ACCOUNT_REPLY_PAUSED = "ارسال پاسخ از این اکانت متوقف است."
+ACCOUNT_LIMITED = "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
 PRIVATE_REPLY_PERMISSION_REQUIRED = "برای پاسخ در پیوی، کاربر باید خودش درخواست بدهد یا قبلاً به همین اکانت پیام داده باشد."
 
 
@@ -3669,12 +3670,12 @@ class Poster:
 
     # -- automatic answer to "anyone have a free config?" ------------------
 
-    FREE_GAP = 30          # seconds between two automatic answers of one account, at least
+    FREE_GAP = 30          # seconds between two automatic answers of one account, at least; doubled while resting
     FREE_MAX_WAIT = 600    # an answer that would wait longer than this is dropped
 
     async def _schedule_free_reply(self, chat_id: int, msg_id: int, text: str, first_name: str) -> None:
         g = await self.store.group(chat_id)
-        if g is None or self.paused or await self.group_send_guard(chat_id):
+        if g is None or self.paused or await self.group_send_guard(chat_id) or self.advertise_guard():
             return
         if AD_LINK_RE.search(text):
             await self.store.bump_stat("free_auto_nolink")
@@ -3685,7 +3686,7 @@ class Poster:
         if delay > self.FREE_MAX_WAIT:
             await self.store.bump_stat("free_auto_dropped")
             return
-        self._free_next = now + delay + self.FREE_GAP
+        self._free_next = now + delay + self.FREE_GAP * (2 if self.resting() else 1)
         body = text.replace("{name}", first_name or "دوست")
         task = asyncio.create_task(self._free_reply(chat_id, msg_id, body, delay))
         self._checks.add(task)
@@ -3694,7 +3695,7 @@ class Poster:
     async def _free_reply(self, chat_id: int, msg_id: int, body: str, delay: float) -> None:
         try:
             await asyncio.sleep(delay)
-            if not self.online or self.paused or await self.group_send_guard(chat_id):
+            if not self.online or self.paused or await self.group_send_guard(chat_id) or self.advertise_guard():
                 return
             if AD_LINK_RE.search(body):
                 return
@@ -3711,15 +3712,26 @@ class Poster:
 
     # -- posting ---------------------------------------------------------
 
-    def account_send_guard(self) -> str:
-        if self.rest_until > time.time():
-            return "ارسال این اکانت تا پایان استراحت متوقف است."
+    def resting(self) -> bool:
+        return self.rest_until > time.time()
+
+    def advertise_guard(self) -> str:
+        """Why this account may not advertise now; empty when it may."""
+        if not self.enabled:
+            return "ارسال تبلیغ از این اکانت متوقف است."
+        if self.resting():
+            return "ارسال تبلیغ این اکانت تا پایان استراحت متوقف است."
         if self.limited_until > time.monotonic():
-            return "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
+            return ACCOUNT_LIMITED
         return ""
 
-    def reply_send_guard(self) -> str:
-        return ACCOUNT_REPLY_PAUSED if not self.enabled else self.account_send_guard()
+    def reply_guard(self) -> str:
+        """Why this account may not answer people now. Rest does not stop answers."""
+        if not self.enabled:
+            return ACCOUNT_REPLY_PAUSED
+        if self.limited_until > time.monotonic():
+            return ACCOUNT_LIMITED
+        return ""
 
     async def group_send_guard(self, chat_id: int, *, cooperation: bool = False,
                                advertisement: bool = False) -> str:
@@ -3735,7 +3747,7 @@ class Poster:
             eligible_from = ad_eligible_from(group)
             if eligible_from is None or eligible_from > datetime.now(timezone.utc):
                 return "ارسال تبلیغ پس از گذشت ۱۲ ساعت از عضویت در گروه ممکن است."
-        return self.account_send_guard()
+        return self.advertise_guard() if advertisement else self.reply_guard()
 
     async def post_once(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool = True) -> tuple[bool, str]:
         async with self._ad_send_lock:
@@ -3807,7 +3819,7 @@ class Poster:
 
         except Exception as e:  # noqa: BLE001
             if await self._account_send_error(e):
-                reason = self.account_send_guard() or reply_error_text(e)
+                reason = self.advertise_guard() or reply_error_text(e)
             else:
                 reason = await self.group_send_error(chat_id, e)
             if reason:
@@ -3817,7 +3829,7 @@ class Poster:
             await self.store.log_post(chat_id, text["id"], False, str(e)[:200], with_link=with_link)
             return False, str(e)[:80]
 
-        if sent_text and self.st.get("ad_bio") and text["bio_username"] and not self.account_send_guard():
+        if sent_text and self.st.get("ad_bio") and text["bio_username"] and not self.advertise_guard():
             try:
                 await self._set_ad_bio("@" + text["bio_username"])
             except Exception as e:
@@ -3830,7 +3842,7 @@ class Poster:
         if self._ad_bio_about is None:
             current = await self.client(functions.users.GetFullUserRequest(tl_types.InputUserSelf()))
             self._ad_bio_about = current.full_user.about or ""
-        if self._ad_bio_about == about or self.account_send_guard():
+        if self._ad_bio_about == about or self.advertise_guard():
             return
         await self.client(functions.account.UpdateProfileRequest(about=about))
         self._ad_bio_about = about
@@ -4223,7 +4235,7 @@ class Poster:
         return None
 
     async def _do_join(self, job: sqlite3.Row) -> None:
-        if self.limited_until > time.monotonic():
+        if self.resting() or self.limited_until > time.monotonic():
             return
         link = job["link"]
         acc = self.account_id
@@ -5304,7 +5316,7 @@ class Accounts:
         best: tuple[int, int, float] | None = None
         choice = None
         for p in candidates:
-            if p.full or p.join_blocked_until > now or p.limited_until > now:
+            if p.full or p.resting() or p.join_blocked_until > now or p.limited_until > now:
                 continue
             o = overview.get(p.account_id, {})
             if o.get("joins", 0) >= joins_allowed(p.speed, per_day) or o.get("groups", 0) >= self.cfg.max_groups:
@@ -5511,7 +5523,7 @@ class Accounts:
         poster = self.poster(lead["account_id"])
         if poster is None or not poster.online:
             return "اکانتی که این پیام را دیده الان وصل نیست."
-        if error := poster.reply_send_guard():
+        if error := poster.reply_guard():
             return error
         client = poster.client
         format_args = {"parse_mode": None} if plain or mode != "p" else {}
@@ -5521,14 +5533,14 @@ class Accounts:
                 if not requested and not await self.store.has_incoming_dm(poster.account_id, lead["sender_id"]):
                     return PRIVATE_REPLY_PERMISSION_REQUIRED
                 peer = await self._resolve_sender(client, lead)
-                if error := poster.reply_send_guard():
+                if error := poster.reply_guard():
                     return error
                 sent = await client.send_message(peer, text, link_preview=False, **format_args)
                 # if they answer, the conversation shows up in the DM bridge
                 await self.store.touch_dm(lead["sender_id"], lead["sender_username"], lead["sender_name"])
                 await self.store.bump_stat("dm_out")
             else:
-                if error := (await poster.group_send_guard(lead["group_id"]) or poster.reply_send_guard()):
+                if error := (await poster.group_send_guard(lead["group_id"]) or poster.reply_guard()):
                     return error
                 sent = await client.send_message(
                     lead["group_id"], text, reply_to=lead["msg_id"], link_preview=False, **format_args,
@@ -5540,7 +5552,7 @@ class Accounts:
         except Exception as e:  # noqa: BLE001
             log.warning("lead reply failed: %s", type(e).__name__, exc_info=True)
             if await poster._account_send_error(e):
-                return poster.account_send_guard() or reply_error_text(e)
+                return poster.reply_guard() or reply_error_text(e)
             if mode != "p" and (error := await poster.group_send_error(lead["group_id"], e)):
                 return error
             return reply_error_text(e)
@@ -5552,7 +5564,7 @@ class Accounts:
         poster = self.poster(account_id)
         if poster is None or not poster.online:
             return "اکانت این گروه به تلگرام وصل نیست."
-        if error := poster.reply_send_guard():
+        if error := poster.reply_guard():
             return error
         if not await self.store.active_channel_source(chat_id, account_id, kind="cooperation"):
             return "پایش این گروه متوقف شده."
@@ -5566,7 +5578,7 @@ class Accounts:
                 return "پیام یا تاپیک اصلی در دسترس نیست."
             if not await self.store.active_channel_source(chat_id, account_id, kind="cooperation"):
                 return "پایش این گروه متوقف شده."
-            if error := (await poster.group_send_guard(chat_id, cooperation=True) or poster.reply_send_guard()):
+            if error := (await poster.group_send_guard(chat_id, cooperation=True) or poster.reply_guard()):
                 return error
             topic_id = row["topic_id"]
             top = topic_id if topic_id not in (None, 1, original.id) else None
@@ -5577,7 +5589,7 @@ class Accounts:
             if isinstance(e, RPCError) and (e.code or 0) >= 500:
                 raise
             if await poster._account_send_error(e):
-                return poster.account_send_guard() or reply_error_text(e)
+                return poster.reply_guard() or reply_error_text(e)
             if (getattr(e, "message", "") in ("TOPIC_CLOSED", "TOPIC_DELETED")
                     or type(e).__name__ in ("TopicClosedError", "TopicDeletedError")):
                 return "تاپیک اصلی بسته یا حذف شده."
@@ -6743,7 +6755,7 @@ class Control:
         if poster is None or not poster.online:
             await m.reply("❌ اکانتی که این پیام را گرفته الان وصل نیست.")
             return
-        if error := poster.reply_send_guard():
+        if error := poster.reply_guard():
             await m.reply(error)
             return
 
@@ -6758,7 +6770,7 @@ class Control:
             await m.reply("✅ فرستاده شد")
         except Exception as e:  # noqa: BLE001
             if await poster._account_send_error(e):
-                await m.reply(poster.account_send_guard() or reply_error_text(e))
+                await m.reply(poster.reply_guard() or reply_error_text(e))
             else:
                 await m.reply(f"❌ نرسید: {str(e)[:120]}")
         finally:
@@ -7295,7 +7307,7 @@ class Control:
         if not verify:
             return "p" if cached and cached > now else "g"
         poster = self.mgr.poster(account_id)
-        if poster is None or not poster.online or poster.account_send_guard():
+        if poster is None or not poster.online or poster.reply_guard():
             return "g"
         permission, until = await poster._write_block(chat_id)
         if permission == "open":
@@ -7494,7 +7506,7 @@ class Control:
             if (not latest or latest[0].id != row["message_id"] or latest[0].out
                     or (latest[0].message or "")[:1500] != row["incoming"]):
                 return "گفتگو تغییر کرده. آخرین پیام را بررسی کن."
-            if error := poster.reply_send_guard():
+            if error := poster.reply_guard():
                 return error
             sent = await poster.client.send_message(
                 row["peer_id"], row["draft"], reply_to=row["message_id"], parse_mode=None, link_preview=False,

@@ -468,7 +468,7 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         await self.enable_auto_review()
         sender = SimpleNamespace(id=123, username="customer")
         client = SimpleNamespace(get_messages=AsyncMock(return_value=[]), send_message=AsyncMock())
-        self.mgr.posters[2] = SimpleNamespace(online=True, client=client, account_send_guard=lambda: None, reply_send_guard=lambda: '')
+        self.mgr.posters[2] = SimpleNamespace(online=True, client=client, reply_guard=lambda: '')
         await self.store.record_ai_dm(2, 20, sender, "مشتری", "سلام", queue_ai=True)
         first = await self.queued_review()
         await self.control.make_queued_ai_review(first)
