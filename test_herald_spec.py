@@ -420,6 +420,27 @@ class PlainAdTests(SpecCase):
                 reason = await self.poster._dead_reason(await self.group(), 0, {}, set(), 3, confirm=False)
                 self.assertEqual(reason, "اکثر تبلیغ‌ها پاک می‌شود" if dead else None)
 
+    async def test_deletions_of_an_earlier_membership_do_not_count(self):
+        await self.log_ads(12, 12, 10)
+        await self.store.ex("UPDATE post_log SET sent_at=? WHERE msg_id<=10", (self.ago(days=12),))
+        for days, counted, dead in ((13, (12, 10), True), (8, (2, 0), False)):
+            with self.subTest(days):
+                await self.set_group(joined_at=self.ago(days=days))
+                self.assertEqual(await self.store.group_deletions(GROUP), counted)
+                reason = await self.poster._dead_reason(await self.group(), 0, {}, set(), 3, confirm=False)
+                self.assertEqual(reason is not None, dead)
+
+    async def test_ai_menu_names_an_ad_by_the_version_that_is_sent(self):
+        text = await self.two_versions("بیا @some_channel", "پیوی پیام بدید")
+        await self.store.set_text_ai_context(text["id"], "اطلاعات")
+        cq = NS(message=NS(chat=NS(id=ADMIN), message_id=1), from_user=NS(id=ADMIN), answer=AsyncMock())
+        with patch.object(self.control, "_ai_reply_unavailable", AsyncMock(return_value="")), \
+                patch.object(self.control, "_redraw_lead", AsyncMock()) as redraw:
+            await self.control._ai_campaign_menu(cq, self.lead, 0)
+        labels = [b.text for row in redraw.await_args.kwargs["kb"].inline_keyboard for b in row]
+        self.assertTrue(any("پیوی پیام بدید" in label for label in labels), labels)
+        self.assertNotIn("some_channel", str(labels))
+
     async def test_unknown_join_date_never_counts_as_past_the_first_week(self):
         await self.log_ads(10, 10, 10)
         for joined_at in (None, "", "damaged"):
@@ -449,7 +470,9 @@ class MemoryGuardTests(unittest.TestCase):
         for step, (used, level, changed) in enumerate((
             (79.9, "ok", False), (80, "soft", True), (75, "soft", False), (74.9, "ok", True),
             (79.9, "ok", False),                                  # 75 to 80% alone is no pressure
-            (100, "hard", True), (99.9, "soft", True), (100, "hard", True), (80, "soft", True), (75, "soft", False),
+            (100, "hard", True), (99.9, "hard", False), (95, "hard", False), (100, "hard", False),
+            (94.9, "soft", True), (99.9, "soft", False),          # 95 to 100% alone is not hard
+            (100, "hard", True), (80, "soft", True), (75, "soft", False),
             (120, "hard", True), (76, "soft", True), (130, "hard", True), (74.9, "ok", True),
         )):
             with self.subTest(step=step, used=used):
@@ -580,6 +603,20 @@ class MemoryPressureTests(SpecCase):
                 retry, usual = await run_loop(self.poster.dialog_sync_loop(), 2)
                 self.assertEqual((sync.await_count, retry), (2, expected))
                 self.assertTrue(24 * 3600 <= usual <= 25.5 * 3600)
+
+    async def test_dialog_sync_waits_longer_after_each_failure(self):
+        self.poster._watched = set()
+        flood = [FloodWaitError(request=None, capture=seconds) for seconds in (60, 9000, 200000)]
+        results = [OSError(), flood[0], OSError(), flood[1], *[OSError()] * 5, flood[2], 0, OSError()]
+        with patch.object(self.poster, "sync_dialogs", AsyncMock(side_effect=results)):
+            delays = await run_loop(self.poster.dialog_sync_loop(), len(results))
+        minutes = [delay / 60 for delay in delays]
+        self.assertEqual(minutes[:3], [15, 30, 60])
+        self.assertEqual(delays[3], 9005)  # Telegram asked for more than the two hours due
+        self.assertEqual(minutes[4:9], [240, 480, 960, 1440, 1440])
+        self.assertEqual(delays[9], 200005)
+        self.assertTrue(1440 <= minutes[10] <= 1530)
+        self.assertEqual(minutes[11], 15)  # a success starts over
 
     async def test_sync_keeps_a_group_joined_meanwhile(self):
         async def dialogs():

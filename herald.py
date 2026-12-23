@@ -1675,7 +1675,7 @@ class Store:
 
     async def ad_texts_with_context(self) -> list[sqlite3.Row]:
         return await self.q(
-            "SELECT id, body, bio_username FROM ad_texts WHERE enabled=1 AND ai_context IS NOT NULL ORDER BY id",
+            "SELECT id, body, body_nolink, bio_username FROM ad_texts WHERE enabled=1 AND ai_context IS NOT NULL ORDER BY id",
         )
 
     async def ad_id_for_message(self, chat_id: int, msg_id: int) -> int | None:
@@ -1739,10 +1739,12 @@ class Store:
                 for r in rows}
 
     async def group_deletions(self, chat_id: int) -> tuple[int, int]:
-        """(posts that were looked up again, how many of them were deleted), as far back as post_log goes."""
+        """(posts that were looked up again, how many of them were deleted) since we joined,
+        as far back as post_log goes."""
         row, = await self.q(
-            "SELECT COUNT(deleted) checked, COALESCE(SUM(deleted),0) del FROM post_log WHERE group_id=? AND ok=1",
-            (chat_id,),
+            "SELECT COUNT(deleted) checked, COALESCE(SUM(deleted),0) del FROM post_log WHERE group_id=? AND ok=1 "
+            "AND sent_at>=(SELECT joined_at FROM groups WHERE chat_id=?)",
+            (chat_id, chat_id),
         )
         return row["checked"], row["del"]
 
@@ -3213,12 +3215,13 @@ class Poster:
 
     DIALOG_SYNC_EVERY = 24 * 3600
     DIALOG_SYNC_JITTER = 90 * 60
-    DIALOG_SYNC_RETRY = 15 * 60  # after a failure; longer when Telegram asks for it
+    DIALOG_SYNC_RETRY = 15 * 60  # after a failure; doubles each time, up to a day
     DIALOG_SYNC_AT_START = 0.3  # chance; live updates cover the rest
 
     async def dialog_sync_loop(self) -> None:
         """Compare our groups with Telegram's list once a day. An account
         without any registered group (just added) is read right away."""
+        retry = self.DIALOG_SYNC_RETRY
         due = not self._watched or random.random() < self.DIALOG_SYNC_AT_START
         while True:
             delay = self.DIALOG_SYNC_EVERY + random.uniform(0, self.DIALOG_SYNC_JITTER)
@@ -3227,11 +3230,12 @@ class Poster:
                     await asyncio.sleep(60)
                 try:
                     await self.sync_dialogs()
+                    retry = self.DIALOG_SYNC_RETRY
                 except FloodWaitError as e:
-                    delay = max(self.DIALOG_SYNC_RETRY, e.seconds + 5)
+                    delay, retry = max(retry, e.seconds + 5), min(retry * 2, self.DIALOG_SYNC_EVERY)
                     log.warning("dialog sync of account %s has to wait %s seconds", self.account_id, e.seconds)
                 except Exception:
-                    delay = self.DIALOG_SYNC_RETRY
+                    delay, retry = retry, min(retry * 2, self.DIALOG_SYNC_EVERY)
                     if self.api_sensitive:
                         log.warning("dialog sync failed for account %s", self.account_id)
                     else:
@@ -7071,7 +7075,7 @@ class Control:
         page = max(0, min(page, last_page))
         rows = [[_b("📋 فقط اطلاعات کلی", f"ld:ai:{gid}:{mid}:0")]]
         for ad in ads[page * per:(page + 1) * per]:
-            name = f"@{ad['bio_username']}" if ad["bio_username"] else _short(" ".join((ad["body"] or "").split()), 38)
+            name = f"@{ad['bio_username']}" if ad["bio_username"] else _short(" ".join((ad_body(ad) or ad["body"] or "").split()), 38)
             rows.append([_b(f"#{fa(ad['id'])} {name}", f"ld:ai:{gid}:{mid}:{ad['id']}")])
         pager = []
         if page:
@@ -11171,13 +11175,14 @@ class MemoryGuard:
 
     ok: everything runs. soft: ads, joins and pruning wait. hard: automatic
     free answers and the dialog sync wait too. The panel and answers sent by
-    hand never look at this. Pressure starts at SOFT and ends below CALM.
+    hand never look at this. Pressure starts at SOFT and ends below CALM;
+    hard starts at HARD and becomes soft below EASED, so that it does not flap.
     """
-    CALM, SOFT, HARD = 0.75, 0.8, 1.0
+    CALM, SOFT, EASED, HARD = 0.75, 0.8, 0.95, 1.0
     LABELS = {
         "ok": "عادی",
         "soft": "⚠️ تبلیغ، عضویت و پاک‌سازی متوقف تا زیر ۷۵٪",
-        "hard": "🔴 همهٔ کارهای خودکار سنگین متوقف تا زیر ۱۰۰٪",
+        "hard": "🔴 همهٔ کارهای خودکار سنگین متوقف تا زیر ۹۵٪",
     }
 
     def __init__(self, limit_mb: int) -> None:
@@ -11189,7 +11194,7 @@ class MemoryGuard:
         if self.limit_mb <= 0:
             return False
         before, share = self.level, used_mb / self.limit_mb
-        if share >= self.HARD:
+        if share >= self.HARD or (share >= self.EASED and before == "hard"):
             self.level = "hard"
         elif share >= self.SOFT or (share >= self.CALM and before != "ok"):
             self.level = "soft"
