@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -665,7 +666,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         sender = SimpleNamespace(id=321, username="test")
         client = SimpleNamespace(get_input_entity=AsyncMock(return_value=types.InputPeerUser(321, 1)),
                                  get_messages=AsyncMock(return_value=[]), send_message=AsyncMock(return_value=SimpleNamespace(id=90)))
-        self.mgr.posters[2] = SimpleNamespace(online=True, client=client, reply_guard=lambda: '')
+        self.mgr.posters[2] = SimpleNamespace(online=True, client=client, reply_guard=lambda: '', sending=nullcontext)
         for message_id, text, expected in (
             (1, "سلام خوبی؟", "obsolete"), (2, "فیلترشکن دارین؟", "ready"),
             (3, "قیمت سیب‌زمینی چنده؟", "obsolete"), (4, "قیمت ۳۰ گیگ ماهانه چقدره؟", "ready"),

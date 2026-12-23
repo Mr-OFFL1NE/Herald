@@ -47,6 +47,7 @@ import gc
 import pathlib
 import html
 import io
+import ipaddress
 import json
 import logging
 import math
@@ -59,7 +60,8 @@ import stat
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -71,6 +73,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 import herald_sales
 
 try:
+    from python_socks import ProxyType
+    from python_socks.async_.asyncio import Proxy as SocksProxy
     from telethon import Button, TelegramClient, events, functions
     from telethon import utils as tg_utils
     from telethon.errors import (
@@ -110,7 +114,7 @@ except ImportError:  # pragma: no cover
         pass
 
     TELEGRAM_READY = False
-    Button = TelegramClient = events = functions = tg_utils = tl_types = _Missing
+    ProxyType = SocksProxy = Button = TelegramClient = events = functions = tg_utils = tl_types = _Missing
     Channel = Chat = User = MessageNotModifiedError = _Missing
     ChannelPrivateError = ChatAdminRequiredError = ChatWriteForbiddenError = _Missing
     FloodWaitError = InviteHashExpiredError = InviteRequestSentError = _Missing
@@ -646,6 +650,14 @@ class Config:
         # Automatic work slows down near this much memory; 0 turns the check off.
         self.memory_limit_mb = _env_int("MEMORY_LIMIT_MB", 380)
 
+        # One SOCKS5 proxy per account; the pool file holds the passwords (see docs/proxies.md).
+        self.proxy_enabled = os.getenv("PROXY_ENABLED", "1") == "1"
+        self.proxy_pool_file = os.getenv("PROXY_POOL_FILE", "") or str(Path(self.db_path).parent / "proxies.json")
+        self.proxy_health_interval = max(10, _env_int("PROXY_HEALTH_INTERVAL", 300))
+        self.proxy_fail_threshold = max(1, _env_int("PROXY_FAIL_THRESHOLD", 3))
+        self.proxy_direct_after = _env_int("PROXY_DIRECT_AFTER", 600)
+        self.proxy_recover_threshold = max(1, _env_int("PROXY_RECOVER_THRESHOLD", 2))
+
     def check(self, need_telegram: bool = True) -> None:
         missing = []
         if need_telegram:
@@ -953,6 +965,19 @@ CREATE TABLE IF NOT EXISTS accounts (
     status_note TEXT,
     added_at    TEXT,
     removed_at  TEXT
+);
+
+-- proxy_url has no user or password: this database is sent to Telegram as a backup.
+CREATE TABLE IF NOT EXISTS account_proxies (
+    account_id  INTEGER PRIMARY KEY,
+    proxy_url   TEXT NOT NULL,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    state       TEXT NOT NULL DEFAULT 'ok' CHECK(state IN ('ok','degraded','off')),
+    fail_count  INTEGER NOT NULL DEFAULT 0,
+    ok_count    INTEGER NOT NULL DEFAULT 0,
+    last_ok     TEXT,
+    last_fail   TEXT,
+    updated_at  TEXT
 );
 """
 
@@ -2372,6 +2397,42 @@ class Store:
             (session, utcnow()),
         )
 
+    # -- account proxies ---------------------------------------------------
+
+    async def account_proxies(self) -> dict[int, sqlite3.Row]:
+        return {r["account_id"]: r for r in await self.q(
+            "SELECT p.* FROM account_proxies p JOIN accounts a ON a.id=p.account_id WHERE a.removed_at IS NULL")}
+
+    async def account_proxy(self, account_id: int) -> sqlite3.Row | None:
+        return (await self.account_proxies()).get(account_id)
+
+    async def assign_account_proxy(self, account_id: int, proxy_url: str) -> None:
+        """Give the account this proxy with a clean record."""
+        await self.ex(
+            "INSERT OR REPLACE INTO account_proxies(account_id,proxy_url,updated_at) VALUES(?,?,?)",
+            (account_id, proxy_url, utcnow()),
+        )
+
+    async def update_account_proxy(self, account_id: int, **fields: Any) -> None:
+        allowed = {"enabled", "state", "fail_count", "ok_count", "last_ok", "last_fail"}
+        cols = [k for k in fields if k in allowed]
+        await self.ex(
+            f"UPDATE account_proxies SET {''.join(f'{c}=?,' for c in cols)}updated_at=? WHERE account_id=?",
+            tuple(fields[c] for c in cols) + (utcnow(), account_id),
+        )
+
+    async def drop_account_proxy(self, account_id: int) -> None:
+        await self.ex("DELETE FROM account_proxies WHERE account_id=?", (account_id,))
+        await self.ex("DELETE FROM settings WHERE key=?", (f"proxy_info:{account_id}",))
+
+    async def proxy_info(self, account_id: int) -> dict[str, Any]:
+        """What the table has no column for: direct, failing_since (Unix time) and ip."""
+        return {"direct": False, "failing_since": 0, "ip": ""} | json.loads(
+            await self.get(f"proxy_info:{account_id}") or "{}")
+
+    async def set_proxy_info(self, account_id: int, **fields: Any) -> None:
+        await self.set(f"proxy_info:{account_id}", json.dumps(await self.proxy_info(account_id) | fields))
+
     async def account_overview(self) -> dict[int, dict[str, int]]:
         """Groups, posts today and joins today for every account."""
         start = self._day_start()
@@ -3122,6 +3183,10 @@ class Poster:
         self.rest_until = 0.0     # Unix timestamp; account rest survives restarts
         self._next_post_at = 0.0
         self._ad_send_lock = asyncio.Lock()
+        self.proxy_key = ""       # proxy this client connects through; empty = direct
+        self.proxy_block = ""     # why the proxy rules stop ads now; kept by Accounts
+        self.switching = False    # the connection is about to be replaced
+        self._sends = 0           # answers being sent right now
         self._ad_bio_about: str | None = None
         self._free_next = 0.0     # monotonic; spacing of automatic free-config answers
         self.on_event: Any = None       # Accounts.refresh_speed(account_id)
@@ -3698,7 +3763,8 @@ class Poster:
                 return
             if AD_LINK_RE.search(body):
                 return
-            await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False, parse_mode=None)
+            with self.sending():
+                await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False, parse_mode=None)
             await self.store.log_reply(chat_id, msg_id, actor_id=0, actor_name="🤖 جواب خودکار", mode="g",
                                        template_id=None, body=body, ok=True)
             await self.store.bump_stat("free_auto")
@@ -3714,10 +3780,27 @@ class Poster:
     def resting(self) -> bool:
         return self.rest_until > time.time()
 
+    @contextmanager
+    def sending(self) -> Any:
+        """Marks an answer on its way, so that the connection is not replaced under it."""
+        self._sends += 1
+        try:
+            yield
+        finally:
+            self._sends -= 1
+
+    async def wait_idle(self) -> None:
+        while self._sends:
+            await asyncio.sleep(0.05)
+
     def advertise_guard(self) -> str:
         """Why this account may not advertise now; empty when it may."""
         if not self.enabled:
             return "ارسال تبلیغ از این اکانت متوقف است."
+        if self.switching:
+            return PROXY_SWITCHING
+        if self.proxy_block:
+            return self.proxy_block
         if self.resting():
             return "ارسال تبلیغ این اکانت تا پایان استراحت متوقف است."
         if self.limited_until > time.monotonic():
@@ -3728,6 +3811,8 @@ class Poster:
         """Why this account may not answer people now. Rest does not stop answers."""
         if not self.enabled:
             return ACCOUNT_REPLY_PAUSED
+        if self.switching:
+            return PROXY_SWITCHING
         if self.limited_until > time.monotonic():
             return ACCOUNT_LIMITED
         return ""
@@ -4019,6 +4104,9 @@ class Poster:
                     continue
                 if self.st.in_quiet_hours():
                     await asyncio.sleep(600)
+                    continue
+                if self.proxy_block:
+                    await asyncio.sleep(60)
                     continue
                 now = time.monotonic()
                 wait = max(
@@ -4489,6 +4577,93 @@ class Poster:
 # shared: every group belongs to one account (see Poster.may_own).
 
 
+PROXY_SWITCHING = "اتصال این اکانت در حال تعویض است؛ چند لحظه بعد دوباره امتحان کن."
+PROXY_POOL_EMPTY = "فهرست پروکسی پیدا نشد یا خالی است؛ اکانت بدون پروکسی تبلیغ نمی‌فرستد."
+PROXY_CHECK_TARGET = ("149.154.167.51", 443)  # a Telegram data center
+PROXY_CHECK_TIMEOUT = 10
+PROXY_IP_HOST = "api.ipify.org"
+
+
+@dataclass(frozen=True)
+class ProxyEntry:
+    """One SOCKS5 proxy of the pool. key names it wherever a password must not appear."""
+    host: str
+    port: int
+    username: str | None = field(default=None, repr=False)
+    password: str | None = field(default=None, repr=False)
+
+    @property
+    def key(self) -> str:
+        return f"socks5://{f'[{self.host}]' if ':' in self.host else self.host}:{self.port}"
+
+    def telethon(self) -> dict[str, Any]:
+        return {"proxy_type": "socks5", "addr": self.host, "port": self.port, "rdns": True,
+                "username": self.username, "password": self.password}
+
+    async def connect(self, host: str, port: int) -> Any:
+        proxy = SocksProxy.create(proxy_type=ProxyType.SOCKS5, host=self.host, port=self.port,
+                                  username=self.username, password=self.password, rdns=True)
+        return await proxy.connect(dest_host=host, dest_port=port, timeout=PROXY_CHECK_TIMEOUT)
+
+
+def load_proxy_pool(path: str) -> tuple[dict[str, ProxyEntry], str]:
+    """The pool by key, and what is wrong with the file. Its content is never quoted."""
+    try:
+        items = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, "file not found"
+    except (OSError, ValueError) as error:
+        return {}, f"unreadable ({type(error).__name__})"
+    if not isinstance(items, list):
+        return {}, "not a JSON list"
+    pool: dict[str, ProxyEntry] = {}
+    skipped = 0
+    for item in items:
+        try:
+            url = urlsplit(item)
+            if url.scheme not in ("socks5", "socks5h") or not url.hostname or not url.port:
+                raise ValueError
+            entry = ProxyEntry(url.hostname, url.port, *(unquote(x) if x else None for x in (url.username, url.password)))
+        except (ValueError, TypeError, AttributeError):
+            skipped += 1
+            continue
+        if entry.key in pool:
+            skipped += 1
+        else:
+            pool[entry.key] = entry
+    problem = f"{skipped} invalid or repeated entries ignored" if skipped else ""
+    return pool, problem if pool else problem or "empty list"
+
+
+async def check_proxy(entry: ProxyEntry) -> bool:
+    """Can Telegram be reached through this proxy?"""
+    try:
+        (await entry.connect(*PROXY_CHECK_TARGET)).close()
+        return True
+    except Exception as error:
+        log.info("proxy port %s check failed (%s)", entry.port, type(error).__name__)
+        return False
+
+
+async def proxy_exit_ip(entry: ProxyEntry) -> str:
+    """The address the outside world sees, or an empty string."""
+    writer = None
+    try:
+        async with asyncio.timeout(PROXY_CHECK_TIMEOUT):
+            sock = await entry.connect(PROXY_IP_HOST, 443)
+            reader, writer = await asyncio.open_connection(sock=sock, ssl=True, server_hostname=PROXY_IP_HOST)
+            writer.write(f"GET / HTTP/1.0\r\nHost: {PROXY_IP_HOST}\r\n\r\n".encode())
+            await writer.drain()
+            answer = await reader.read(4096)
+        return str(ipaddress.ip_address(answer.rpartition(b"\r\n\r\n")[2].decode().strip()))
+    except Exception as error:
+        log.info("exit IP of proxy port %s unknown (%s)", entry.port, type(error).__name__)
+        return ""
+    finally:
+        if writer is not None:
+            writer.close()
+
+
 class LoginError(Exception):
     """A login step failed in a way the admin should simply read."""
 
@@ -4503,6 +4678,7 @@ class LoginFlow:
     qr_wait: asyncio.Task | None = None
     qr_message_id: int | None = None
     qr_needs_password: bool = False
+    proxy: ProxyEntry | None = None  # reserved until the login ends
 
     @property
     def email_purpose(self) -> Any:
@@ -4552,13 +4728,16 @@ class Accounts:
         self.logins: dict[int, LoginFlow] = {}  # admin user id -> login in progress
         self.client_factory = client_factory
         self.memory = MemoryGuard(cfg.memory_limit_mb)
+        self._proxy_reserved: set[str] = set()  # being tried; not in the database yet
+        self._proxy_checks: dict[int, asyncio.Lock] = {}
+        self._pool_problem = ""
 
-    def _account_client(self, session: str, pair: tuple[int, str] | None = None):
+    def _account_client(self, session: str, pair: tuple[int, str] | None = None, proxy: ProxyEntry | None = None):
         if self.client_factory is not None:
             return self.client_factory(session)
         return TelegramClient(
             session, *(pair if pair is not None else account_api(self.cfg, session)), entity_cache_limit=80,
-            sequential_updates=True, flood_sleep_threshold=0,
+            sequential_updates=True, flood_sleep_threshold=0, proxy=proxy.telethon() if proxy else None,
         )
 
     # -- pause ------------------------------------------------------------
@@ -4621,8 +4800,11 @@ class Accounts:
                 self._tasks.pop(account_id, None)
 
     async def start(self, row: sqlite3.Row, client: Any = None, quiet: bool = False, *,
-                    api_change: bool = False, pair: tuple[int, str] | None = None) -> bool:
-        """Connect one account and start its loops."""
+                    api_change: bool = False, pair: tuple[int, str] | None = None,
+                    proxy: ProxyEntry | None | bool = False) -> bool:
+        """Connect one account and start its loops.
+
+        proxy: the one to use (or that client uses), None for a direct connection; False = as saved."""
         account_id, label = row["id"], row["label"] or account_label(row["id"])
         if self._shutting_down or account_id in self._stopping or (account_id in self._api_changes and not api_change):
             return False
@@ -4641,8 +4823,14 @@ class Accounts:
             poster = None
             started = False
             try:
-                client = client or self._account_client(row["session"], pair)
+                if proxy is False:
+                    proxy = await self._saved_proxy(account_id) if client is None else None
+                    if self._shutting_down or account_id in self._stopping:  # choosing a proxy takes a while
+                        return False
+                client = client or self._account_client(row["session"], pair, proxy)
                 poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
+                poster.proxy_key = proxy.key if proxy else ""
+                poster.proxy_block = await self._proxy_block(poster)
                 poster.memory = self.memory
                 poster.api_sensitive = api_change or _api_file(row["session"]).exists()
                 self.posters[account_id] = poster
@@ -5018,13 +5206,13 @@ class Accounts:
                     self._api_changes.discard(account_id)
             return "saved" if committed else "restored" if restored else "offline"
 
-    async def _restore_account_api(self, row: sqlite3.Row) -> bool:
+    async def _restore_account_api(self, row: sqlite3.Row, proxy: ProxyEntry | None | bool = False) -> bool:
         # An interrupted or rejected trial never modifies the previous file.
         # Close and drain the trial client before reopening the same session.
         account_id = row["id"]
         try:
             await self.stop(account_id)
-            if await self.start(row, quiet=True, api_change=True):
+            if await self.start(row, quiet=True, api_change=True, proxy=proxy):
                 return True
         except Exception as error:
             log.warning("API recovery failed for account %s (%s)", account_id, type(error).__name__)
@@ -5032,6 +5220,261 @@ class Accounts:
             await self.store.update_account(account_id, status="error",
                                             status_note="اتصال با تنظیمات قبلی برقرار نشد.")
         return False
+
+    # -- proxies: one per account, only for its Telegram connection ----------
+
+    SEND_WAIT = 60  # seconds a proxy change waits for a message on its way
+
+    def proxy_pool(self) -> dict[str, ProxyEntry]:
+        pool, problem = load_proxy_pool(self.cfg.proxy_pool_file)
+        if problem != self._pool_problem:
+            self._pool_problem = problem
+            if problem:
+                log.warning("proxy pool %s: %s%s", self.cfg.proxy_pool_file, problem,
+                            "" if pool else "; accounts without a proxy do not advertise")
+        return pool
+
+    async def _free_proxies(self) -> list[ProxyEntry]:
+        used = {row["proxy_url"] for row in (await self.store.account_proxies()).values()} | self._proxy_reserved
+        return [entry for key, entry in self.proxy_pool().items() if key not in used]
+
+    async def _reserve_proxy(self) -> ProxyEntry | None:
+        """A free proxy that works right now, reserved for the caller."""
+        tried: set[str] = set()
+        while entry := next((e for e in await self._free_proxies() if e.key not in tried), None):
+            tried.add(entry.key)
+            self._proxy_reserved.add(entry.key)
+            works = False
+            try:
+                works = await check_proxy(entry)
+            finally:
+                if not works:
+                    self._proxy_reserved.discard(entry.key)
+            if works:
+                return entry
+        return None
+
+    def _unreserve(self, entry: ProxyEntry | None) -> None:
+        if entry is not None:
+            self._proxy_reserved.discard(entry.key)
+
+    async def _account_proxy(self, account_id: int) -> sqlite3.Row | None:
+        """The account's proxy; one that is no longer in the pool is given up."""
+        row, pool = await self.store.account_proxy(account_id), self.proxy_pool()
+        if row is not None and pool and row["proxy_url"] not in pool:
+            await self.store.drop_account_proxy(account_id)
+            return None
+        return row
+
+    async def _saved_proxy(self, account_id: int) -> ProxyEntry | None:
+        """What a new connection of this account goes through. An account without a proxy gets one here."""
+        if not self.cfg.proxy_enabled:
+            return None
+        row = await self._account_proxy(account_id)
+        if row is None:
+            entry = await self._reserve_proxy()
+            if entry is not None:
+                await self.store.assign_account_proxy(account_id, entry.key)
+                self._unreserve(entry)
+            return entry
+        if not row["enabled"] or (await self.store.proxy_info(account_id))["direct"]:
+            return None
+        return self.proxy_pool().get(row["proxy_url"])
+
+    async def _proxy_block(self, poster: Poster) -> str:
+        """Why the proxy rules stop ads of this account; empty when they do not."""
+        if not self.cfg.proxy_enabled:
+            return ""
+        row = await self.store.account_proxy(poster.account_id)
+        if row is None:
+            if not self.proxy_pool():
+                return PROXY_POOL_EMPTY
+            # With every proxy taken, the account may advertise directly.
+            return "این اکانت هنوز پروکسی ندارد؛ تبلیغ بعد از تخصیص پروکسی شروع می‌شود." if await self._free_proxies() else ""
+        if not row["enabled"]:
+            return "پروکسی این اکانت خاموش است و تبلیغ نمی‌فرستد."
+        if row["state"] != "ok":
+            return "پروکسی این اکانت قطع است؛ تبلیغ تا وصل شدن دوباره‌اش متوقف است."
+        if poster.proxy_key != row["proxy_url"]:
+            return "این اکانت هنوز از پروکسی خودش وصل نشده؛ تبلیغ متوقف است."
+        return ""
+
+    async def refresh_proxy_blocks(self) -> None:
+        for poster in list(self.posters.values()):
+            poster.proxy_block = await self._proxy_block(poster)
+
+    async def change_account_proxy(self, account_id: int, action: str) -> str:
+        """Move an account to another connection and keep it only after get_me confirms the account.
+
+        new: another proxy, on / off: panel switch, direct / back: decided by the health check.
+        Returns saved, restored, offline, busy, none_free or unavailable."""
+        if not self.cfg.proxy_enabled:
+            return "unavailable"
+        async with self._account_changes.setdefault(account_id, asyncio.Lock()):
+            row = await self.store.account(account_id)
+            if (self._shutting_down or not row or row["removed_at"] or not row["user_id"]
+                    or row["status"] == "needs_login" or not _session_file(row["session"]).is_file()):
+                return "unavailable"
+            saved = await self._account_proxy(account_id)
+            if action != "new" and saved is None:
+                return "unavailable"
+            if action in ("direct", "back") and not saved["enabled"]:
+                return "unavailable"  # changed from the panel meanwhile
+            entry = None
+            if action == "new":
+                entry = await self._reserve_proxy()
+                if entry is None:
+                    return "none_free"
+            elif action in ("on", "back"):
+                entry = self.proxy_pool().get(saved["proxy_url"])
+                if entry is None:
+                    return "unavailable"
+            try:
+                poster = self.posters.get(account_id)
+                if poster is None:
+                    return await self._switch_proxy(row, action, entry)
+                # Never replace the connection under a message: new ones are refused, the last one may finish.
+                poster.switching = True
+                try:
+                    async with asyncio.timeout(self.SEND_WAIT):
+                        await poster.wait_idle()
+                        await poster._ad_send_lock.acquire()
+                    try:
+                        return await self._switch_proxy(row, action, entry)
+                    finally:
+                        poster._ad_send_lock.release()
+                except TimeoutError:
+                    return "busy"
+                finally:
+                    # a replaced poster must not send any more
+                    poster.switching = self.posters.get(account_id) is not poster
+            finally:
+                if action == "new":
+                    self._unreserve(entry)
+                await self.refresh_proxy_blocks()
+
+    async def _switch_proxy(self, row: sqlite3.Row, action: str, entry: ProxyEntry | None) -> str:
+        account_id = row["id"]
+        self._api_changes.add(account_id)
+        committed = restored = False
+        had_proxy = await self.store.account_proxy(account_id) is not None
+        try:
+            await self.stop(account_id)
+            connected = await self.start(row, quiet=True, api_change=True, proxy=entry)
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            if connected and not self._shutting_down:
+                await self._save_proxy_change(account_id, action, entry)
+                committed = True
+        except Exception as error:
+            log.warning("proxy change failed for account %s (%s)", account_id, type(error).__name__)
+        finally:
+            try:
+                if not committed and not self._shutting_down:
+                    restored = await self._await_cleanup(asyncio.create_task(
+                        self._restore_account_api(row, None if action == "new" and not had_proxy else False)))
+            finally:
+                self._api_changes.discard(account_id)
+                if not committed and not restored and not self._shutting_down and account_id not in self._tasks:
+                    # Neither way works now: keep trying, as after any lost connection.
+                    self._tasks[account_id] = asyncio.create_task(self._retry_start(account_id, row["label"]))
+        return "saved" if committed else "restored" if restored else "offline"
+
+    async def _save_proxy_change(self, account_id: int, action: str, entry: ProxyEntry | None) -> None:
+        if action == "new":
+            await self.store.drop_account_proxy(account_id)
+            await self.store.assign_account_proxy(account_id, entry.key)
+        elif action == "direct":
+            await self.store.set_proxy_info(account_id, direct=True)
+        else:
+            on = action != "off"
+            await self.store.update_account_proxy(
+                account_id, enabled=int(on), state="ok" if on else "off", fail_count=0, ok_count=0)
+            await self.store.set_proxy_info(account_id, direct=False, failing_since=0)
+
+    async def check_account_proxy(self, account_id: int, *, manual: bool = False) -> bool | None:
+        """Test the account's proxy and act on the result; None when there is nothing to test."""
+        async with self._proxy_checks.setdefault(account_id, asyncio.Lock()):
+            row = await self.store.account_proxy(account_id)
+            if not self.cfg.proxy_enabled or row is None or not row["enabled"]:
+                return None
+            entry = self.proxy_pool().get(row["proxy_url"])
+            works = entry is not None and await check_proxy(entry)
+            ip = ""
+            if works and (manual or row["state"] != "ok" or not (await self.store.proxy_info(account_id))["ip"]):
+                ip = await proxy_exit_ip(entry)
+            now = await self.store.account_proxy(account_id)
+            if now is None or not now["enabled"] or now["proxy_url"] != row["proxy_url"]:
+                return works  # the panel changed it during the test
+            if ip:
+                await self.store.set_proxy_info(account_id, ip=ip)
+            await (self._proxy_worked if works else self._proxy_failed)(now)
+            await self.refresh_proxy_blocks()
+            return works
+
+    async def _proxy_label(self, account_id: int) -> str:
+        account = await self.store.account(account_id)
+        return account["label"] or account_label(account_id)
+
+    async def _proxy_worked(self, row: sqlite3.Row) -> None:
+        account_id, count = row["account_id"], row["ok_count"] + 1
+        await self.store.update_account_proxy(account_id, ok_count=count, fail_count=0, last_ok=utcnow())
+        await self.store.set_proxy_info(account_id, failing_since=0)
+        if row["state"] == "ok":
+            poster = self.posters.get(account_id)
+            if poster is not None and poster.online and poster.proxy_key != row["proxy_url"]:
+                # connected while the pool file was missing
+                await self.change_account_proxy(account_id, "back")
+            return
+        if count < self.cfg.proxy_recover_threshold:
+            return
+        if (await self.store.proxy_info(account_id))["direct"]:
+            if await self.change_account_proxy(account_id, "back") != "saved":
+                return  # the next check tries again
+        else:
+            await self.store.update_account_proxy(account_id, state="ok")
+        await self._say(f"🟢 {await self._proxy_label(account_id)}: پروکسی دوباره وصل شد و تبلیغ ادامه پیدا می‌کند.")
+
+    async def _proxy_failed(self, row: sqlite3.Row) -> None:
+        account_id, count = row["account_id"], row["fail_count"] + 1
+        info = await self.store.proxy_info(account_id)
+        since = info["failing_since"] or time.time()
+        await self.store.update_account_proxy(account_id, fail_count=count, ok_count=0, last_fail=utcnow())
+        await self.store.set_proxy_info(account_id, failing_since=since)
+        if row["state"] == "ok":
+            if count < self.cfg.proxy_fail_threshold:
+                return
+            await self.store.update_account_proxy(account_id, state="degraded")
+            await self.refresh_proxy_blocks()  # stop ads before anything slow
+            await self._say(f"🟠 {await self._proxy_label(account_id)}: پروکسی {fa(count)} بار پشت‌سرهم جواب نداد؛ "
+                            "تبلیغ این اکانت متوقف شد.")
+        if not info["direct"] and time.time() - since >= self.cfg.proxy_direct_after:
+            if await self.change_account_proxy(account_id, "direct") == "saved":
+                await self._say(f"🟠 {await self._proxy_label(account_id)}: پروکسی همچنان قطع است و اکانت موقتاً "
+                                "مستقیم وصل شد. پیام‌ها و پاسخ‌ها کار می‌کنند؛ تبلیغ تا برگشت پروکسی متوقف است.")
+
+    async def proxy_round(self) -> None:
+        """Check every proxy, then give one to each connected account that has none."""
+        for account in await self.store.accounts():
+            account_id = account["id"]
+            if account["status"] == "needs_login":
+                continue
+            try:
+                if await self._account_proxy(account_id) is not None:
+                    await self.check_account_proxy(account_id)
+                elif (poster := self.posters.get(account_id)) is not None and poster.online and await self._free_proxies():
+                    await self.change_account_proxy(account_id, "new")
+            except Exception as error:
+                log.error("proxy check of account %s failed (%s)", account_id, type(error).__name__)
+        await self.refresh_proxy_blocks()
+
+    async def proxy_loop(self) -> None:
+        while self.cfg.proxy_enabled:
+            try:
+                await self.proxy_round()
+            except Exception as error:
+                log.error("proxy round failed (%s)", type(error).__name__)
+            await asyncio.sleep(self.cfg.proxy_health_interval)
 
     async def remove(self, account_id: int) -> int:
         """Log the account out of Telegram and stop managing its groups."""
@@ -5068,6 +5511,8 @@ class Accounts:
             log.warning("could not remove the API credential file for account %s", account_id)
         released = await self.store.release_account_groups(account_id)
         await self.store.update_account(account_id, removed_at=utcnow(), status="removed", enabled=0)
+        await self.store.drop_account_proxy(account_id)
+        await self.refresh_proxy_blocks()
         return released
 
     # -- adding an account from the bot ------------------------------------
@@ -5088,13 +5533,18 @@ class Accounts:
             if row["phone"] and re.sub(r"\D", "", row["phone"]) == digits:
                 raise LoginError(f"این شماره قبلاً به‌عنوان «{row['label']}» اضافه شده.")
         session = self._new_session()
-        client = self._account_client(session)
+        proxy = await self._reserve_proxy() if self.cfg.proxy_enabled else None
         try:
-            await client.connect()
-        except (Exception, asyncio.CancelledError):
-            await self._discard(client, session)
+            client = self._account_client(session, proxy=proxy)
+            try:
+                await client.connect()
+            except (Exception, asyncio.CancelledError):
+                await self._discard(client, session)
+                raise
+        except BaseException:
+            self._unreserve(proxy)
             raise
-        flow = self.logins[admin_id] = LoginFlow(client, "+" + digits, session)
+        flow = self.logins[admin_id] = LoginFlow(client, "+" + digits, session, proxy=proxy)
         return flow
 
     async def login_start(self, admin_id: int, phone: str) -> Any:
@@ -5203,6 +5653,12 @@ class Accounts:
         if self.logins.get(admin_id) is not flow:
             raise asyncio.CancelledError
         self.logins.pop(admin_id)
+        try:
+            return await self._login_accept(flow, me, existing)
+        finally:
+            self._unreserve(flow.proxy)
+
+    async def _login_accept(self, flow: LoginFlow, me: Any, existing: list[sqlite3.Row]) -> int:
         if flow.qr_wait is not None and tg_utils.parse_phone(getattr(me, "phone", None)) != flow.phone.removeprefix("+"):
             await self._reject_new_session(flow)
             raise LoginError("QR با حساب دیگری اسکن شد. در گوشی وارد اکانت همان شماره شو و دوباره امتحان کن.")
@@ -5212,8 +5668,11 @@ class Accounts:
                 await self._reject_new_session(flow)
                 raise LoginError(f"این اکانت قبلاً به‌عنوان «{row['label']}» اضافه شده.")
         account_id = await self.store.add_account(flow.session, phone=flow.phone, user_id=me.id)
+        if flow.proxy is not None:
+            await self.store.assign_account_proxy(account_id, flow.proxy.key)
         row = await self.store.account(account_id)
-        await self.start(row, client=flow.client)
+        await self.start(row, client=flow.client, proxy=flow.proxy)
+        await self.refresh_proxy_blocks()
         return account_id
 
     async def _reject_new_session(self, flow: LoginFlow) -> None:
@@ -5229,6 +5688,7 @@ class Accounts:
         if flow is None or (expected is not None and flow is not expected):
             return
         self.logins.pop(admin_id)
+        self._unreserve(flow.proxy)
         if flow.qr_wait is None:
             await self._discard(flow.client, flow.session)
             return
@@ -5507,14 +5967,16 @@ class Accounts:
                 peer = await self._resolve_sender(client, lead)
                 if error := poster.reply_guard():
                     return None, error, False
-                sent = await client.send_message(peer, text, link_preview=False, **format_args)
+                with poster.sending():
+                    sent = await client.send_message(peer, text, link_preview=False, **format_args)
                 # if they answer, the conversation shows up in the DM bridge
                 await self.store.touch_dm(lead["sender_id"], lead["sender_username"], lead["sender_name"])
                 await self.store.bump_stat("dm_out")
             else:
                 if error := await poster.group_send_guard(gid):
                     return None, error, await self._group_mute_confirmed(poster.account_id, gid)
-                sent = await client.send_message(gid, text, reply_to=lead["msg_id"], link_preview=False, **format_args)
+                with poster.sending():
+                    sent = await client.send_message(gid, text, reply_to=lead["msg_id"], link_preview=False, **format_args)
             return sent, "", False
         except Exception as e:  # noqa: BLE001
             log.warning("lead reply failed: %s", type(e).__name__, exc_info=True)
@@ -5595,7 +6057,8 @@ class Accounts:
             topic_id = row["topic_id"]
             top = topic_id if topic_id not in (None, 1, original.id) else None
             reply_to = tl_types.InputReplyToMessage(reply_to_msg_id=original.id, top_msg_id=top)
-            await client(functions.messages.SendMessageRequest(peer=peer, message=text, reply_to=reply_to, no_webpage=True))
+            with poster.sending():
+                await client(functions.messages.SendMessageRequest(peer=peer, message=text, reply_to=reply_to, no_webpage=True))
             return None
         except (RPCError, ValueError) as e:
             if isinstance(e, RPCError) and (e.code or 0) >= 500:
@@ -6787,7 +7250,8 @@ class Control:
             if error := poster.reply_guard():
                 await m.reply(error)
                 return
-            await poster.client.send_message(peer, m.text or "")
+            with poster.sending():
+                await poster.client.send_message(peer, m.text or "")
             await self.store.bump_stat("dm_out")
             await m.reply("✅ فرستاده شد")
         except LookupError:
@@ -7544,9 +8008,10 @@ class Control:
                 return "گفتگو تغییر کرده. آخرین پیام را بررسی کن."
             if error := poster.reply_guard():
                 return error
-            sent = await poster.client.send_message(
-                peer, row["draft"], reply_to=row["message_id"], parse_mode=None, link_preview=False,
-            )
+            with poster.sending():
+                sent = await poster.client.send_message(
+                    peer, row["draft"], reply_to=row["message_id"], parse_mode=None, link_preview=False,
+                )
             if delivery_ids is not None:
                 delivery_ids.append(sent.id)
             await self.store.bump_stat("dm_out")
@@ -8774,6 +9239,7 @@ class Panel:
             "awarm": self.r_acc_warm,
             "arecon": self.r_acc_reconnect,
             "ashared": self.r_api_shared,
+            "aproxy": self.r_acc_proxy,
             "adel": self.r_acc_delete,
             "adel!": self.r_acc_delete_yes,
         }
@@ -8944,6 +9410,12 @@ class Panel:
         if down:
             lines += ["", "🔴 قطع: " + "، ".join(_esc(a["label"]) for a in down) + " — از «👤 اکانت‌ها» ببین"]
         braked = [p for p in self.mgr.online() if p.speed.health >= 2]
+        lines += self._proxy_warning()
+        if self.cfg.proxy_enabled:
+            degraded = [a for i, p in (await store.account_proxies()).items() if p["state"] == "degraded"
+                        for a in accounts if a["id"] == i]
+            if degraded:
+                lines.append("🌐 پروکسی قطع: " + "، ".join(_esc(a["label"]) for a in degraded) + " — تبلیغشان متوقف است")
         if braked:
             lines.append("🛑 اخراج زیاد: " + "، ".join(f"{_esc(p.label)} ({fa(p.speed.pct)}٪)" for p in braked))
         warming = [p for p in self.mgr.online() if p.speed.warm_day is not None]
@@ -10622,6 +11094,69 @@ class Panel:
             "error": ("🔴", "قطع"),
         }.get(row["status"], ("⚪️", "در حال اتصال"))
 
+    def _proxy_warning(self) -> list[str]:
+        return ["", f"⚠️ {PROXY_POOL_EMPTY}"] if self.cfg.proxy_enabled and not self.mgr.proxy_pool() else []
+
+    async def _proxy_section(self, account_id: int) -> tuple[list[str], list[list]]:
+        """Lines and buttons about the account's proxy."""
+        if not self.cfg.proxy_enabled:
+            return ["🌐 پروکسی: در تنظیمات سرور خاموش است"], []
+        row = await self.store.account_proxy(account_id)
+        poster = self.mgr.posters.get(account_id)
+        block = [f"   ⛔️ {poster.proxy_block}"] if poster is not None and poster.proxy_block else []
+        if row is None:
+            return (["🌐 <b>پروکسی:</b> ندارد؛ اتصال مستقیم", *block],
+                    [[_b("🔁 تخصیص پروکسی", f"h:aproxy:{account_id}:new")]])
+        info = await self.store.proxy_info(account_id)
+        state = {"ok": "🟢 سالم", "off": "⚪️ خاموش؛ اتصال مستقیم"}.get(
+            row["state"], "🟠 قطع؛ اتصال موقتاً مستقیم" if info["direct"] else "🟠 قطع")
+        if row["state"] == "ok" and row["fail_count"]:
+            state = f"🟡 {fa(row['fail_count'])} تست ناموفق پشت‌سرهم"
+        checked = max(row["last_ok"] or "", row["last_fail"] or "")
+        result = "✅" if checked == row["last_ok"] and not row["fail_count"] else "❌"
+        lines = [
+            f"🌐 <b>پروکسی: {state}</b>",
+            f"   پورت: <code>{urlsplit(row['proxy_url']).port}</code>  ·  "
+            f"IP خروجی: <code>{_esc(info['ip'] or '—')}</code>",
+            f"   آخرین چک: {f'{result} {ago(checked)}' if checked else '—'}",
+            *block,
+        ]
+        toggle = (_b("⏻ خاموش کردن پروکسی", f"h:aproxy:{account_id}:off") if row["enabled"]
+                  else _b("▶️ روشن کردن پروکسی", f"h:aproxy:{account_id}:on"))
+        test = [_b("🧪 تست فوری پروکسی", f"h:aproxy:{account_id}:test")] if row["enabled"] else []
+        return lines, [[*test, _b("🔁 تخصیص مجدد", f"h:aproxy:{account_id}:new")], [toggle]]
+
+    async def r_acc_proxy(self, cq, args) -> View:
+        account_id, action = _arg(args, 0), args[1] if len(args) > 1 else ""
+        if action not in ("test", "new", "on", "off"):
+            return await self.r_account(cq, args)
+        if any(lock.locked() for locks in (self.mgr._account_changes, self.mgr._proxy_checks)
+               if (lock := locks.get(account_id))):
+            return View(toast="⏳ کار قبلی روی این اکانت هنوز تمام نشده.")
+        if action == "test":
+            works = await self.mgr.check_account_proxy(account_id, manual=True)
+            toast = {True: "✅ پروکسی به تلگرام وصل شد", False: "❌ پروکسی به تلگرام وصل نشد",
+                     None: "این اکانت پروکسی روشنی ندارد."}[works]
+            alert = not works
+        else:
+            result = await self.mgr.change_account_proxy(account_id, action)
+            if result == "saved" and action != "off":
+                await self.mgr.check_account_proxy(account_id, manual=True)  # fills in the exit IP
+            done = {"new": "🔁 پروکسی تازه وصل شد", "on": "▶️ پروکسی روشن شد",
+                    "off": "⚪️ پروکسی خاموش شد؛ اکانت مستقیم وصل است و تبلیغ نمی‌فرستد"}[action]
+            toast = {
+                "saved": done,
+                "restored": "تغییر پروکسی ثبت نشد. اکانت با اتصال قبلی دوباره وصل شد.",
+                "offline": "تغییر پروکسی ثبت نشد و اتصال قبلی هم برقرار نشد. خودم دوباره تلاش می‌کنم.",
+                "busy": "یک پیام در حال ارسال است. چند لحظه بعد دوباره امتحان کن.",
+                "none_free": "پروکسی آزاد و سالمی نیست.",
+                "unavailable": "تغییر پروکسی انجام نشد. وضعیت نشست اکانت و فهرست پروکسی را بررسی کن.",
+            }[result]
+            alert = result != "saved" or action == "off"
+        view = await self.v_account(account_id) or await self.v_accounts()
+        view.toast, view.alert = toast, alert
+        return view
+
     async def v_accounts(self, header: str = "") -> View:
         rows = await self.store.accounts()
         ov = await self.store.account_overview()
@@ -10638,6 +11173,8 @@ class Panel:
         ]
         if not rows:
             lines += ["", "هنوز اکانتی نیست. با «➕ افزودن اکانت» شروع کن."]
+        lines += self._proxy_warning()
+        proxies = await self.store.account_proxies() if self.cfg.proxy_enabled else {}
         buttons = []
         for r in rows:
             icon, _ = self._acc_state(r)
@@ -10647,6 +11184,8 @@ class Panel:
             if poster is not None and poster.online:
                 sp = poster.speed
                 speed = f"  ·  {'🌱' if sp.warm_day else '⚡️'}{fa(sp.pct)}٪" + ("⚠️" if sp.health >= 2 else "")
+            if r["id"] in proxies and proxies[r["id"]]["state"] == "degraded":
+                speed += "  ·  🌐⚠️"
             buttons.append([_b(
                 f"{icon} {_short(r['label'], 16)}  ·  {fa(o.get('groups', 0))}  ·  {fa(o.get('posts', 0))}{speed}",
                 f"h:acc:{r['id']}",
@@ -10740,6 +11279,9 @@ class Panel:
         elif row["status"] != "needs_login":
             rows.append([_b("🔄 اتصال دوباره", f"h:arecon:{account_id}")])
         custom = _api_file(row["session"]).exists()
+        proxy_lines, proxy_rows = await self._proxy_section(account_id)
+        lines += proxy_lines
+        rows += proxy_rows
         lines.append("🔑 API: " + ("اختصاصی" if custom else "مشترک"))
         rows.append([_b("🔑 تغییر API اختصاصی" if custom else "🔑 افزودن API اختصاصی", f"h:in:accountapi:{account_id}")])
         if custom:
@@ -11269,12 +11811,19 @@ async def maintenance_loop(store: Store, judge_after_days: int = 0) -> None:
 
 
 async def cmd_setup(cfg: Config) -> None:
-    client = TelegramClient(cfg.session, *account_api(cfg, cfg.session), entity_cache_limit=80)
+    store = Store(cfg.db_path, cfg.tz_offset)
+    mgr = Accounts(store, cfg, Settings(store, cfg))
+    row = next((r for r in await store.accounts() if r["session"] == cfg.session), None)
+    # A first login takes a free proxy as well; the account keeps it.
+    proxy = await mgr._saved_proxy(row["id"]) if row else await mgr._reserve_proxy() if cfg.proxy_enabled else None
+    client = TelegramClient(cfg.session, *account_api(cfg, cfg.session), entity_cache_limit=80,
+                            proxy=proxy.telethon() if proxy else None)
     await client.start()
     me = await client.get_me()
     print(f"وارد شدیم به عنوان {me.username or me.id}")
-    store = Store(cfg.db_path, cfg.tz_offset)
     await store.ensure_first_account(cfg.session)
+    if proxy is not None and await store.account_proxy(1) is None:
+        await store.assign_account_proxy(1, proxy.key)
     poster = Poster(client, store, cfg, account_id=1)
     n = await poster.sync_dialogs()
     print(f"{n} گروه ثبت شد.")
@@ -11422,6 +11971,7 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
             after_boot(mgr.join_loop),  # user-submitted management links are approved join requests
             after_boot(mgr.source_scan_loop),
             after_boot(mgr.speed_loop),
+            after_boot(mgr.proxy_loop),
             after_boot(control.report_loop),
         )
     ]

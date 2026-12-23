@@ -2,6 +2,7 @@ import asyncio
 import json
 import threading
 import unittest
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -488,7 +489,7 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         peer = types.InputPeerUser(123, 1)
         client = SimpleNamespace(get_input_entity=AsyncMock(return_value=peer),
                                  get_messages=AsyncMock(return_value=[]), send_message=AsyncMock())
-        self.mgr.posters[2] = SimpleNamespace(online=True, client=client, reply_guard=lambda: '')
+        self.mgr.posters[2] = SimpleNamespace(online=True, client=client, reply_guard=lambda: '', sending=nullcontext)
         await self.store.record_ai_dm(2, 20, sender, "مشتری", "سلام", queue_ai=True)
         first = await self.queued_review()
         await self.control.make_queued_ai_review(first)

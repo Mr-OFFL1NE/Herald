@@ -1,2 +1,3 @@
 Telethon==1.44.0
 segno==1.6.6
+python-socks==3.2.2
