@@ -18,6 +18,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import herald_board
+
 log = logging.getLogger("herald.app")
 
 CHAT_ID = 1  # no Telegram user has this id
@@ -82,6 +84,7 @@ class AppDoor:
         self.control, self.types = control, types
         self.screen = Screen()
         self._lock = asyncio.Lock()
+        self.board = herald_board.Board(control)
         control.bot.app = self.screen
 
     @property
@@ -92,6 +95,11 @@ class AppDoor:
         op = request.get("op")
         if op == "state":
             return self.state()
+        if op == "board":
+            view = request.get("view")
+            if view not in herald_board.VIEWS:
+                raise BadRequest("unknown view")
+            return {"board": await self.board.view(view, int(request.get("days") or 7))}
         async with self._lock:  # one owner, one thing at a time
             if op == "press":
                 return await self.press(str(request.get("data") or ""), int(request.get("id") or 0))
@@ -100,7 +108,7 @@ class AppDoor:
         raise BadRequest("unknown op")
 
     async def press(self, data: str, message_id: int) -> dict[str, Any]:
-        if not data.startswith("h:") or len(data) > 200:
+        if not data.startswith(("h:", "aa:")) or len(data) > 200:
             raise BadRequest("bad button")
         answers: list[tuple[str, bool]] = []
 

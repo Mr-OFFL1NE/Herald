@@ -16,7 +16,7 @@
 set -Eeuo pipefail
 umask 077  # backups hold .env and the database
 
-CODE=(herald.py herald_app.py herald_sales.py herald_sales_playbook.json herald_sales_sync.py requirements.txt)
+CODE=(herald.py herald_app.py herald_board.py herald_sales.py herald_sales_playbook.json herald_sales_sync.py requirements.txt)
 TOOL=herald_update.sh
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERIFY_SECONDS="${VERIFY_SECONDS:-30}"

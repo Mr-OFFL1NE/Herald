@@ -6867,6 +6867,7 @@ class Control:
         # (admin chat, prompt message) -> (review, card message, expiry)
         self._limited_prompts: dict[tuple[int, int], tuple[int, int, float]] = {}
         self._topic_lock = asyncio.Lock()
+        self.topic_problem = ""  # why admins' answers have no topic of their own; "" = fine or not known yet
         self._ai_sending: set[tuple[int, int]] = set()
         self._lead_delivering: set[tuple[int, int]] = set()
         self._dm_delivering: set[tuple[int, int]] = set()
@@ -7610,7 +7611,7 @@ class Control:
 
     def _group_answer_text(self, answer: Any, review: Any) -> tuple[str, list]:
         text, buttons = self.render_admin_answer(answer, review)
-        return f"🔔 <b>{_esc(answer['admin_name'])}</b> به یک مشتری جواب داد\n{text}", buttons
+        return f"🔔 <b>{_esc(answer['admin_name'])}</b> به یک مشتری جواب داد #جواب_ادمین\n{text}", buttons
 
     async def _answers_topic(self, *, renew: bool = False) -> int | None:
         """The topic for admins' answers, made on first use. None: the group has no
@@ -7623,11 +7624,35 @@ class Control:
             try:
                 topic_id = await self.bot.create_forum_topic(chat_id, self.ANSWERS_TOPIC)
             except Exception as error:
-                log.info("no topic for admins' answers: %s", str(error)[:120])
+                self.topic_problem = ("topics_off" if re.search(r"FORUM|not a forum", f"{type(error).__name__} {error}", re.I)
+                                      else "no_right" if re.search(r"ADMIN|RIGHT|FORBIDDEN", f"{type(error).__name__} {error}", re.I)
+                                      else "failed")
+                log.debug("no topic for admins' answers: %s", str(error)[:120])
                 await self.store.set("admin_answers_topic", "")
                 return None
+            self.topic_problem = ""
             await self.store.set("admin_answers_topic", f"{chat_id}:{topic_id}")
             return topic_id
+
+    TOPIC_PROBLEMS = {
+        "topics_off": "در تنظیمات گروه مدیریت، گزینهٔ Topics (تاپیک‌ها) خاموش است. روشنش کن.",
+        "no_right": "ربات در گروه مدیریت اجازهٔ Manage Topics (مدیریت تاپیک‌ها) ندارد. از دسترسی‌های ادمینِ ربات روشنش کن.",
+        "failed": "ساخت دستهٔ جواب ادمین‌ها در گروه مدیریت ناموفق بود. Topics و اجازهٔ Manage Topics ربات را بررسی کن.",
+    }
+
+    async def answers_topic_loop(self) -> None:
+        """Make the topic as soon as the group allows it, not only at the first answer."""
+        if self.cfg.lead_chat_id == self.cfg.control_chat_id:
+            return
+        while True:
+            try:
+                if not await self.store.get("admin_answers_topic", "") and (topic := await self._answers_topic()):
+                    await self.bot.send_message(
+                        self.cfg.lead_chat_id, f"{self.ANSWERS_TOPIC}\nهر جوابی که ادمین‌ها به مشتری بدهند، با اسم خودشان اینجا می‌آید.",
+                        reply_to=topic)
+            except Exception:
+                log.warning("could not prepare the topic for admins' answers", exc_info=True)
+            await asyncio.sleep(120)
 
     async def announce_admin_answer(self, answer: Any) -> int | None:
         text, buttons = self._group_answer_text(answer, await self._review_of(answer))
@@ -7671,7 +7696,7 @@ class Control:
         return None
 
     async def on_admin_answer(self, cq: CallbackQuery) -> None:
-        if cq.message.chat.id not in (self.cfg.control_chat_id, self.cfg.lead_chat_id):
+        if cq.message.chat.id not in (self.cfg.control_chat_id, self.cfg.lead_chat_id, herald_app.CHAT_ID):
             return
         if cq.from_user.id != self.cfg.control_chat_id:
             await cq.answer("فقط مدیر اصلی دربارهٔ یادگیری مدل تصمیم می‌گیرد.", show_alert=True)
@@ -7695,7 +7720,7 @@ class Control:
         for chat_id, message_id in shown:
             if not message_id:
                 continue
-            text, _ = (self.render_admin_answer if chat_id == self.cfg.control_chat_id else self._group_answer_text)(answer, review)
+            text, _ = (self._group_answer_text if chat_id == self.cfg.lead_chat_id != self.cfg.control_chat_id else self.render_admin_answer)(answer, review)
             try:
                 await self.bot.edit_message_text(text, chat_id, message_id, parse_mode=ParseMode.HTML, reply_markup=None)
             except Exception:
@@ -9542,6 +9567,7 @@ class Panel:
             "set": self.r_settings,
             "setc": self.r_setcat,
             "setn": self.r_setn,
+            "setv": self.r_setv,
             "setrst": self.r_setrst,
             "aitest": self.r_lead_ai_test,
             "aiex": self.r_ai_examples,
@@ -9753,6 +9779,9 @@ class Panel:
         if not self.c.ai_review_enabled():
             lines += ["", "⚠️ ساخت خودکار پیشنهاد مدل خاموش است، پس لید برای ادمین‌ها نمی‌رود. "
                           "از ⚙️ تنظیمات › 🤖 هوش مصنوعی لید روشنش کن."]
+        if self.c.topic_problem:
+            lines += ["", f"⚠️ جواب ادمین‌ها هنوز دستهٔ جدا ندارد و در خود گروه می‌آید. {self.c.TOPIC_PROBLEMS[self.c.topic_problem]} "
+                          "بعدش ربات تا ۲ دقیقه خودش دسته را می‌سازد."]
         return View("\n".join(lines), _kb(
             *[[_b(f"👮 {_short(admin['name'], 30)}", f"h:adm:{admin['user_id']}")] for admin in admins],
             [_b("➕ دعوت ادمین", "h:admnew")],
@@ -11368,17 +11397,31 @@ class Panel:
                 return cat
         return "post"
 
+    HOURS = ("quiet_start", "quiet_end", "report_hour")
+
     async def r_setn(self, cq, args) -> View:
         key = args[0] if args else ""
         direction = 1 if _arg(args, 1, 1) > 0 else -1
         if key not in Settings.FIELDS:
             return View(toast="تنظیم نامعتبر", alert=True)
-        label, _, lo, hi, step = Settings.FIELDS[key]
+        _, _, lo, hi, step = Settings.FIELDS[key]
         current = self.st.get(key)
-        if key in ("quiet_start", "quiet_end", "report_hour"):
+        if key in self.HOURS:
             new = (current + direction) % 24  # hours wrap around midnight
         else:
             new = max(lo, min(hi, current + direction * step))
+        return await self._change_setting(key, new)
+
+    async def r_setv(self, cq, args) -> View:
+        """Set an exact value; the app has sliders."""
+        key = args[0] if args else ""
+        if key not in Settings.FIELDS or len(args) < 2 or not re.fullmatch(r"[0-9]{1,6}", args[1]):
+            return View(toast="تنظیم نامعتبر", alert=True)
+        _, _, lo, hi, _ = Settings.FIELDS[key]
+        return await self._change_setting(key, max(lo, min(hi, int(args[1]))))
+
+    async def _change_setting(self, key: str, new: int) -> View:
+        label, current = Settings.FIELDS[key][0], self.st.get(key)
 
         toast, alert = "", False
         pair = self.PAIRS.get(key)
@@ -12637,6 +12680,7 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
             mgr.speed_loop(),
             maintenance_loop(store),
             control.report_loop(),
+            control.answers_topic_loop(),
             _watch_control_bot(bot_client),
         )
     ]
