@@ -275,6 +275,136 @@ class HealthTests(ProxyCase):
         await self.mgr.check_account_proxy(self.aid)
         self.assertEqual((await self.row())["fail_count"], 1)
 
+    async def test_an_unknown_exit_ip_is_no_failure(self):
+        self.dead.clear()
+        await self.store.set_proxy_info(self.aid, ip="203.0.113.1")
+        with patch.object(h, "proxy_exit_ip", AsyncMock(return_value="")):
+            for _ in range(self.cfg.proxy_fail_threshold + 1):
+                self.assertTrue(await self.mgr.check_account_proxy(self.aid))
+        row = await self.row()
+        self.assertEqual((row["proxy_url"], row["state"], row["fail_count"]), (key(1001), "ok", 0))
+        self.assertEqual((await self.store.proxy_info(self.aid))["ip"], "203.0.113.1")
+        self.assertEqual((await self.store.proxy_bans(), len(self.clients)), ({}, 1))
+
+    async def test_a_missing_pool_file_is_no_result(self):
+        self.mgr._replace_port_from_source = AsyncMock(return_value=False)
+        for content in (None, "{"):
+            path = Path(self.cfg.proxy_pool_file)
+            path.unlink() if content is None else path.write_text(content)
+            for _ in range(self.cfg.proxy_fail_threshold + 1):
+                self.assertIsNone(await self.mgr.check_account_proxy(self.aid))
+        row = await self.row()
+        self.assertEqual((row["proxy_url"], row["fail_count"], row["last_fail"]), (key(1001), 0, None))
+        self.assertEqual((await self.store.proxy_bans(), len(self.clients)), ({}, 1))
+        self.mgr._replace_port_from_source.assert_not_awaited()
+        self.assertIn(h.PROXY_POOL_EMPTY, (await self.panel.r_acc_proxy(None, [str(self.aid), "test"])).toast)
+
+    async def test_the_first_owner_of_an_exit_ip_stays_valid(self):
+        self.dead.clear()
+        second = await self.account("two", 20)
+        await self.start(second)
+        self.assertTrue(await self.mgr.check_account_proxy(self.aid))
+        self.assertFalse(await self.mgr.check_account_proxy(second))
+        self.assertEqual((await self.store.proxy_info(second))["ip"], "")
+        self.assertTrue(await self.mgr.check_account_proxy(self.aid))
+        self.assertEqual([(await self.row(a))["fail_count"] for a in (self.aid, second)], [0, 1])
+
+    async def test_a_shared_ip_saved_earlier_gets_one_owner(self):
+        self.dead.clear()
+        second = await self.account("two", 20)
+        await self.start(second)
+        for account_id in (self.aid, second):
+            await self.store.set_proxy_info(account_id, ip="203.0.113.7")
+        self.assertFalse(await self.mgr.check_account_proxy(second))
+        self.assertTrue(await self.mgr.check_account_proxy(self.aid))
+
+    async def test_a_manual_test_changes_no_state(self):
+        await self.proxy_fails()
+        await self.proxy_fails()
+        for _ in range(4):
+            self.assertFalse(await self.mgr.check_account_proxy(self.aid, manual=True))
+        row = await self.row()
+        self.assertEqual((row["proxy_url"], row["state"], row["fail_count"], row["ok_count"]), (key(1001), "ok", 2, 0))
+        self.assertEqual((await self.store.proxy_bans(), len(self.clients)), ({}, 1))
+        self.dead.clear()
+        self.assertTrue(await self.mgr.check_account_proxy(self.aid, manual=True))
+        row = await self.row()
+        self.assertEqual((row["fail_count"], row["ok_count"]), (2, 0))
+        self.assertTrue(row["last_ok"])
+        self.assertEqual((await self.store.proxy_info(self.aid))["ip"], "203.0.113.7")
+
+    async def test_a_direct_account_does_not_return_through_a_manual_test(self):
+        await self.make_direct()
+        self.dead.clear()
+        for _ in range(3):
+            self.assertTrue(await self.mgr.check_account_proxy(self.aid, manual=True))
+        self.assertEqual((self.route(), (await self.row())["state"]), (None, "degraded"))
+
+    async def test_a_direct_account_moves_to_a_proxy_that_became_free(self):
+        await self.make_direct()
+        await self.mgr.proxy_round()
+        self.assertIsNone(self.route())
+        self.pool(1001, 1002)
+        await self.mgr.proxy_round()
+        self.assertEqual((self.route(), (await self.row())["proxy_url"]), (1002, key(1002)))
+        info = await self.store.proxy_info(self.aid)
+        self.assertEqual((info["direct"], info["ip"]), (False, "203.0.113.7"))
+        switch = (await self.store.proxy_switches(self.aid))[0]
+        self.assertEqual((switch["old_proxy"], switch["new_proxy"], switch["reason"]),
+                         (key(1001), key(1002), "failover"))
+
+    async def test_a_direct_account_refuses_a_shared_ip_and_keeps_its_deadline(self):
+        await self.make_direct()
+        second = await self.account("two", 20)
+        await self.store.set_proxy_info(second, ip="203.0.113.7")
+        await self.store.set_proxy_info(self.aid, direct_since=12345.0)
+        self.pool(1001, 1002)
+        await self.mgr.proxy_round()
+        info = await self.store.proxy_info(self.aid)
+        self.assertEqual((self.route(), info["direct"], info["direct_since"]), (None, True, 12345.0))
+        self.assertIn(key(1002), await self.store.proxy_bans())
+        self.assertEqual(await self.store.proxy_switches(self.aid), [])
+
+    async def test_failover_skips_candidates_that_cannot_connect(self):
+        self.pool(1001, 1002, 1003, 1004)
+        self.bad_routes = {1002, 1003}
+        for _ in range(3):
+            await self.proxy_fails()
+        self.assertEqual((self.route(), (await self.row())["proxy_url"]), (1004, key(1004)))
+        self.assertEqual(set(await self.store.proxy_bans()), {key(1001), key(1002), key(1003)})
+
+    async def test_failover_stops_after_three_candidates(self):
+        self.pool(*range(1001, 1007))
+        self.bad_routes = set(range(1002, 1007))
+        self.assertFalse(await self.mgr._failover_to_next_proxy(self.aid, key(1001), ""))
+        self.assertEqual(set(await self.store.proxy_bans()), {key(1002), key(1003), key(1004)})
+
+    async def test_failover_stops_when_no_change_is_possible(self):
+        for result in ("busy", "none_free", "unavailable"):
+            with self.subTest(result), patch.object(
+                    self.mgr, "change_account_proxy", AsyncMock(return_value=result)) as change:
+                self.assertFalse(await self.mgr._failover_to_next_proxy(self.aid, key(1001), ""))
+                change.assert_awaited_once()
+        self.assertEqual(await self.store.proxy_bans(), {})
+
+    async def test_failover_does_not_ban_a_proxy_with_an_unknown_ip(self):
+        self.pool(1001, 1002, 1003)
+        with patch.object(h, "proxy_exit_ip", AsyncMock(side_effect=["", "203.0.113.9"])):
+            self.assertTrue(await self.mgr._failover_to_next_proxy(self.aid, key(1001), ""))
+        self.assertEqual((self.route(), await self.store.proxy_bans()), (1003, {}))
+
+    async def test_the_second_attempt_uses_the_saved_row(self):
+        second = await self.account("two", 20)
+        await self.store.set_proxy_info(second, ip="203.0.113.7")  # so 1002 is refused
+        self.cfg.proxy_subscription_url = "https://sub.example/x"
+        self.mgr.source_round = AsyncMock()
+        self.mgr._replace_port_from_source = AsyncMock(return_value=False)
+        for _ in range(3):
+            await self.proxy_fails()
+        self.assertEqual([c.args[1]["proxy_url"] for c in self.mgr._replace_port_from_source.await_args_list],
+                         [key(1001), key(1002)])
+        self.assertIsNone(self.route())
+
     async def make_direct(self):
         self.pool(1001)  # no other free proxy to switch to
         self.dead = {1001}
@@ -410,6 +540,81 @@ class ChangeTests(ProxyCase):
         self.assertEqual(await asyncio.wait_for(change, 5), "saved")
         self.assertEqual(self.route(), 1002)
         self.assertEqual(poster.advertise_guard(), h.PROXY_SWITCHING)  # the replaced one stays silent
+
+
+class ReplyAfterTypingTests(ProxyCase):
+    async def test_an_answer_stops_when_the_account_stops_while_typing(self):
+        self.pool(1001)
+        await self.start()
+        self.lead["account_id"] = self.aid
+        poster = self.mgr.poster(self.aid)
+
+        def pause():
+            poster.enabled = False
+
+        def limit():
+            poster.limited_until = time.monotonic() + 100
+
+        for mode in ("g", "p"):
+            for change, reason in ((pause, h.ACCOUNT_REPLY_PAUSED), (limit, h.ACCOUNT_LIMITED)):
+                with self.subTest(mode=mode, reason=reason):
+                    poster.enabled, poster.limited_until = True, 0.0
+                    with patch.object(self.mgr, "_resolve_sender", AsyncMock(return_value=5)), \
+                            patch.object(poster, "_simulate_typing", AsyncMock(side_effect=lambda *_: change())):
+                        self.assertEqual(await self.mgr.send_reply(self.lead, "سلام", mode), reason)
+                    poster.client.send_message.assert_not_awaited()
+
+    async def test_an_answer_being_typed_may_finish_before_a_proxy_change(self):
+        self.pool(1001)
+        await self.start()
+        self.lead["account_id"] = self.aid
+        poster = self.mgr.poster(self.aid)
+
+        async def typing(*_):
+            poster.switching = True
+        with patch.object(poster, "_simulate_typing", typing):
+            self.assertIsNone(await self.mgr.send_reply(self.lead, "سلام", "g"))
+
+
+class ExitIpTests(SpecCase):
+    entry = h.ProxyEntry("127.0.0.1", 1001)
+
+    async def ask(self, *answers):
+        """The result, and the hosts asked, when the services answer like this in turn."""
+        hosts, replies = [], list(answers)
+
+        async def connect(entry, host, port):
+            hosts.append(host)
+            if isinstance(replies[0], Exception):
+                raise replies.pop(0)
+
+        async def open_connection(**_):
+            reader = asyncio.StreamReader()
+            for part in replies.pop(0):
+                reader.feed_data(part)
+                await asyncio.sleep(0)
+            reader.feed_eof()
+            return reader, Mock(drain=AsyncMock())
+        with patch.object(h.ProxyEntry, "connect", connect), \
+                patch.object(h.asyncio, "open_connection", open_connection):
+            return await h.proxy_exit_ip(self.entry), hosts
+
+    HEAD = b"HTTP/1.1 200 OK\r\nX: y\r\n\r\n"
+
+    async def test_the_first_service_is_enough(self):
+        ip, hosts = await self.ask([self.HEAD, b"203.0.113.5\n"])
+        self.assertEqual((ip, len(hosts)), ("203.0.113.5", 1))
+
+    async def test_the_next_service_is_asked_after_an_error_or_a_bad_answer(self):
+        # an IPv6 answer cannot be compared with the IPv4 address of the other services
+        for bad in (OSError(), [self.HEAD, b"<html>"], [self.HEAD, b"2001:db8::1"]):
+            with self.subTest(str(bad)):
+                ip, hosts = await self.ask(bad, OSError(), [self.HEAD, b"203.0.113.5"])
+                self.assertEqual((ip, len(set(hosts))), ("203.0.113.5", 3))
+
+    async def test_no_service_answers(self):
+        ip, hosts = await self.ask(OSError(), OSError(), OSError())
+        self.assertEqual((ip, len(hosts)), ("", 3))
 
 
 class PoolTests(SpecCase):

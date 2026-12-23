@@ -1,6 +1,8 @@
 """The subscription that supplies proxy configs, and the tables of the pool. Nothing here leaves this machine."""
 import asyncio
 import base64
+import contextlib
+import hashlib
 import io
 import json
 import os
@@ -204,14 +206,58 @@ class StoreTests(SpecCase):
 
     async def test_a_backup_holds_no_config(self):
         await self.save(REALITY, WS)
+        await self.store.record_port_config(1001, REALITY)
+        await self.store.ban_proxy_config(WS, time.time() + 100)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "copy.db"
+            self.store.snapshot(str(path))
+            data = path.read_bytes()
+            for secret in (UUID.encode(), b"vless://", b"de.example"):
+                self.assertNotIn(secret, data)
+            copy = h.Store(str(path))
+            self.addCleanup(copy.close)
+            self.assertEqual(len(await copy.accounts()), 1)
+            for table in ("proxy_configs", "proxy_port_configs"):
+                self.assertEqual(await copy.q(f"SELECT * FROM {table}"), [])
+        self.assertEqual(len(await self.hosts()), 2)
+        self.assertEqual(len(await self.store.port_config_urls()), 1)
+
+    async def test_a_backup_holds_no_remains_of_deleted_rows(self):
+        await self.save(REALITY)
+        await self.store.ex("DELETE FROM proxy_configs")
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "copy.db"
             self.store.snapshot(str(path))
             self.assertNotIn(UUID.encode(), path.read_bytes())
-            copy = h.Store(str(path))
-            self.addCleanup(copy.close)
-            self.assertEqual(len(await copy.accounts()), 1)
-        self.assertEqual(len(await self.hosts()), 2)
+
+    async def test_only_the_hash_of_a_port_config_is_saved(self):
+        await self.store.record_port_config(1001, link("a.example"))
+        digest = hashlib.sha256(link("a.example").encode()).hexdigest()
+        self.assertEqual(await self.store.port_config_urls(), {digest})
+
+    async def test_links_saved_by_an_older_version_are_hashed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "old.db")
+            h.Store(path).close()
+            with contextlib.closing(sqlite3.connect(path)) as con, con:
+                con.execute("INSERT INTO proxy_port_configs VALUES(1001,?,'2026')", (link("a.example"),))
+            for _ in range(2):  # a second start changes nothing
+                store = h.Store(path)
+                self.assertEqual(await store.port_config_urls(),
+                                 {hashlib.sha256(link("a.example").encode()).hexdigest()})
+                store.close()
+
+    async def test_config_bans(self):
+        now = time.time()
+        await self.store.ban_proxy_config(link("a.example"), now + 100)
+        await self.store.ban_proxy_config(link("b.example"), now - 1)
+        self.assertEqual(await self.store.proxy_config_bans(),
+                         {hashlib.sha256(link("a.example").encode()).hexdigest()})
+
+    async def test_configs_of_another_source_can_keep_the_rest(self):
+        await self.save(link("a.example"))
+        await self.store.save_proxy_configs(h.parse_subscription(link("b.example")), keep_others=True)
+        self.assertEqual(await self.hosts(), ["a.example", "b.example"])
 
 
 class BannedProxyTests(ProxyCase):
@@ -328,10 +374,6 @@ class SourceLoopTests(ProxyCase):
         self.assertTrue(started.is_set())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class JarvisAndRefillTests(ProxyCase):
     def jarvis_db(self, rows):
         with tempfile.TemporaryDirectory() as tmp:
@@ -389,3 +431,48 @@ class JarvisAndRefillTests(ProxyCase):
         switches = await self.store.proxy_switches(self.aid)
         self.assertEqual(switches[0]["reason"], "source-refill")
         self.assertTrue(await self.store.port_config_urls())
+
+    async def refill(self, *ips, hosts=("a", "b", "c", "d", "e")):
+        """Run one refill while the port answers with these exit IPs; the hosts that were applied."""
+        await self.store.save_proxy_configs(h.parse_subscription("\n".join(link(f"{x}.example") for x in hosts)))
+        with patch.object(h, "apply_proxy_outbound", return_value=True) as applied, \
+                patch.object(h, "proxy_exit_ip", AsyncMock(side_effect=ips)):
+            result = await self.mgr._replace_port_from_source(self.aid, await self.row(), "198.51.100.1")
+        return result, [c.args[1].partition("@")[2][0] for c in applied.call_args_list]
+
+    async def test_failed_configs_are_put_aside_so_the_next_ones_get_a_turn(self):
+        self.pool(1001)
+        await self.start()
+        second = await self.account("two", 20)
+        await self.store.set_proxy_info(second, ip="198.51.100.9")
+        # unknown, shared with another account, and the old one
+        self.assertEqual(await self.refill("", "198.51.100.9", "198.51.100.1"), (False, ["a", "b", "c"]))
+        self.assertEqual(len(await self.store.proxy_config_bans()), 3)
+        ends = [r["banned_until"] for r in await self.store.q("SELECT banned_until FROM proxy_config_bans")]
+        self.assertAlmostEqual(min(ends), time.time() + self.cfg.proxy_ban_hours * 3600, delta=30)
+        self.assertEqual(await self.refill("198.51.100.2"), (True, ["d"]))
+        self.assertEqual(len(await self.store.proxy_config_bans()), 3)
+
+    async def test_no_config_is_applied_without_the_pool_entry(self):
+        self.pool(1001)
+        await self.start()
+        Path(self.cfg.proxy_pool_file).unlink()
+        self.assertEqual(await self.refill(), (False, []))
+
+    async def test_jarvis_configs_neither_replace_the_subscription_nor_count_as_its_answer(self):
+        self.pool(*range(1001, 1006))  # enough free proxies: only the interval matters
+        self.cfg.proxy_subscription_url = SUB
+        self.cfg.proxy_jarvis_db = __file__  # any existing file
+        await self.store.save_proxy_configs(h.parse_subscription(link("sub.example")))
+        with patch.object(h, "fetch_subscription", return_value=[]) as fetched, \
+                patch.object(h, "fetch_jarvis_configs", return_value=[link("jarvis.example")]):
+            await self.mgr.source_round()
+            self.assertEqual([r["host"] for r in await self.store.live_proxy_configs()],
+                             ["sub.example", "jarvis.example"])
+            self.mgr._source_tried -= h.PROXY_SOURCE_RETRY
+            await self.mgr.source_round()
+            self.assertEqual(fetched.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
