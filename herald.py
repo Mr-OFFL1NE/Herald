@@ -43,10 +43,13 @@ from __future__ import annotations
 from telethon.errors import PeerFloodError, RPCError
 import argparse
 import asyncio
+import base64
 import gc
+import hashlib
 import pathlib
 import html
 import io
+import ipaddress
 import json
 import logging
 import math
@@ -56,23 +59,29 @@ import re
 import secrets
 import signal
 import sqlite3
+import ssl
 import stat
+import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 import herald_app
 import herald_sales
 
 try:
+    from python_socks import ProxyType
+    from python_socks.async_.asyncio import Proxy as SocksProxy
     from telethon import Button, TelegramClient, events, functions
     from telethon import utils as tg_utils
     from telethon.errors import (
@@ -112,7 +121,7 @@ except ImportError:  # pragma: no cover
         pass
 
     TELEGRAM_READY = False
-    Button = TelegramClient = events = functions = tg_utils = tl_types = _Missing
+    ProxyType = SocksProxy = Button = TelegramClient = events = functions = tg_utils = tl_types = _Missing
     Channel = Chat = User = MessageNotModifiedError = _Missing
     ChannelPrivateError = ChatAdminRequiredError = ChatWriteForbiddenError = _Missing
     FloodWaitError = InviteHashExpiredError = InviteRequestSentError = _Missing
@@ -398,13 +407,6 @@ DATA_TALK_RE = _rx(
 )
 CONTACT_COMMAND_RE = _rx(r"(?:پیام|سفارش)\s+(?:بده|بدین|بدید|بدن|بفرست|بفرستین|بفرستید)\b")
 MESSAGE_URL_RE = _rx(r"(?:[a-z][a-z0-9+.-]*://|(?<!\w)(?:t\.me|telegram\.me)/)\S+")
-PRIVATE_REPLY_REQUEST_RE = _rx(
-    r"^(?:لطفا\s+)?(?:(?:قیمت(?:ش)?|لینک(?:ش)?|مشخصات|جزئیات)(?:\s+(?:رو|را))?\s+)?"
-    r"(?:تو\s+|در\s+)?(?:پی\s?وی|خصوصی|دایرکت)\s+"
-    r"(?:بیا(?:ین|یید)?|(?:پیام\s+)?بده|(?:پیام\s+)?بد(?:ین|ید|هید)|(?:برام\s+)?بفرست(?:ین|ید)?)"
-    r"(?:\s+لطفا)?[.!? ]*$",
-    r"^(?:please\s+)?(?:dm|pm|message)\s+me(?:\s+please)?[.!? ]*$",
-)
 REPLY_REQUEST_RE = _rx(r"^(?:قیمت(?:ش|تون)?|هزینه|چند|چنده|موجود(?:ه)?|لینک(?:ش)?|تست|دارید|دارین|price|how much)[ ?!.]*$")
 
 LEAD_TOPIC_CATEGORIES = {
@@ -642,9 +644,29 @@ def _save_api(session: str, pair: tuple[int, str] | None) -> None:
         raise
 
 
+def _env_number(name: str, default: Any, parse: Any, kind: str) -> Any:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return parse(raw)
+    except ValueError:
+        # Leave the value out: it may be a secret pasted on the wrong line.
+        print(f"مقدار {name} در .env باید {kind} باشد. مثال: {name}={default}")
+        raise SystemExit(1) from None
+
+
+def _env_int(name: str, default: int) -> int:
+    return _env_number(name, default, int, "عدد صحیح")
+
+
+def _env_float(name: str, default: float) -> float:
+    return _env_number(name, default, float, "عدد")
+
+
 class Config:
     def __init__(self) -> None:
-        self.api_id = int(os.getenv("TG_API_ID", "0"))
+        self.api_id = _env_int("TG_API_ID", 0)
         self.api_hash = os.getenv("TG_API_HASH", "")
         self.session = os.getenv("TG_SESSION", "herald")
         self.bot_token = os.getenv("BOT_TOKEN", "")
@@ -661,33 +683,59 @@ class Config:
         self.control_chat_id = self.admin_ids[0] if self.admin_ids else 0
         # Lead reports go to the management group (CONTROL_CHAT_ID) so the
         # team can rate them; without a group they fall back to the PV.
-        self.lead_chat_id = int(os.getenv("CONTROL_CHAT_ID", "0")) or self.control_chat_id
+        self.lead_chat_id = _env_int("CONTROL_CHAT_ID", 0) or self.control_chat_id
         self.db_path = os.getenv("DB_PATH", str(HERE / "herald.db"))
 
         # posting
-        self.posts_per_group = int(os.getenv("POSTS_PER_GROUP_PER_DAY", "3"))
-        self.gap_min = int(os.getenv("POST_GAP_MIN_MINUTES", "8"))
-        self.gap_max = int(os.getenv("POST_GAP_MAX_MINUTES", "25"))
-        self.quiet_start = int(os.getenv("QUIET_START_HOUR", "23"))
-        self.quiet_end = int(os.getenv("QUIET_END_HOUR", "7"))
-        self.tz_offset = float(os.getenv("TZ_OFFSET_HOURS", "3.5"))
+        self.posts_per_group = _env_int("POSTS_PER_GROUP_PER_DAY", 3)
+        self.gap_min = _env_int("POST_GAP_MIN_MINUTES", 8)
+        self.gap_max = _env_int("POST_GAP_MAX_MINUTES", 25)
+        self.quiet_start = _env_int("QUIET_START_HOUR", 23)
+        self.quiet_end = _env_int("QUIET_END_HOUR", 7)
+        self.tz_offset = _env_float("TZ_OFFSET_HOURS", 3.5)
 
         # joining
-        self.joins_per_day = int(os.getenv("JOINS_PER_DAY", "3"))
-        self.join_gap_min = int(os.getenv("JOIN_GAP_MIN_MINUTES", "20"))
-        self.join_gap_max = int(os.getenv("JOIN_GAP_MAX_MINUTES", "120"))
+        self.joins_per_day = _env_int("JOINS_PER_DAY", 3)
+        self.join_gap_min = _env_int("JOIN_GAP_MIN_MINUTES", 20)
+        self.join_gap_max = _env_int("JOIN_GAP_MAX_MINUTES", 120)
 
         # pruning dead groups
-        self.min_members = int(os.getenv("MIN_MEMBERS", "300"))
-        self.min_msgs_per_day = int(os.getenv("MIN_MSGS_PER_DAY", "50"))
-        self.judge_after_days = int(os.getenv("JUDGE_AFTER_DAYS", "3"))
+        self.min_members = _env_int("MIN_MEMBERS", 300)
+        self.min_msgs_per_day = _env_int("MIN_MSGS_PER_DAY", 50)
+        self.judge_after_days = _env_int("JUDGE_AFTER_DAYS", 3)
         self.auto_leave = os.getenv("AUTO_LEAVE", "1") == "1"
 
-        # Telegram allows ~500 groups per account; keep a margin.
-        self.max_groups = int(os.getenv("MAX_GROUPS_PER_ACCOUNT", "480"))
+        # Telegram allows ~500 groups per account; fewer keep memory and traffic low.
+        self.max_groups = _env_int("MAX_GROUPS_PER_ACCOUNT", 200)
 
         self.paused = os.getenv("START_PAUSED", "1") == "1"
-        self.log_level = os.getenv("LOG_LEVEL", "INFO")
+        self.log_level = os.getenv("LOG_LEVEL", "WARNING")
+        # Automatic work slows down near this much memory; 0 turns the check off.
+        self.memory_limit_mb = _env_int("MEMORY_LIMIT_MB", 380)
+
+        # One SOCKS5 proxy per account; the pool file holds the passwords (see docs/proxies.md).
+        self.proxy_enabled = os.getenv("PROXY_ENABLED", "1") == "1"
+        self.proxy_pool_file = os.getenv("PROXY_POOL_FILE", "") or str(Path(self.db_path).parent / "proxies.json")
+        self.proxy_health_interval = max(10, _env_int("PROXY_HEALTH_INTERVAL", 300))
+        self.proxy_fail_threshold = max(1, _env_int("PROXY_FAIL_THRESHOLD", 3))
+        self.proxy_direct_after = _env_int("PROXY_DIRECT_AFTER", 600)  # no effect any more; see docs/proxies.md
+        self.proxy_recover_threshold = max(1, _env_int("PROXY_RECOVER_THRESHOLD", 2))
+        # The subscription with the VLESS configs; its address is a secret. Empty = none.
+        self.proxy_subscription_url = os.getenv("PROXY_SUBSCRIPTION_URL", "").strip()
+        self.proxy_source_interval = max(60, _env_int("PROXY_SOURCE_INTERVAL", 21600))
+        self.proxy_pool_min = max(0, _env_int("PROXY_POOL_MIN", 5))
+        self.proxy_ban_hours = max(1, _env_int("PROXY_BAN_HOURS", 24))
+        self.proxy_direct_max = max(60, _env_int("PROXY_DIRECT_MAX", 3600))
+        # How the server updates one xray outbound on the proxy host (see docs/proxies.md).
+        self.proxy_apply_key = os.getenv("PROXY_APPLY_KEY", "/root/.ssh/herald-home-proxy")
+        self.proxy_apply_host = os.getenv("PROXY_APPLY_HOST", "mmlosi@127.0.0.1")
+        self.proxy_apply_port = _env_int("PROXY_APPLY_PORT", 2222)
+        # Second source of configs, only read when the subscription gives nothing.
+        self.proxy_jarvis_db = os.getenv("PROXY_JARVIS_DB", "/var/lib/jarvis/jarvis.db")
+
+        # Limits on the ads of all accounts together (see docs/pacing.md); 0 turns one off.
+        self.global_ad_gap = max(0, _env_int("GLOBAL_AD_GAP_SECONDS", 60))
+        self.global_ads_per_hour = max(0, _env_int("GLOBAL_ADS_PER_HOUR", 20))
 
     def check(self, need_telegram: bool = True) -> None:
         missing = []
@@ -1044,6 +1092,75 @@ CREATE TABLE IF NOT EXISTS accounts (
     added_at    TEXT,
     removed_at  TEXT
 );
+
+-- Profile photos an account has used; ok=0 means Telegram refused the file.
+CREATE TABLE IF NOT EXISTS photo_history (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id  INTEGER NOT NULL,
+    photo       TEXT NOT NULL,
+    ok          INTEGER NOT NULL DEFAULT 1,
+    set_at      TEXT NOT NULL
+);
+
+-- Which ads a group got, so that it does not get the same one again soon.
+CREATE TABLE IF NOT EXISTS group_text_history (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id  INTEGER NOT NULL,
+    text_id  INTEGER NOT NULL,
+    sent_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_text_history ON group_text_history(chat_id, id);
+
+-- proxy_url has no user or password: this database is sent to Telegram as a backup.
+CREATE TABLE IF NOT EXISTS account_proxies (
+    account_id  INTEGER PRIMARY KEY,
+    proxy_url   TEXT NOT NULL,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    state       TEXT NOT NULL DEFAULT 'ok' CHECK(state IN ('ok','degraded','off')),
+    fail_count  INTEGER NOT NULL DEFAULT 0,
+    ok_count    INTEGER NOT NULL DEFAULT 0,
+    last_ok     TEXT,
+    last_fail   TEXT,
+    updated_at  TEXT
+);
+
+-- The configs of the subscription. url and config_json hold secrets: Store.snapshot leaves the rows out.
+CREATE TABLE IF NOT EXISTS proxy_configs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    url         TEXT UNIQUE,
+    host        TEXT,
+    port        INTEGER,
+    location    TEXT,
+    config_json TEXT,
+    added_at    TEXT,
+    last_seen   TEXT,
+    dead        INTEGER DEFAULT 0,
+    source      TEXT DEFAULT 'sub'
+);
+
+-- proxy_url, old_proxy and new_proxy are written like account_proxies.proxy_url, without a password.
+CREATE TABLE IF NOT EXISTS proxy_bans (
+    proxy_url    TEXT PRIMARY KEY,
+    banned_until REAL
+);
+-- config_url and config_hash are config_digest() of the link: the link itself is a secret.
+CREATE TABLE IF NOT EXISTS proxy_port_configs (
+    port       INTEGER PRIMARY KEY,
+    config_url TEXT,
+    updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS proxy_config_bans (
+    config_hash  TEXT PRIMARY KEY,
+    banned_until REAL
+);
+CREATE TABLE IF NOT EXISTS proxy_switches (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id  INTEGER,
+    at          TEXT,
+    old_proxy   TEXT,
+    new_proxy   TEXT,
+    reason      TEXT
+);
 """
 
 # Columns added after the first release. Only ever ADDED, never changed, so an
@@ -1107,13 +1224,16 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("accounts", "health_level", "INTEGER DEFAULT 0"),
     ("accounts", "send_blocked_until", "REAL DEFAULT 0"),
     ("accounts", "rest_until", "REAL NOT NULL DEFAULT 0"),
+    ("accounts", "next_photo_at", "REAL NOT NULL DEFAULT 0"),  # Unix time; 0 = not planned
+    ("accounts", "last_photo", "TEXT"),
     ("account_events", "restriction_until", "TEXT"),
-    # every ad has a with-link version (body) and optionally a no-link one
+    # from when an ad had two versions: body_nolink replaces a body with a link (see ad_body),
+    # sent_nolink still counts every send
     ("ad_texts", "body_nolink", "TEXT"),
     ("ad_texts", "sent_nolink", "INTEGER DEFAULT 0"),
     ("ad_texts", "bio_username", "TEXT"),
     ("ad_texts", "ai_context", "TEXT"),
-    # per group: may we post links? link_mode = auto / on / off (by hand)
+    # link columns are no longer used: ads carry no links
     ("groups", "link_mode", "TEXT DEFAULT 'auto'"),
     ("groups", "links_ok", "INTEGER"),          # NULL unknown, 1 yes, 0 no (detected)
     ("groups", "links_note", "TEXT"),
@@ -1136,6 +1256,17 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("groups", "prune_reason", "TEXT"),
     # a kick / mute right after a post is blamed on that post's text
     ("post_log", "kicked", "INTEGER"),
+    # filled by Store.plan_groups
+    ("groups", "ad_wait_h", "REAL"),   # hours between joining and the first ad
+    ("groups", "day_cap", "INTEGER"),  # most ads on the day cap_day
+    ("groups", "cap_day", "TEXT"),
+    # stable device fingerprint and schedule offsets per account
+    ("accounts", "device_model", "TEXT"),
+    ("accounts", "system_version", "TEXT"),
+    ("accounts", "app_version", "TEXT"),
+    ("accounts", "lang_code", "TEXT"),
+    ("accounts", "quiet_shift_min", "INTEGER"),
+    ("accounts", "start_shift_sec", "INTEGER"),
 ]
 
 
@@ -1189,7 +1320,7 @@ class Store:
         # WAL + NORMAL: a write is no longer a disk flush; the file is
         # checkpointed in the background. Small page cache, temp tables in RAM.
         for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "temp_store=MEMORY",
-                       "cache_size=-2048", "busy_timeout=5000", "journal_size_limit=8388608"):
+                       "cache_size=-1024", "busy_timeout=5000", "journal_size_limit=4194304"):
             try:
                 self._conn.execute(f"PRAGMA {pragma}")
             except sqlite3.DatabaseError:
@@ -1238,6 +1369,11 @@ class Store:
                 "CREATE INDEX IF NOT EXISTS idx_post_group_msg ON post_log(group_id, msg_id) "
                 "WHERE ok=1 AND msg_id IS NOT NULL"
             )
+            # earlier versions saved the link itself
+            self._conn.executemany(
+                "UPDATE proxy_port_configs SET config_url=? WHERE port=?",
+                [(config_digest(r[1]), r[0]) for r in self._conn.execute(
+                    "SELECT port,config_url FROM proxy_port_configs WHERE config_url LIKE 'vless:%'").fetchall()])
             self._conn.commit()
             # groups the radar watches: checked for every incoming message, so kept in a set
             self.vpn_ok: set[int] = {r[0] for r in self._conn.execute("SELECT chat_id FROM vpn_approved")}
@@ -1589,6 +1725,25 @@ class Store:
         rows = await self.q("SELECT * FROM groups WHERE chat_id=?", (chat_id,))
         return rows[0] if rows else None
 
+    async def plan_groups(self) -> None:
+        """Draw what is missing: each group's wait before its first ad (once) and its cap for today."""
+        day, (low, high) = self.local_day(), AD_FIRST_WAIT_HOURS
+        await self.ex(
+            "UPDATE groups SET ad_wait_h=COALESCE(ad_wait_h, ? + abs(random() % 1001) / 1000.0 * ?), "
+            "day_cap=CASE WHEN cap_day IS ? THEN day_cap ELSE 1 + abs(random() % ?) END, cap_day=? "
+            "WHERE ad_wait_h IS NULL OR cap_day IS NOT ?",
+            (low, high - low, day, AD_DAY_CAP_MAX, day, day),
+        )
+
+    async def record_group_text(self, chat_id: int, text_id: int) -> None:
+        await self.ex("INSERT INTO group_text_history(chat_id,text_id,sent_at) VALUES(?,?,?)",
+                      (chat_id, text_id, utcnow()))
+
+    async def recent_group_texts(self, chat_id: int) -> list[int]:
+        """Ads this group got, the latest first, each once."""
+        return [row["text_id"] for row in await self.q(
+            "SELECT text_id FROM group_text_history WHERE chat_id=? GROUP BY text_id ORDER BY MAX(id) DESC", (chat_id,))]
+
     async def posts_today(self, chat_id: int) -> int:
         rows = await self.q(
             "SELECT COUNT(*) c FROM post_log WHERE group_id=? AND ok=1 AND sent_at>=?",
@@ -1703,10 +1858,10 @@ class Store:
             # notification or a new account health event.
             return previous_until is not None or previous_hold != hold
 
-    async def groups_for_mute_review(self, account_id: int) -> list[sqlite3.Row]:
+    async def groups_for_mute_review(self, account_id: int, exit_age: timedelta) -> list[sqlite3.Row]:
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
-        deadline = (now - MUTE_EXIT_AGE).isoformat(timespec="seconds")
+        deadline = (now - exit_age).isoformat(timespec="seconds")
         return await self.q(
             "SELECT * FROM groups WHERE account_id=? AND enabled=1 AND left_at IS NULL AND muted_until>? "
             "AND (confirmed_mute_started_at IS NULL OR "
@@ -1750,7 +1905,7 @@ class Store:
             return bool(expected_confirmed or matches_mute or indefinite or expired.rowcount)
 
     async def log_post(self, group_id: int, text_id: int, ok: bool, error: str = "",
-                       with_link: bool = True, msg_id: int | None = None, *,
+                       with_link: bool = False, msg_id: int | None = None, *,
                        account_id: int | None = None) -> None:
         await self.ex(
             "INSERT INTO post_log(group_id,text_id,sent_at,ok,error,with_link,msg_id,account_id) VALUES(?,?,?,?,?,?,?,?)",
@@ -1820,18 +1975,9 @@ class Store:
         cur = await self.ex("UPDATE ad_texts SET enabled=0 WHERE id=?", (text_id,))
         return cur.rowcount > 0
 
-    async def set_text(self, text_id: int, link: str | None = None, nolink: str | None = None,
-                       clear_nolink: bool = False) -> bool:
-        if link is not None:
-            cur = await self.ex("UPDATE ad_texts SET body=? WHERE id=? AND enabled=1", (link, text_id))
-            if not cur.rowcount:
-                return False
-        if nolink is not None or clear_nolink:
-            cur = await self.ex("UPDATE ad_texts SET body_nolink=? WHERE id=? AND enabled=1",
-                                (None if clear_nolink else nolink, text_id))
-            if not cur.rowcount:
-                return False
-        return True
+    async def set_text(self, text_id: int, body: str) -> bool:
+        cur = await self.ex("UPDATE ad_texts SET body=? WHERE id=? AND enabled=1", (body, text_id))
+        return cur.rowcount > 0
 
     async def set_text_bio(self, text_id: int, username: str | None) -> bool:
         cur = await self.ex(
@@ -1847,7 +1993,7 @@ class Store:
 
     async def ad_texts_with_context(self) -> list[sqlite3.Row]:
         return await self.q(
-            "SELECT id, body, bio_username FROM ad_texts WHERE enabled=1 AND ai_context IS NOT NULL ORDER BY id",
+            "SELECT id, body, body_nolink, bio_username FROM ad_texts WHERE enabled=1 AND ai_context IS NOT NULL ORDER BY id",
         )
 
     async def ad_id_for_message(self, chat_id: int, msg_id: int) -> int | None:
@@ -1857,13 +2003,7 @@ class Store:
         )
         return rows[0]["text_id"] if rows else None
 
-    # -- links per group -------------------------------------------------
-
-    async def set_link_status(self, chat_id: int, ok: int | None, note: str, checked: bool = True) -> None:
-        await self.ex(
-            "UPDATE groups SET links_ok=?, links_note=?, links_checked=COALESCE(links_checked, ?) WHERE chat_id=?",
-            (ok, note, utcnow() if checked else None, chat_id),
-        )
+    # -- group activity --------------------------------------------------
 
     async def activity_window(self, days: int) -> tuple[int, dict[int, int]]:
         """(days we were watching, {group: messages}) for the last N local days."""
@@ -1904,15 +2044,27 @@ class Store:
             (chat_id, since),
         )
 
-    async def text_results(self, days: int = 30) -> dict[tuple[int, bool], dict[str, int]]:
-        """{(text id, with link): {sent, deleted, kicked}} over the last N days."""
+    async def text_results(self, days: int = 14) -> dict[int, dict[str, int]]:
+        """{text id: {sent, checked, deleted, kicked}} over the last N days.
+        Only a sample is looked up again, so deletions are a share of "checked"."""
         since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
         rows = await self.q(
-            "SELECT text_id, COALESCE(with_link,1) wl, COUNT(*) sent, COALESCE(SUM(deleted),0) del, "
-            "COALESCE(SUM(kicked),0) kick FROM post_log WHERE ok=1 AND sent_at>=? GROUP BY text_id, wl",
+            "SELECT text_id, COUNT(*) sent, COUNT(deleted) checked, COALESCE(SUM(deleted),0) del, "
+            "COALESCE(SUM(kicked),0) kick FROM post_log WHERE ok=1 AND sent_at>=? GROUP BY text_id",
             (since,),
         )
-        return {(r["text_id"], bool(r["wl"])): {"sent": r["sent"], "deleted": r["del"], "kicked": r["kick"]} for r in rows}
+        return {r["text_id"]: {"sent": r["sent"], "checked": r["checked"], "deleted": r["del"], "kicked": r["kick"]}
+                for r in rows}
+
+    async def group_deletions(self, chat_id: int) -> tuple[int, int]:
+        """(posts that were looked up again, how many of them were deleted) since we joined,
+        as far back as post_log goes."""
+        row, = await self.q(
+            "SELECT COUNT(deleted) checked, COALESCE(SUM(deleted),0) del FROM post_log WHERE group_id=? AND ok=1 "
+            "AND sent_at>=(SELECT joined_at FROM groups WHERE chat_id=?)",
+            (chat_id, chat_id),
+        )
+        return row["checked"], row["del"]
 
     def day_bounds(self, days_ago: int = 1) -> tuple[str, str, str]:
         """(local date, UTC start, UTC end) of the local day N days ago."""
@@ -1924,9 +2076,9 @@ class Store:
     async def day_summary(self, days_ago: int = 1) -> dict[str, Any]:
         day, a, b = self.day_bounds(days_ago)
         posts = await self.q(
-            "SELECT COALESCE(p.account_id,g.account_id,1) acc, COALESCE(p.with_link,1) wl, COUNT(*) n, "
-            "COALESCE(SUM(p.deleted),0) del, COALESCE(SUM(p.kicked),0) kick FROM post_log p "
-            "LEFT JOIN groups g ON g.chat_id=p.group_id WHERE p.ok=1 AND p.sent_at>=? AND p.sent_at<? GROUP BY acc, wl",
+            "SELECT COALESCE(p.account_id,g.account_id,1) acc, COUNT(*) n, "
+            "COUNT(p.deleted) checked, COALESCE(SUM(p.deleted),0) del, COALESCE(SUM(p.kicked),0) kick FROM post_log p "
+            "LEFT JOIN groups g ON g.chat_id=p.group_id WHERE p.ok=1 AND p.sent_at>=? AND p.sent_at<? GROUP BY acc",
             (a, b),
         )
         events = await self.q(
@@ -1938,11 +2090,11 @@ class Store:
         )
         per: dict[int, dict[str, int]] = {}
         def bucket(acc: int) -> dict[str, int]:
-            return per.setdefault(acc or 1, {"posts": 0, "link": 0, "nolink": 0, "deleted": 0, "kicks": 0, "joins": 0})
+            return per.setdefault(acc or 1, {"posts": 0, "checked": 0, "deleted": 0, "kicks": 0, "joins": 0})
         for r in posts:
             x = bucket(r["acc"])
             x["posts"] += r["n"]
-            x["link" if r["wl"] else "nolink"] += r["n"]
+            x["checked"] += r["checked"]
             x["deleted"] += r["del"]
         for r in events:
             if r["kind"] in ("kick", "mute"):
@@ -1952,12 +2104,19 @@ class Store:
         return {"day": day, "stats": await self.stats(day), "accounts": per}
 
     def snapshot(self, path: str) -> None:
-        """Create and verify a database backup while SQLite is in use."""
+        """Create and verify a database backup while SQLite is in use. It holds no proxy configs:
+        it is sent to Telegram, and the subscription supplies them again."""
         dst = sqlite3.connect(path)
         try:
             with self._lock:
                 self._conn.backup(dst)
             dst.execute("PRAGMA journal_mode=DELETE")
+            for table in ("proxy_configs", "proxy_port_configs"):
+                dst.execute(f"DELETE FROM {table}")
+            dst.execute("DELETE FROM settings WHERE key='proxy_subscription_url'")
+            dst.commit()
+            # Deleted rows stay readable in the file until then, also those deleted before the copy.
+            dst.execute("VACUUM")
             if dst.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                 raise sqlite3.DatabaseError("Herald backup failed SQLite integrity_check")
         finally:
@@ -1971,31 +2130,6 @@ class Store:
                 f"UPDATE groups SET {', '.join(f'{c}=?' for c in cols)} WHERE chat_id=?",
                 tuple(fields[c] for c in cols) + (chat_id,),
             )
-
-    async def set_link_mode(self, chat_id: int, mode: str) -> None:
-        await self.ex("UPDATE groups SET link_mode=? WHERE chat_id=?", (mode, chat_id))
-
-    async def reset_link_detection(self) -> int:
-        cur = await self.ex(
-            "UPDATE groups SET links_ok=NULL, links_note=NULL, links_checked=NULL "
-            "WHERE COALESCE(link_mode,'auto')='auto'"
-        )
-        return cur.rowcount
-
-    async def link_summary(self) -> dict[str, int]:
-        rows = await self.q(
-            "SELECT COALESCE(link_mode,'auto') m, links_ok k, COUNT(*) c FROM groups "
-            "WHERE enabled=1 AND left_at IS NULL GROUP BY m, k"
-        )
-        out = {"yes": 0, "no": 0, "unknown": 0}
-        for r in rows:
-            if r["m"] == "on" or (r["m"] == "auto" and r["k"] == 1):
-                out["yes"] += r["c"]
-            elif r["m"] == "off" or (r["m"] == "auto" and r["k"] == 0):
-                out["no"] += r["c"]
-            else:
-                out["unknown"] += r["c"]
-        return out
 
     async def post_checked(self, chat_id: int, msg_id: int, deleted: bool) -> None:
         await self.ex("UPDATE post_log SET deleted=? WHERE group_id=? AND msg_id=?", (int(deleted), chat_id, msg_id))
@@ -2022,8 +2156,11 @@ class Store:
             [(g, d, h, n) for (g, d, h), n in rows.items()],
         )
 
-    async def cleanup(self) -> int:
-        """Old rows nobody reads any more. Keeps the file (and its page cache) small."""
+    ACTIVITY_DAYS = 14
+
+    async def cleanup(self, judge_after_days: int = 0) -> int:
+        """Old rows nobody reads any more. Keeps the file (and its page cache) small.
+        Activity is kept at least as long as pruning needs to judge a group."""
         now = datetime.now(timezone.utc)
 
         def ago(days: int) -> str:
@@ -2033,9 +2170,10 @@ class Store:
             return (now + timedelta(seconds=self._tz_s) - timedelta(days=days)).strftime("%Y-%m-%d")
 
         jobs = [
-            ("DELETE FROM post_log WHERE sent_at<?", ago(30)),
-            ("DELETE FROM activity WHERE day<?", local_day(30)),
+            ("DELETE FROM post_log WHERE sent_at<?", ago(14)),
+            ("DELETE FROM activity WHERE day<?", local_day(max(self.ACTIVITY_DAYS, judge_after_days))),
             ("DELETE FROM account_events WHERE at<?", ago(7)),
+            ("DELETE FROM group_text_history WHERE sent_at<?", ago(60)),
             # candidate messages that were never reported or rated
             ("DELETE FROM vpn_lead_candidates WHERE created_at<? AND NOT EXISTS (SELECT 1 FROM vpn_lead_feedback f "
              "WHERE f.group_id=vpn_lead_candidates.group_id AND f.msg_id=vpn_lead_candidates.msg_id) AND NOT EXISTS "
@@ -2382,7 +2520,8 @@ class Store:
 
     async def has_incoming_dm(self, account_id: int, user_id: int) -> bool:
         rows = await self.q(
-            "SELECT 1 FROM dm_map WHERE account_id=? AND user_id=? LIMIT 1", (account_id, user_id),
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM dm_map WHERE account_id=? AND user_id=?) "
+            "OR EXISTS (SELECT 1 FROM dm_threads WHERE user_id=?)", (account_id, user_id, user_id),
         )
         return bool(rows)
 
@@ -2668,7 +2807,9 @@ class Store:
     async def update_account(self, account_id: int, **fields: Any) -> None:
         allowed = {"label", "phone", "user_id", "username", "name", "enabled",
                    "status", "status_note", "removed_at", "session", "warm_start",
-                   "speed_mode", "speed_pct", "health_level"}
+                   "speed_mode", "speed_pct", "health_level",
+                   "device_model", "system_version", "app_version", "lang_code",
+                   "quiet_shift_min", "start_shift_sec"}
         cols = [k for k in fields if k in allowed]
         if not cols:
             return
@@ -2683,6 +2824,37 @@ class Store:
             (until, account_id),
         )
 
+    async def ensure_account_schedule(self, account_id: int) -> dict[str, int]:
+        """Stable offsets per account: the quiet hours and the first post move a bit."""
+        row = await self.account(account_id)
+        if row is None:
+            return {"quiet_shift_min": 0, "start_shift_sec": 0}
+        quiet, start = row["quiet_shift_min"], row["start_shift_sec"]
+        if quiet is None or start is None:
+            rng = random.SystemRandom()
+            if quiet is None:
+                quiet = rng.randint(-30, 30)
+            if start is None:
+                start = rng.randint(0, 600)
+            await self.ex("UPDATE accounts SET quiet_shift_min=?,start_shift_sec=? WHERE id=?",
+                          (quiet, start, account_id))
+        return {"quiet_shift_min": int(quiet), "start_shift_sec": int(start)}
+
+    async def ensure_fingerprint(self, account_id: int) -> dict[str, str]:
+        """The device this account always presents; made once and kept."""
+        row = await self.account(account_id)
+        if row is None:
+            return {}
+        keys = ("device_model", "system_version", "app_version", "lang_code")
+        if all(row[k] for k in keys):
+            return {k: row[k] for k in keys}
+        fp = new_fingerprint()
+        await self.ex(
+            "UPDATE accounts SET device_model=?,system_version=?,app_version=?,lang_code=? WHERE id=?",
+            (fp["device_model"], fp["system_version"], fp["app_version"], fp["lang_code"], account_id),
+        )
+        return fp
+
     async def ensure_first_account(self, session: str) -> None:
         """The account that ran before multi-account support becomes account 1,
         and keeps every group it already had."""
@@ -2694,6 +2866,142 @@ class Store:
             "VALUES(1,'اکانت ۱',?,?,'new')",
             (session, utcnow()),
         )
+
+    # -- profile photos ----------------------------------------------------
+
+    async def plan_photo(self, account_id: int, at: float) -> None:
+        await self.ex("UPDATE accounts SET next_photo_at=? WHERE id=?", (at, account_id))
+
+    async def record_photo(self, account_id: int, photo: str, ok: bool, next_at: float) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("INSERT INTO photo_history(account_id,photo,ok,set_at) VALUES(?,?,?,?)",
+                               (account_id, photo, int(ok), utcnow()))
+            self._conn.execute("UPDATE accounts SET next_photo_at=?, last_photo=CASE WHEN ? THEN ? ELSE last_photo END "
+                               "WHERE id=?", (next_at, int(ok), photo, account_id))
+
+    async def recent_photos(self, account_id: int) -> list[str]:
+        """Names this account has tried, the latest first."""
+        return [row["photo"] for row in await self.q(
+            "SELECT photo FROM photo_history WHERE account_id=? GROUP BY photo ORDER BY MAX(id) DESC", (account_id,))]
+
+    async def photo_set_at(self, account_id: int) -> str | None:
+        return (await self.q("SELECT MAX(set_at) at FROM photo_history WHERE account_id=? AND ok=1",
+                             (account_id,)))[0]["at"]
+
+    # -- account proxies ---------------------------------------------------
+
+    async def account_proxies(self) -> dict[int, sqlite3.Row]:
+        return {r["account_id"]: r for r in await self.q(
+            "SELECT p.* FROM account_proxies p JOIN accounts a ON a.id=p.account_id WHERE a.removed_at IS NULL")}
+
+    async def account_proxy(self, account_id: int) -> sqlite3.Row | None:
+        return (await self.account_proxies()).get(account_id)
+
+    async def assign_account_proxy(self, account_id: int, proxy_url: str) -> None:
+        """Give the account this proxy with a clean record."""
+        await self.ex(
+            "INSERT OR REPLACE INTO account_proxies(account_id,proxy_url,updated_at) VALUES(?,?,?)",
+            (account_id, proxy_url, utcnow()),
+        )
+
+    async def update_account_proxy(self, account_id: int, **fields: Any) -> None:
+        allowed = {"enabled", "state", "fail_count", "ok_count", "last_ok", "last_fail"}
+        cols = [k for k in fields if k in allowed]
+        await self.ex(
+            f"UPDATE account_proxies SET {''.join(f'{c}=?,' for c in cols)}updated_at=? WHERE account_id=?",
+            tuple(fields[c] for c in cols) + (utcnow(), account_id),
+        )
+
+    async def drop_account_proxy(self, account_id: int) -> None:
+        await self.ex("DELETE FROM account_proxies WHERE account_id=?", (account_id,))
+        await self.ex("DELETE FROM settings WHERE key=?", (f"proxy_info:{account_id}",))
+
+    async def proxy_info(self, account_id: int) -> dict[str, Any]:
+        """What the table has no column for: direct, failing_since (Unix time) and ip."""
+        return {"direct": False, "failing_since": 0, "direct_since": 0, "ip": ""} | json.loads(
+            await self.get(f"proxy_info:{account_id}") or "{}")
+
+    async def set_proxy_info(self, account_id: int, **fields: Any) -> None:
+        await self.set(f"proxy_info:{account_id}", json.dumps(await self.proxy_info(account_id) | fields))
+
+    async def proxy_infos(self) -> dict[int, dict[str, Any]]:
+        """Every account's proxy details, for the exit-IP collision check."""
+        rows = await self.q("SELECT key,value FROM settings WHERE key LIKE 'proxy_info:%'")
+        out: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            try:
+                account_id = int(row["key"].split(":", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            out[account_id] = {"direct": False, "failing_since": 0, "direct_since": 0, "ip": ""} | json.loads(
+                row["value"] or "{}")
+        return out
+
+    # -- proxy pool --------------------------------------------------------
+
+    async def save_proxy_configs(self, configs: list[dict[str, Any]], *, keep_others: bool = False,
+                                 source: str = "sub") -> int:
+        """Make these the live configs; other subscription configs are marked dead unless keep_others.
+        Manual configs are never marked dead by a subscription refresh. Returns how many are new."""
+        now = utcnow()
+        with self._lock, self._conn:
+            known = {row["url"] for row in self._conn.execute("SELECT url FROM proxy_configs")}
+            rows = {vless_url(config): config for config in configs}
+            if not keep_others:
+                self._conn.execute("UPDATE proxy_configs SET dead=1 WHERE source='sub'")
+            self._conn.executemany(
+                "INSERT INTO proxy_configs(url,host,port,location,config_json,added_at,last_seen,source) "
+                "VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(url) DO UPDATE SET location=excluded.location, config_json=excluded.config_json, "
+                "last_seen=excluded.last_seen, dead=0, "
+                "source=CASE WHEN proxy_configs.source='manual' THEN 'manual' ELSE excluded.source END",
+                [(url, c["host"], c["port"], c["location"], json.dumps(c, ensure_ascii=False), now, now, source)
+                 for url, c in rows.items()],
+            )
+        return len(rows.keys() - known)
+
+    async def live_proxy_configs(self) -> list[sqlite3.Row]:
+        return await self.q("SELECT * FROM proxy_configs WHERE dead=0 ORDER BY id")
+
+    async def ban_proxy(self, proxy_url: str, until: float) -> None:
+        """Keep this proxy (a ProxyEntry.key) out of use until this Unix time."""
+        await self.ex("INSERT OR REPLACE INTO proxy_bans(proxy_url,banned_until) VALUES(?,?)", (proxy_url, until))
+
+    async def unban_proxy(self, proxy_url: str) -> None:
+        await self.ex("DELETE FROM proxy_bans WHERE proxy_url=?", (proxy_url,))
+
+    async def proxy_bans(self) -> dict[str, float]:
+        """The bans still in force: proxy -> Unix time of the end."""
+        return {row["proxy_url"]: row["banned_until"] for row in await self.q(
+            "SELECT * FROM proxy_bans WHERE banned_until>?", (time.time(),))}
+
+    async def log_proxy_switch(self, account_id: int, old_proxy: str | None, new_proxy: str | None, reason: str) -> None:
+        """The proxies are ProxyEntry.key values; None is a direct connection."""
+        await self.ex("INSERT INTO proxy_switches(account_id,at,old_proxy,new_proxy,reason) VALUES(?,?,?,?,?)",
+                      (account_id, utcnow(), old_proxy, new_proxy, reason))
+
+    async def proxy_switches(self, account_id: int | None = None, limit: int = 50) -> list[sqlite3.Row]:
+        """The latest switches first, of one account or of all."""
+        return await self.q("SELECT * FROM proxy_switches WHERE ?1 IS NULL OR account_id=?1 ORDER BY id DESC LIMIT ?2",
+                            (account_id, limit))
+
+    async def ban_proxy_config(self, config_url: str, until: float) -> None:
+        """Keep this config off every port until this Unix time."""
+        await self.ex("INSERT OR REPLACE INTO proxy_config_bans(config_hash,banned_until) VALUES(?,?)",
+                      (config_digest(config_url), until))
+
+    async def proxy_config_bans(self) -> set[str]:
+        """config_digest() of the configs whose ban is still in force."""
+        return {row["config_hash"] for row in await self.q(
+            "SELECT config_hash FROM proxy_config_bans WHERE banned_until>?", (time.time(),))}
+
+    async def record_port_config(self, port: int, config_url: str) -> None:
+        await self.ex("INSERT OR REPLACE INTO proxy_port_configs(port,config_url,updated_at) VALUES(?,?,?)",
+                      (port, config_digest(config_url), utcnow()))
+
+    async def port_config_urls(self) -> set[str]:
+        """config_digest() of the config on each port."""
+        return {row["config_url"] for row in await self.q("SELECT config_url FROM proxy_port_configs")}
 
     async def account_overview(self) -> dict[int, dict[str, int]]:
         """Groups, posts today and joins today for every account."""
@@ -2880,9 +3188,8 @@ class Settings:
         "gap_min": ("فاصله کمینه ارسال", "دقیقه", 1, 240, 2),
         "gap_max": ("فاصله بیشینه ارسال", "دقیقه", 2, 480, 5),
         "ad_gap_floor": ("حداقل ۱۰ دقیقه بین تبلیغ‌ها", "", 0, 1, 1),
-        "ad_links": ("ارسال تبلیغ لینک‌دار", "", 0, 1, 1),
         "ad_bio": ("تغییر بایو بر اساس متن تبلیغ", "", 0, 1, 1),
-        "posts_per_group": ("سقف روزانه هر گروه", "بار", 1, 20, 1),
+        "posts_per_group": ("سقف روزانه هر گروه", "بار", 1, 3, 1),  # up to AD_DAY_CAP_MAX
         "posts_per_account": ("سقف روزانه هر اکانت", "بار", 1, 1440, 1),
         "joins_per_day": ("سقف روزانه عضویت", "گروه", 0, 40, 1),
         "join_gap_min": ("فاصله کمینه عضویت", "دقیقه", 5, 240, 5),
@@ -2894,13 +3201,13 @@ class Settings:
         "min_msgs_per_day": ("حداقل پیام روزانه گروه", "پیام", 0, 5000, 250),
         "min_members": ("حداقل اعضای گروه", "نفر", 0, 20000, 250),
         "auto_leave": ("خروج خودکار", "", 0, 1, 1),
+        "mute_exit_days": ("مدت سکوت تا خروج", "روز", 1, 14, 1),
         "warmup_days": ("مدت گرم‌کردن اکانت جدید", "روز", 0, 60, 1),
         "warmup_start": ("سرعت روز اول", "درصد", 5, 100, 5),
         "auto_brake": ("ترمز خودکار با اخراج", "", 0, 1, 1),
         "kick_limit": ("حد مجاز اخراج", "در ۱۰۰ ارسال", 1, 30, 1),
         "rest_threshold": ("آستانهٔ استراحت", "گروه", 1, 100, 1),
         "rest_hours": ("مدت استراحت", "ساعت", 1, 168, 1),
-        "link_probe": ("گروه‌های نامشخص", "", 0, 1, 1),
         "free_reply": ("جواب خودکار به درخواست رایگان", "", 0, 1, 1),
         "free_delay_min": ("کمترین تأخیر جواب", "ثانیه", 0, 600, 5),
         "free_delay_max": ("بیشترین تأخیر جواب", "ثانیه", 1, 1800, 5),
@@ -2914,8 +3221,8 @@ class Settings:
         "lead_ai": ("پیشنهاد پاسخ با هوش مصنوعی", "", 0, 1, 1),
         "lead_ai_auto": ("ساخت خودکار پیش‌نویس لید و پیوی", "", 0, 1, 1),
     }
-    BOOLEAN = {"auto_leave", "lead_free", "lead_proxy", "lead_reply_pv", "auto_brake", "link_probe",
-               "free_reply", "report_on", "ad_links", "ad_bio", "ad_gap_floor", "lead_ai", "lead_ai_auto"}
+    BOOLEAN = {"auto_leave", "lead_free", "lead_proxy", "lead_reply_pv", "auto_brake",
+               "free_reply", "report_on", "ad_bio", "ad_gap_floor", "lead_ai", "lead_ai_auto"}
 
     def __init__(self, store: "Store", cfg: Config) -> None:
         self.store = store
@@ -2927,9 +3234,8 @@ class Settings:
             "gap_min": self.cfg.gap_min,
             "gap_max": self.cfg.gap_max,
             "ad_gap_floor": 1,
-            "ad_links": 1,
             "ad_bio": 0,
-            "posts_per_group": self.cfg.posts_per_group,
+            "posts_per_group": min(self.cfg.posts_per_group, self.FIELDS["posts_per_group"][3]),
             "posts_per_account": 60,
             "joins_per_day": self.cfg.joins_per_day,
             "join_gap_min": self.cfg.join_gap_min,
@@ -2941,20 +3247,20 @@ class Settings:
             "min_msgs_per_day": self.cfg.min_msgs_per_day,
             "min_members": self.cfg.min_members,
             "auto_leave": 1 if self.cfg.auto_leave else 0,
-            "warmup_days": int(os.getenv("WARMUP_DAYS", "14")),
+            "mute_exit_days": MUTE_EXIT_AGE.days,
+            "warmup_days": _env_int("WARMUP_DAYS", 14),
             "warmup_start": 20,
             "auto_brake": 1,
             "kick_limit": 5,
             "rest_threshold": 5,
             "rest_hours": 24,
-            "link_probe": 1,  # unknown group: try the with-link version and watch
             "free_reply": 0,
             "free_delay_min": 10,
             "free_delay_max": 60,
             "report_on": 1,
             "report_hour": 9,
             "backup_days": 1,
-            "lead_cooldown_h": int(os.getenv("LEAD_COOLDOWN_HOURS", "6")),
+            "lead_cooldown_h": _env_int("LEAD_COOLDOWN_HOURS", 6),
             "lead_free": 1,
             "lead_proxy": 1,
             "lead_reply_pv": 0,  # 0 = reply in the group (default), 1 = private message
@@ -2965,7 +3271,16 @@ class Settings:
     async def load(self) -> None:
         for key, default in self.defaults().items():
             raw = await self.store.get(f"set:{key}")
+            if key == "mute_exit_days" and raw is not None:
+                # Leaving a group cannot be undone, so a damaged value means the default.
+                _, _, lo, hi, _ = self.FIELDS[key]
+                try:
+                    raw = raw if lo <= int(raw) <= hi else None
+                except ValueError:
+                    raw = None
             self._cache[key] = int(raw) if raw is not None else int(default)
+            if key == "posts_per_group":  # older versions allowed up to 20
+                self._cache[key] = min(self._cache[key], self.FIELDS[key][3])
 
     def get(self, key: str) -> int:
         return self._cache.get(key, 0)
@@ -2988,8 +3303,12 @@ class Settings:
         step = self.FIELDS[key][4]
         return await self.set(key, self.get(key) + direction * step)
 
-    def in_quiet_hours(self) -> bool:
-        h = (datetime.now(timezone.utc) + timedelta(hours=self.cfg.tz_offset)).hour
+    def mute_exit_age(self) -> timedelta:
+        """How long a confirmed mute has to last before the group is left."""
+        return timedelta(days=self.get("mute_exit_days")) or MUTE_EXIT_AGE
+
+    def in_quiet_hours(self, shift_min: int = 0) -> bool:
+        h = (datetime.now(timezone.utc) + timedelta(hours=self.cfg.tz_offset, minutes=shift_min)).hour
         start, end = self.get("quiet_start"), self.get("quiet_end")
         if start == end:
             return False
@@ -3012,10 +3331,11 @@ def full_chat_id(chat: Any) -> int:
     return cid
 
 
-AD_MEMBERSHIP_MIN_AGE = timedelta(hours=12)
+AD_FIRST_WAIT_HOURS = (12, 40)  # a new group gets its first ad after a time in this range
+AD_DAY_CAP_MAX = 3              # each group gets 1 to this many ads a day, drawn every day
 GROUP_REMOVAL_LIMIT = 3  # removals from one group, over all accounts, before we stop joining it
-MUTE_EXIT_AGE = timedelta(days=2)
-MUTE_EXIT_REASON = "سکوت تأییدشده برای دو روز"
+MUTE_EXIT_AGE = timedelta(days=2)  # default of the mute_exit_days setting
+MUTE_EXIT_REASON = "سکوت تأییدشده برای"  # stored reasons start with this and end with the number of days
 
 
 def channel_member_since(chat: Any) -> datetime | None:
@@ -3031,12 +3351,72 @@ def ad_eligible_from(group: Any) -> datetime | None:
     except (TypeError, ValueError):
         return None
     joined = joined if joined.tzinfo else joined.replace(tzinfo=timezone.utc)
-    return joined + AD_MEMBERSHIP_MIN_AGE
+    return joined + timedelta(hours=group["ad_wait_h"] or AD_FIRST_WAIT_HOURS[1])
+
+
+def group_day_limit(group: Any, st: "Settings") -> int:
+    """Ads the group may get today: its own limit from the panel, else today's
+    drawn cap within the general limit."""
+    return group["daily_limit"] or min(st.get("posts_per_group"), group["day_cap"] or 1)
+
+
+class AdLimiter:
+    """Spaces the ads of all accounts together. Answers to people are not counted."""
+
+    def __init__(self, gap: int, per_hour: int) -> None:
+        self.gap, self.per_hour = gap, per_hour
+        self._sent: list[float] = []  # monotonic times of the last hour
+
+    def remaining(self) -> float:
+        """Seconds until the next ad may go out."""
+        now = time.monotonic()
+        self._sent = [at for at in self._sent if at > now - 3600]
+        wait = self._sent[-1] + self.gap - now if self._sent and self.gap else 0
+        if self.per_hour and len(self._sent) >= self.per_hour:
+            wait = max(wait, self._sent[-self.per_hour] + 3600 - now)
+        return max(0.0, wait)
+
+    def take(self) -> float:
+        """Use the next slot if it is free: 0, or the seconds still to wait."""
+        wait = self.remaining()
+        if not wait:
+            self._sent.append(time.monotonic())
+        return wait
+
+    def last(self) -> float:
+        """The slot used last; right after take() it is the caller's own."""
+        return self._sent[-1]
+
+    def refund(self, slot: float) -> None:
+        """Give back a slot when no ad went out."""
+        if slot in self._sent:
+            self._sent.remove(slot)
+
+
+SPAMBOT = "SpamBot"
+SPAMBOT_EVERY = 6 * 3600
+SPAMBOT_FREE_RE = re.compile(r"no limits are currently applied|free as a bird", re.IGNORECASE)
+SPAMBOT_LIMITED_RE = re.compile(r"\b(?:is|are|been|was) (?:now |currently )?(?:limited|blocked)\b|limited until", re.IGNORECASE)
+SPAMBOT_UNTIL_RE = re.compile(r"until (\d{1,2} [A-Za-z]{3} \d{4}, \d{1,2}:\d{2}) UTC", re.IGNORECASE)
+
+
+def read_spambot(answer: str) -> tuple[str, float | None]:
+    """What @SpamBot said: ("free", None), ("limited", Unix time of the end or
+    None) or ("unknown", None) for wording not known here."""
+    if SPAMBOT_FREE_RE.search(answer):
+        return "free", None
+    if not SPAMBOT_LIMITED_RE.search(answer):
+        return "unknown", None
+    if match := SPAMBOT_UNTIL_RE.search(answer):
+        try:
+            return "limited", datetime.strptime(match[1], "%d %b %Y, %H:%M").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            pass
+    return "limited", None
 
 
 async def pick_group(
     store: Store, cfg: Config, st: "Settings", account_id: int | None = None,
-    allow_nolink: bool = True,
 ) -> sqlite3.Row | None:
     """Choose the next group to post in.
 
@@ -3044,6 +3424,7 @@ async def pick_group(
     instead of clustering. Ties are broken at random so the order is never the
     same twice.
     """
+    await store.plan_groups()
     groups = await store.active_groups(account_id)
     if not groups:
         return None
@@ -3061,9 +3442,7 @@ async def pick_group(
             continue
         if g["muted_until"] and g["muted_until"] > now_iso:
             continue  # restricted for now; tried again when it ends
-        if not allow_nolink and not group_wants_link(g, st):
-            continue  # no-link group, but no no-link text to send
-        limit = g["daily_limit"] or st.get("posts_per_group")
+        limit = group_day_limit(g, st)
         if today.get(g["chat_id"], 0) >= limit:
             continue
 
@@ -3094,19 +3473,7 @@ async def pick_group(
     return eligible[0][1]
 
 
-# A link is a URL or an @username: either one gets deleted in no-link groups.
-LINK_IN_TEXT_RE = re.compile(
-    r"(?:https?://|www\.|t\.me/|telegram\.(?:me|dog)/|tg://)\S+"
-    r"|(?<![\w.])@[A-Za-z][A-Za-z0-9_]{3,}"
-    r"|\b[a-z0-9-]{2,}\.(?:com|ir|net|org|me|io|xyz|app|site|link|info)\b",
-    re.I,
-)
-
-
-def has_link(text: str | None) -> bool:
-    return bool(LINK_IN_TEXT_RE.search(text or ""))
-
-
+# A link is a URL, a domain or an @username. Groups delete all of them, so nothing sent to a group has one.
 AD_LINK_RE = re.compile(
     r"(?:[a-z][a-z0-9+.-]*://|(?:mailto|tel|tg):)\S+"
     r"|@[a-z0-9_]{4,}"
@@ -3118,61 +3485,80 @@ AD_BIO_USERNAME_RE = re.compile(r"(?:(?:https?://)?t\.me/|@)?([a-z][a-z0-9_]{3,3
 AD_GAP_FLOOR_SECONDS = 10 * 60
 
 
-def nolink_body(t: Any) -> str | None:
-    """The version to send where links are not allowed. A text that has no link
-    in it is fine everywhere, so it doubles as its own no-link version."""
-    for body in (t["body_nolink"], t["body"]):
-        if body and not AD_LINK_RE.search(body):
-            return body
-    return None
+def text_sends(t: Any) -> int:
+    """How often an ad was sent, including the two counters of the old versions."""
+    return (t["times_sent"] or 0) + (t["sent_nolink"] or 0)
 
 
-def group_wants_link(g: Any, st: "Settings") -> bool:
-    mode = g["link_mode"] or "auto"
-    if mode in ("on", "off"):
-        return mode == "on"
-    if g["links_ok"] is not None:
-        return bool(g["links_ok"])
-    return bool(st.get("link_probe"))  # not known yet
-
-
-# Group rules that say what is allowed. Checked once per group, before the first post.
-NO_LINK_RULE_RE = re.compile(
-    r"لینک\s*(?:ممنوع|ممنوعه|نذارید|نزارید|نفرستید|نزنید|=\s*(?:ریمو|بن|اخراج|سیک))"
-    r"|ارسال\s+(?:هرگونه\s+)?(?:لینک|آیدی|ایدی)\s*(?:ممنوع|مجاز\s+نیست|ممنوعه|ممنوع\s+است)"
-    r"|(?:آیدی|ایدی)\s*(?:ممنوع|ممنوعه)|بدون\s+لینک|ضد\s*لینک|anti\s?-?links?|no\s+links?\b|links?\s+(?:are\s+)?not\s+allowed",
-    re.I,
+DEVICE_MODELS = (
+    "Samsung SM-G991B", "Samsung SM-A536B", "Xiaomi 2201116SG", "Xiaomi M2101K6G",
+    "Google Pixel 7", "Google Pixel 6a", "OnePlus CPH2451", "motorola moto g(60)",
+    "HUAWEI ELS-NX9", "OPPO CPH2385", "realme RMX3472", "vivo V2207",
+    "Samsung SM-G998B", "Samsung SM-A546B", "Xiaomi 23021RAAEG", "Xiaomi 22111317G",
+    "Google Pixel 8", "OnePlus CPH2581", "motorola moto g84 5G", "HONOR ALI-NX1",
 )
-LINK_OK_RULE_RE = re.compile(
-    r"(?:ارسال\s+)?لینک\s*(?:آزاد|مجاز)|تبلیغ(?:ات)?\s*(?:آزاد|با\s+لینک)|links?\s+(?:are\s+)?allowed",
-    re.I,
-)
+SYSTEM_VERSIONS = ("SDK 34", "SDK 33", "SDK 32", "SDK 31", "SDK 30", "SDK 29")
+APP_VERSIONS = ("11.12.1 (5432)", "11.11.2 (5310)", "11.10.0 (5204)", "11.9.1 (5152)", "11.8.0 (5071)")
+LANG_CODES = ("fa", "en", "fa-IR")
 
 
-def link_rule_from_text(text: str | None) -> int | None:
-    t = (text or "").replace("\u200c", " ")
-    if NO_LINK_RULE_RE.search(t):
-        return 0
-    if LINK_OK_RULE_RE.search(t):
-        return 1
-    return None
+def new_fingerprint() -> dict[str, str]:
+    """A random device description for one account; stored so it never changes."""
+    rng = random.SystemRandom()
+    return {
+        "device_model": rng.choice(DEVICE_MODELS),
+        "system_version": rng.choice(SYSTEM_VERSIONS),
+        "app_version": rng.choice(APP_VERSIONS),
+        "lang_code": rng.choice(LANG_CODES),
+    }
 
 
-async def pick_text(store: Store, with_link: bool = True) -> sqlite3.Row | None:
-    """Least-used text of the wanted kind wins, with randomness so the rotation
-    is not a cycle."""
-    texts = await store.texts()
-    if with_link:
-        # where links are allowed, an ad that carries one is worth more
-        texts = [t for t in texts if AD_LINK_RE.search(t["body"] or "")] or texts
-    else:
-        texts = [t for t in texts if nolink_body(t)]
+def ad_variation_seed(account_id: int, chat_id: int, text_id: int) -> int:
+    """Stable within a day, different for every account, group and text."""
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    digest = hashlib.sha256(f"{account_id}:{chat_id}:{text_id}:{day}".encode()).hexdigest()
+    return int(digest[:12], 16)
+
+
+def vary_ad_body(body: str, seed: int) -> str:
+    """Same ad text with one or two ordinary spaces turned into no-break spaces.
+    Deterministic for a seed so the choice can be tested."""
+    if len(body) < 20:
+        return body
+    rng = random.Random(seed)
+    spots = [i for i, ch in enumerate(body)
+             if ch == " " and (i == 0 or body[i - 1] != "@") and (i + 1 < len(body) and body[i + 1] != "@")]
+    if not spots:
+        return body
+    chars = list(body)
+    for i in rng.sample(spots, min(len(spots), rng.randint(1, 2))):
+        chars[i] = "\u00a0"
+    return "".join(chars)
+
+
+def ad_body(t: Any) -> str | None:
+    """What groups get for this ad. An old ad may have a link in its text and a
+    second version without one; that version is sent. None: nothing can be sent."""
+    return next((body for body in (t["body"], t["body_nolink"]) if body and not AD_LINK_RE.search(body)), None)
+
+
+def deleted_share(rate: float | None, checked: int) -> str:
+    return "پاک‌شدن بررسی نشده" if rate is None else f"{fa(rate, 1)}٪ پاک‌شده از {fa(checked)} بررسی‌شده"
+
+
+async def pick_text(store: Store, chat_id: int | None = None) -> sqlite3.Row | None:
+    """Least-used text wins, with randomness so the rotation is not a cycle.
+    The half of the texts that the group chat_id got last is left out.
+    An old text without any version free of links is never sent."""
+    texts = [t for t in await store.texts() if ad_body(t)]
     if not texts:
         return None
-    count = (lambda t: t["times_sent"] or 0) if with_link else (lambda t: t["sent_nolink"] or 0)
-    fewest = min(count(t) for t in texts)
-    pool = [t for t in texts if count(t) <= fewest + 1]
-    return random.choice(pool)
+    if chat_id is not None:
+        ids = {t["id"] for t in texts}
+        recent = [i for i in await store.recent_group_texts(chat_id) if i in ids][:len(texts) // 2]
+        texts = [t for t in texts if t["id"] not in recent]
+    fewest = min(text_sends(t) for t in texts)
+    return random.choice([t for t in texts if text_sends(t) <= fewest + 1])
 
 
 VOICES_DIR = pathlib.Path(__file__).parent / "voices"
@@ -3184,6 +3570,66 @@ def pick_voice():
         return None
     files = [f for f in VOICES_DIR.iterdir() if f.suffix.lower() in VOICE_EXT]
     return random.choice(files) if files else None
+
+PHOTOS_DIR = HERE / "photos"
+PHOTO_MAX_BYTES = 10 * 1024 * 1024
+PHOTO_MAGIC = {".jpg": b"\xff\xd8\xff", ".png": b"\x89PNG\r\n\x1a\n"}
+PHOTO_GAP_HOURS = (24, 80)          # random time between two photos of an account
+PHOTO_MIN_ACCOUNT_AGE = 48 * 3600
+PHOTO_RETRY = 6 * 3600              # after a failure that says nothing about the photo
+
+
+def photo_folder(account_id: int, create: bool = False) -> Path:
+    """The photos of one account; 0 is the shared pool."""
+    folder = PHOTOS_DIR / (f"acc_{account_id}" if account_id else "global")
+    if create:
+        for path in (PHOTOS_DIR, folder):
+            path.mkdir(mode=0o700, exist_ok=True)
+            path.chmod(0o700)
+    return folder
+
+
+def list_photos(account_id: int) -> list[Path]:
+    """Usable photos in the order they were added. Files copied in by hand count too."""
+    folder, found = photo_folder(account_id), []
+    if not folder.is_dir():
+        return []
+    for path in folder.iterdir():
+        if path.suffix.lower() in PHOTO_MAGIC and _SAFE_FILE.match(path.name) and path.is_file() and not path.is_symlink():
+            info = path.stat()
+            if 0 < info.st_size <= PHOTO_MAX_BYTES:
+                found.append((info.st_mtime_ns, path.name, path))
+    return [path for *_, path in sorted(found)]
+
+
+def photo_ref(path: Path) -> str:
+    """A short name for buttons: a file name copied in by hand may not fit in 64 bytes."""
+    return hashlib.sha256(path.name.encode()).hexdigest()[:12]
+
+
+def photo_pool(account_id: int) -> list[Path]:
+    """An account with photos of its own uses only those."""
+    return list_photos(account_id) or list_photos(0)
+
+
+def pick_photo(pool: list[Path], recent: list[str]) -> Path | None:
+    """A random photo, leaving out the half of the pool this account used last."""
+    names = {path.name for path in pool}
+    avoid = [name for name in recent if name in names][:(len(pool) + 1) // 2]
+    choices = [path for path in pool if path.name not in avoid]
+    return random.choice(choices) if choices else None
+
+
+def photo_too_early(account: sqlite3.Row) -> float:
+    """Seconds until a new account may change its photo."""
+    try:
+        added = datetime.fromisoformat(account["added_at"])
+    except (TypeError, ValueError):  # an old account without a date
+        return 0
+    if added.tzinfo is None:
+        added = added.replace(tzinfo=timezone.utc)
+    return max(0, added.timestamp() + PHOTO_MIN_ACCOUNT_AGE - time.time())
+
 
 PEAK_START = 22   # شروع پیک به وقت محلی
 PEAK_END = 2      # پایان پیک
@@ -3210,7 +3656,17 @@ async def pace_factor(store: Store, cfg: Config, st: "Settings") -> tuple[float,
 VOICE_BLOCKED = {"ChatSendVoicesForbiddenError", "ChatSendMediaForbiddenError", "VoiceMessagesForbiddenError"}
 PERMANENT_MUTE = datetime.max.replace(tzinfo=timezone.utc)
 ACCOUNT_REPLY_PAUSED = "ارسال پاسخ از این اکانت متوقف است."
-PRIVATE_REPLY_PERMISSION_REQUIRED = "برای پاسخ در پیوی، کاربر باید خودش درخواست بدهد یا قبلاً به همین اکانت پیام داده باشد."
+TEXT_HAS_LINK = "این متن لینک یا آیدی @ دارد؛ برای گروه باید بدون آن باشد"
+GROUP_STOPPED = "ارسال به این گروه متوقف است."
+GROUP_COOPERATION_ONLY = "ارسال عادی به گروه همکاری متوقف است."
+GROUP_WRITE_CLOSED = "دسترسی ارسال در این گروه بسته است."
+ACCOUNT_LIMITED = "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
+PRIVATE_REPLY_PERMISSION_REQUIRED = "تلگرام اجازهٔ پیوی به این کاربر را نداد و در گروه هم قابل نوشتن نبود."
+DM_PEER_NOT_FOUND = "تلگرام این کاربر را پیدا نکرد. باید خودش دوباره پیام بدهد."
+# Definite refusals after which a lead reply goes to the other destination.
+PRIVATE_CLOSED = {"UserPrivacyRestrictedError", "UserBlockedError", "UserIsBlockedError", "LookupError"}
+GROUP_CLOSED = {"ChatWriteForbiddenError", "ChatAdminRequiredError", "UserBannedInChannelError",
+                "ChatRestrictedError", "ChatSendPlainForbiddenError"}
 
 
 def mute_hold_until(until: datetime) -> datetime:
@@ -3459,6 +3915,8 @@ class Poster:
         self.enabled = True          # per-account switch from the panel
         self.online = False
         self.api_sensitive = False
+        self.memory = MemoryGuard(cfg.memory_limit_mb)  # Accounts shares one between all accounts
+        self.ad_limiter = AdLimiter(cfg.global_ad_gap, cfg.global_ads_per_hour)  # shared like memory
         self.full = False            # Telegram said: too many groups
         self.join_blocked_until = 0.0  # monotonic time; set by a join flood wait
         self.notify: Any = None  # set by the control bot
@@ -3472,12 +3930,41 @@ class Poster:
         self.rest_until = 0.0     # Unix timestamp; account rest survives restarts
         self._next_post_at = 0.0
         self._ad_send_lock = asyncio.Lock()
+        self.proxy_key = ""       # proxy this client connects through; empty = direct
+        self.proxy_block = ""     # why the proxy rules stop ads now; kept by Accounts
+        self.switching = False    # the connection is about to be replaced
+        self._sends = 0           # answers being sent right now
         self._ad_bio_about: str | None = None
         self._free_next = 0.0     # monotonic; spacing of automatic free-config answers
         self.on_event: Any = None       # Accounts.refresh_speed(account_id)
         self._watched: set[int] = set()
         self._cooperation_only: set[int] = set()
         self._cooperation_join_pending = False
+        self.quiet_shift_min = 0   # minutes the quiet hours move for this account
+        self.start_shift_sec = 0   # seconds before this account's first post
+        self.typing_sleep: Any = None  # tests replace asyncio.sleep here
+        self.TYPING_CHARS_PER_SECOND = 18.0
+        self.TYPING_MAX_DELAY = 15.0
+
+    def in_quiet_hours(self) -> bool:
+        if self.quiet_shift_min:
+            return self.st.in_quiet_hours(shift_min=self.quiet_shift_min)
+        return self.st.in_quiet_hours()
+
+    def typing_delay(self, text: str) -> float:
+        """How long the account pretends to type before sending this text."""
+        return min(self.TYPING_MAX_DELAY, max(0.4, len(text or "") / self.TYPING_CHARS_PER_SECOND))
+
+    async def _simulate_typing(self, chat_id: Any, text: str) -> None:
+        """Show "typing" and wait roughly as long as a person would."""
+        try:
+            is_peer = getattr(chat_id, "SUBCLASS_OF_ID", None) == tl_types.InputPeerSelf.SUBCLASS_OF_ID
+            peer = chat_id if is_peer else await self.client.get_input_entity(chat_id)
+            await self.client(functions.messages.SetTypingRequest(peer, tl_types.SendMessageTypingAction()))
+        except Exception:  # noqa: BLE001
+            log.debug("typing status not sent", exc_info=True)
+        sleep = self.typing_sleep or asyncio.sleep
+        await sleep(self.typing_delay(text))
 
     async def _event(self, kind: str, chat_id: int | None = None,
                      restriction_until: datetime | None = None) -> None:
@@ -3519,6 +4006,8 @@ class Poster:
     async def sync_dialogs(self) -> int:
         count = 0
         seen: set[int] = set()
+        # This runs beside the join loop: a group joined meanwhile may be missing from the list.
+        before = {g["chat_id"] for g in await self.store.active_groups(self.account_id)}
         requests_checked = await self._check_cooperation_requests()
         async for dialog in self.client.iter_dialogs():
             e = dialog.entity
@@ -3558,11 +4047,41 @@ class Poster:
         # basic group was upgraded to a supergroup and Telegram issued a new
         # one. Without this they linger forever and get posted to.
         for g in await self.store.active_groups(self.account_id):
-            if g["chat_id"] not in seen:
+            if g["chat_id"] in before and g["chat_id"] not in seen:
                 await self.store.mark_left(g["chat_id"], "دیگر عضو نیستیم")
 
         await self.refresh()
         return count
+
+    DIALOG_SYNC_EVERY = 24 * 3600
+    DIALOG_SYNC_JITTER = 90 * 60
+    DIALOG_SYNC_RETRY = 15 * 60  # after a failure; doubles each time, up to a day
+    DIALOG_SYNC_AT_START = 0.3  # chance; live updates cover the rest
+
+    async def dialog_sync_loop(self) -> None:
+        """Compare our groups with Telegram's list once a day. An account
+        without any registered group (just added) is read right away."""
+        retry = self.DIALOG_SYNC_RETRY
+        due = not self._watched or random.random() < self.DIALOG_SYNC_AT_START
+        while True:
+            delay = self.DIALOG_SYNC_EVERY + random.uniform(0, self.DIALOG_SYNC_JITTER)
+            if due:
+                while self.memory.level == "hard":
+                    await asyncio.sleep(60)
+                try:
+                    await self.sync_dialogs()
+                    retry = self.DIALOG_SYNC_RETRY
+                except FloodWaitError as e:
+                    delay, retry = max(retry, e.seconds + 5), min(retry * 2, self.DIALOG_SYNC_EVERY)
+                    log.warning("dialog sync of account %s has to wait %s seconds", self.account_id, e.seconds)
+                except Exception:
+                    delay, retry = retry, min(retry * 2, self.DIALOG_SYNC_EVERY)
+                    if self.api_sensitive:
+                        log.warning("dialog sync failed for account %s", self.account_id)
+                    else:
+                        log.exception("dialog sync failed for account %s", self.account_id)
+            due = True
+            await asyncio.sleep(delay)
 
     async def refresh(self) -> None:
         rows = await self.store.active_groups(self.account_id)
@@ -3581,7 +4100,7 @@ class Poster:
             if kind in ("UpdateChannelParticipant", "UpdateChannel"):
                 await self._on_channel_update(update)
                 return
-            if kind in ("UpdateNewChannelMessage", "UpdateEditChannelMessage", "UpdateNewMessage"):
+            if kind in ("UpdateNewChannelMessage", "UpdateNewMessage"):
                 msg = update.message
                 mtype = type(msg).__name__
                 if mtype == "MessageService":
@@ -3602,8 +4121,6 @@ class Poster:
                         if links:
                             # Leave the history cursor to the catch-up scan in case updates were missed.
                             await self.store.enqueue_channel_posts(source, links, source["last_post_id"])
-                if kind == "UpdateEditChannelMessage":
-                    return
             elif kind == "UpdateShortMessage":
                 if not update.out and self.on_private:
                     await self.on_private(update.user_id, update.message or "", update.id)
@@ -3722,12 +4239,14 @@ class Poster:
             expiry = local_until.strftime("%Y-%m-%d %H:%M")
             await self._say(f"🔇 ارسال این اکانت در «{title}» تا {expiry} به وقت هرالد متوقف است.")
         else:
-            await self._say(f"🔇 ارسال در «{title}» محدود است. اگر سکوت دو روز ادامه داشته باشد دوباره بررسی می‌شود.")
+            await self._say(f"🔇 ارسال در «{title}» محدود است. اگر سکوت {fa(self.st.mute_exit_age().days)} روز "
+                            "ادامه داشته باشد دوباره بررسی می‌شود.")
 
     async def review_muted_groups(self) -> None:
         if not self.enabled or self.limited_until > time.monotonic():
             return
-        for group in await self.store.groups_for_mute_review(self.account_id):
+        exit_age = self.st.mute_exit_age()
+        for group in await self.store.groups_for_mute_review(self.account_id, exit_age):
             if self.limited_until > time.monotonic():
                 return
             chat_id = group["chat_id"]
@@ -3752,10 +4271,11 @@ class Poster:
             now = datetime.now(timezone.utc)
             if (current and current["account_id"] == self.account_id and current["left_at"] is None
                     and current["confirmed_mute_started_at"]
-                    and current["confirmed_mute_started_at"] <= (now - MUTE_EXIT_AGE).isoformat(timespec="seconds")
+                    and current["confirmed_mute_started_at"] <= (now - exit_age).isoformat(timespec="seconds")
                     and current["confirmed_mute_until"] == until.isoformat(timespec="seconds")
                     and until > now and self.st.get("auto_leave") and self.limited_until <= time.monotonic()):
-                await self.leave(chat_id, MUTE_EXIT_REASON, blocked=True, require_confirmation=True)
+                await self.leave(chat_id, f"{MUTE_EXIT_REASON} {fa(exit_age.days)} روز", blocked=True,
+                                 require_confirmation=True)
 
     async def mute_review_loop(self) -> None:
         while True:
@@ -3984,10 +4504,12 @@ class Poster:
 
     # -- automatic answer to "anyone have a free config?" ------------------
 
-    FREE_GAP = 30          # seconds between two automatic answers of one account, at least
+    FREE_GAP = 30          # seconds between two automatic answers of one account, at least; doubled while resting
     FREE_MAX_WAIT = 600    # an answer that would wait longer than this is dropped
 
     async def _schedule_free_reply(self, chat_id: int, msg_id: int, text: str, first_name: str) -> None:
+        if self.memory.level == "hard":
+            return
         g = await self.store.group(chat_id)
         if g is None or self.paused or await self.group_send_guard(chat_id):
             return
@@ -4000,7 +4522,7 @@ class Poster:
         if delay > self.FREE_MAX_WAIT:
             await self.store.bump_stat("free_auto_dropped")
             return
-        self._free_next = now + delay + self.FREE_GAP
+        self._free_next = now + delay + self.FREE_GAP * (2 if self.resting() else 1)
         body = text.replace("{name}", first_name or "دوست")
         task = asyncio.create_task(self._free_reply(chat_id, msg_id, body, delay))
         self._checks.add(task)
@@ -4009,11 +4531,15 @@ class Poster:
     async def _free_reply(self, chat_id: int, msg_id: int, body: str, delay: float) -> None:
         try:
             await asyncio.sleep(delay)
-            if not self.online or self.paused or await self.group_send_guard(chat_id):
+            if self.memory.level == "hard" or not self.online or self.paused or await self.group_send_guard(chat_id):
                 return
             if AD_LINK_RE.search(body):
                 return
-            await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False, parse_mode=None)
+            with self.sending():
+                await self._simulate_typing(chat_id, body)
+                if self.paused or not self.enabled or self.limited_until > time.monotonic():  # stopped meanwhile
+                    return
+                await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False, parse_mode=None)
             await self.store.log_reply(chat_id, msg_id, actor_id=0, actor_name="🤖 جواب خودکار", mode="g",
                                        template_id=None, body=body, ok=True)
             await self.store.bump_stat("free_auto")
@@ -4026,35 +4552,69 @@ class Poster:
 
     # -- posting ---------------------------------------------------------
 
-    def account_send_guard(self) -> str:
-        if self.rest_until > time.time():
-            return "ارسال این اکانت تا پایان استراحت متوقف است."
+    def resting(self) -> bool:
+        return self.rest_until > time.time()
+
+    @contextmanager
+    def sending(self) -> Any:
+        """Marks an answer on its way, so that the connection is not replaced under it."""
+        self._sends += 1
+        try:
+            yield
+        finally:
+            self._sends -= 1
+
+    async def wait_idle(self) -> None:
+        while self._sends:
+            await asyncio.sleep(0.05)
+
+    def advertise_guard(self) -> str:
+        """Why this account may not advertise now; empty when it may."""
+        if not self.enabled:
+            return "ارسال تبلیغ از این اکانت متوقف است."
+        if self.switching:
+            return PROXY_SWITCHING
+        if self.proxy_block:
+            return self.proxy_block
+        if self.resting():
+            return "ارسال تبلیغ این اکانت تا پایان استراحت متوقف است."
         if self.limited_until > time.monotonic():
-            return "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
+            return ACCOUNT_LIMITED
         return ""
 
-    def reply_send_guard(self) -> str:
-        return ACCOUNT_REPLY_PAUSED if not self.enabled else self.account_send_guard()
+    def reply_guard(self, *, under_way: bool = False) -> str:
+        """Why this account may not answer people now. Rest does not stop answers.
+        under_way: inside sending(), which a change of connection waits for."""
+        if not self.enabled:
+            return ACCOUNT_REPLY_PAUSED
+        if self.switching and not under_way:
+            return PROXY_SWITCHING
+        if self.limited_until > time.monotonic():
+            return ACCOUNT_LIMITED
+        return ""
 
     async def group_send_guard(self, chat_id: int, *, cooperation: bool = False,
                                advertisement: bool = False) -> str:
+        if advertisement:
+            await self.store.plan_groups()
         group = await self.store.group(chat_id)
         if (group is None or group["account_id"] != self.account_id or not group["enabled"]
                 or group["blocked"] or group["left_at"]):
-            return "ارسال به این گروه متوقف است."
+            return GROUP_STOPPED
         if bool(group["cooperation_only"]) != cooperation or (self._cooperation_join_pending and not cooperation):
-            return "ارسال عادی به گروه همکاری متوقف است."
+            return GROUP_COOPERATION_ONLY
         if group["muted_until"] and group["muted_until"] > utcnow():
-            return "دسترسی ارسال در این گروه بسته است."
+            return GROUP_WRITE_CLOSED
         if advertisement:
             eligible_from = ad_eligible_from(group)
             if eligible_from is None or eligible_from > datetime.now(timezone.utc):
-                return "ارسال تبلیغ پس از گذشت ۱۲ ساعت از عضویت در گروه ممکن است."
-        return self.account_send_guard()
+                hours = fa(math.ceil(group["ad_wait_h"] or AD_FIRST_WAIT_HOURS[1]))
+                return f"ارسال تبلیغ پس از گذشت {hours} ساعت از عضویت در این گروه ممکن است."
+        return self.advertise_guard() if advertisement else self.reply_guard()
 
-    async def post_once(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool = True) -> tuple[bool, str]:
+    async def post_once(self, group: sqlite3.Row, text: sqlite3.Row) -> tuple[bool, str]:
         async with self._ad_send_lock:
-            return await self._post_ad(group, text, with_link)
+            return await self._post_ad(group, text)
 
     async def ad_gap_remaining(self) -> int:
         if not self.st.get("ad_gap_floor"):
@@ -4065,64 +4625,79 @@ class Poster:
         last = await self.store.last_account_post_since(self.account_id, now - floor)
         return max(0, math.ceil((last + floor - now).total_seconds())) if last else 0
 
-    async def ad_daily_limit_reached(self) -> bool:
-        return await self.store.account_posts_today(self.account_id) >= self.st.get("posts_per_account")
+    async def proxy_daily_cap(self) -> int:
+        """The account's ad cap; half of it while it is on a temporary direct connection."""
+        cap = self.st.get("posts_per_account")
+        if cap and await self.proxy_direct_active():
+            cap = max(1, (cap + 1) // 2)
+        return cap
 
-    async def _post_ad(self, group: sqlite3.Row, text: sqlite3.Row, with_link: bool) -> tuple[bool, str]:
+    async def proxy_direct_active(self) -> bool:
+        return bool(self.cfg.proxy_enabled and (await self.store.proxy_info(self.account_id)).get("direct"))
+
+    async def ad_daily_limit_reached(self) -> bool:
+        return await self.store.account_posts_today(self.account_id) >= await self.proxy_daily_cap()
+
+    async def _post_ad(self, group: sqlite3.Row, text: sqlite3.Row) -> tuple[bool, str]:
         chat_id = group["chat_id"]
         if error := await self.group_send_guard(chat_id, advertisement=True):
             return False, error
         group = await self.store.group(chat_id) or group
-        limit = group["daily_limit"] or self.st.get("posts_per_group")
+        limit = group_day_limit(group, self.st)
+        if await self.proxy_direct_active():
+            limit = max(1, (limit + 1) // 2)
         if await self.store.posts_today(chat_id) >= limit:
             return False, "سقف ارسال امروز این گروه پر شده."
         if await self.ad_daily_limit_reached():
             return False, "سقف ارسال امروز این اکانت پر شده."
         if remaining := await self.ad_gap_remaining():
             return False, f"⏳ تا ارسال تبلیغ بعدی این اکانت {fa(remaining)} ثانیه مانده."
-        with_link = with_link and bool(self.st.get("ad_links"))
-        if not (text["body"] if with_link else nolink_body(text)):
-            return False, "برای این تبلیغ نسخهٔ قابل ارسال وجود ندارد."
+        body = ad_body(text)
+        if body is None:
+            return False, "این متن خالی است یا لینک یا آیدی @ دارد. از «📝 متن‌ها» ویرایشش کن."
+        send_body = vary_ad_body(body, ad_variation_seed(self.account_id, chat_id, text["id"]))
         pct = self.st.get("voice_pct")
         voice = pick_voice() if pct and not group["no_voice"] and random.randint(1, 100) <= pct else None
+        if wait := self.ad_limiter.take():
+            return False, f"⏳ سقف سرعت همهٔ اکانت‌ها؛ {fa(math.ceil(wait))} ثانیه دیگر دوباره امتحان کن."
+        slot, unsent = self.ad_limiter.last(), True  # unsent: certainly nothing reached the group
         sent_text = False
         try:
-            sent, link_used = None, False
+            sent = None
             if voice:
                 if error := await self.group_send_guard(chat_id, advertisement=True):
                     return False, error
                 try:
+                    unsent = False
                     sent = await self.client.send_file(chat_id, str(voice), voice_note=True)
                 except Exception as e:  # noqa: BLE001
                     if type(e).__name__ not in VOICE_BLOCKED:
                         raise
+                    unsent = True
                     # only voice is closed here: remember it and send the text instead
                     await self.store.set_group_fields(chat_id, no_voice=1)
             if sent is None:
+                await self._bio_before_ad(text)
+                await self._simulate_typing(chat_id, send_body)
                 if error := await self.group_send_guard(chat_id, advertisement=True):
                     return False, error
-                with_link = with_link and bool(self.st.get("ad_links"))
-                body = text["body"] if with_link else nolink_body(text)
-                if not body:
-                    return False, "برای این تبلیغ نسخهٔ بدون لینک وجود ندارد."
-                if with_link:
-                    sent = await self.client.send_message(chat_id, body, link_preview=False)
-                else:
-                    sent = await self.client.send_message(chat_id, body, link_preview=False, parse_mode=None)
+                unsent = False
+                sent = await self.client.send_message(chat_id, send_body, link_preview=False, parse_mode=None)
                 sent_text = True
-                link_used = with_link and bool(AD_LINK_RE.search(body))
             msg_id = getattr(sent, "id", None)
             await self.store.log_post(
-                group["chat_id"], text["id"], True, with_link=with_link, msg_id=msg_id, account_id=self.account_id,
+                group["chat_id"], text["id"], True, with_link=False, msg_id=msg_id, account_id=self.account_id,
             )
             if isinstance(msg_id, int):
-                self._check_later(group["chat_id"], msg_id, link_used)
+                self._check_later(group["chat_id"], msg_id)
             await self.store.bump_stat("posts")
             log.info("posted in %s", group["title"])
 
         except Exception as e:  # noqa: BLE001
+            if isinstance(e, RPCError) and abs(e.code or 0) < 500:
+                unsent = True  # refused; after a lost connection or a server error the ad may be there
             if await self._account_send_error(e):
-                reason = self.account_send_guard() or reply_error_text(e)
+                reason = self.advertise_guard() or reply_error_text(e)
             elif isinstance(e, RPCError) and "TOPIC_CLOSED" in str(e):
                 # The group closed its General topic. Look again tomorrow, not every hour.
                 await self.store.defer_group(chat_id, self.account_id, datetime.now(timezone.utc) + timedelta(hours=24))
@@ -4130,26 +4705,37 @@ class Poster:
             else:
                 reason = await self.group_send_error(chat_id, e)
             if reason:
-                await self.store.log_post(chat_id, text["id"], False, type(e).__name__, with_link=with_link)
+                await self.store.log_post(chat_id, text["id"], False, type(e).__name__, with_link=False)
                 return False, reason
             log.exception("post failed in %s", group["chat_id"])
-            await self.store.log_post(chat_id, text["id"], False, str(e)[:200], with_link=with_link)
+            await self.store.log_post(chat_id, text["id"], False, str(e)[:200], with_link=False)
             return False, str(e)[:80]
+        finally:
+            if unsent:
+                self.ad_limiter.refund(slot)
 
-        if sent_text and self.st.get("ad_bio") and text["bio_username"] and not self.account_send_guard():
-            try:
-                await self._set_ad_bio("@" + text["bio_username"])
-            except Exception as e:
-                log.warning("ad %s sent but its bio update failed", text["id"], exc_info=True)
-                await self._account_send_error(e)
-                await self._say(f"⚠️ تبلیغ {self.store.number('text', text['id'])} ارسال شد، ولی تغییر بایو انجام نشد.")
+        if sent_text:
+            await self.store.record_group_text(chat_id, text["id"])
         return True, ""
+
+    async def _bio_before_ad(self, text: sqlite3.Row) -> None:
+        """Show the ad's username in the bio. A failure here does not stop the ad,
+        unless Telegram says that the account itself is limited."""
+        if not self.st.get("ad_bio") or not text["bio_username"] or self.advertise_guard():
+            return
+        try:
+            await self._set_ad_bio("@" + text["bio_username"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("bio update before ad %s failed", text["id"], exc_info=True)
+            if not isinstance(e, FloodWaitError):  # that one is about the profile only
+                await self._account_send_error(e)
+            await self._say(f"⚠️ تغییر بایو برای تبلیغ #{text['id']} انجام نشد.")
 
     async def _set_ad_bio(self, about: str) -> None:
         if self._ad_bio_about is None:
             current = await self.client(functions.users.GetFullUserRequest(tl_types.InputUserSelf()))
             self._ad_bio_about = current.full_user.about or ""
-        if self._ad_bio_about == about or self.account_send_guard():
+        if self._ad_bio_about == about or self.advertise_guard():
             return
         await self.client(functions.account.UpdateProfileRequest(about=about))
         self._ad_bio_about = about
@@ -4269,15 +4855,18 @@ class Poster:
         await self.store.defer_group(chat_id, self.account_id, now + timedelta(hours=24))
         return "مجوز ارسال در این گروه تأیید نشد. ارسال به گروه فعلاً متوقف است."
 
-    CHECK_AFTER = 90  # seconds; anti-link bots delete within a few seconds
+    CHECK_AFTER = 90    # seconds; cleaning bots delete within a few seconds
+    CHECK_SHARE = 0.5   # share of the posts that are looked up again
 
-    def _check_later(self, chat_id: int, msg_id: int, link_used: bool) -> None:
-        task = asyncio.create_task(self._check_post(chat_id, msg_id, link_used))
+    def _check_later(self, chat_id: int, msg_id: int) -> None:
+        task = asyncio.create_task(self._check_post(chat_id, msg_id))
         self._checks.add(task)
         task.add_done_callback(self._checks.discard)
 
-    async def _check_post(self, chat_id: int, msg_id: int, link_used: bool) -> None:
-        """Was the post deleted? A deleted link post means: no links in this group."""
+    async def _check_post(self, chat_id: int, msg_id: int) -> None:
+        """Was the post deleted? Only a sample is checked, to keep the calls few."""
+        if random.random() >= self.CHECK_SHARE:
+            return
         try:
             await asyncio.sleep(self.CHECK_AFTER)
             msg = await self.client.get_messages(chat_id, ids=msg_id)
@@ -4286,48 +4875,7 @@ class Poster:
         except Exception:
             log.debug("post check failed", exc_info=True)
             return
-        deleted = msg is None or type(msg).__name__ == "MessageEmpty"
-        await self.store.post_checked(chat_id, msg_id, deleted)
-        g = await self.store.group(chat_id)
-        if g is None or (g["link_mode"] or "auto") != "auto" or not link_used:
-            return
-        if deleted and g["links_ok"] != 0:
-            await self.store.set_link_status(chat_id, 0, "پیام لینک‌دار پاک شد")
-            await self.store.bump_stat("link_deleted")
-            log.info("links not allowed in %s: our post was deleted", g["title"])
-        elif not deleted and g["links_ok"] is None:
-            await self.store.set_link_status(chat_id, 1, "پیام لینک‌دار ماند")
-
-    async def probe_links(self, g: Any) -> None:
-        """Before the first post: read the rules and the last messages of the
-        group (read only) to tell whether links are allowed."""
-        chat_id = g["chat_id"]
-        verdict, note = None, "نامشخص"
-        try:
-            entity = await self.client.get_entity(chat_id)
-            if isinstance(entity, Channel):
-                full = await self.client(functions.channels.GetFullChannelRequest(entity))
-            else:
-                full = await self.client(functions.messages.GetFullChatRequest(entity.id))
-            about = getattr(getattr(full, "full_chat", None), "about", "") or ""
-            verdict = link_rule_from_text(f"{getattr(entity, 'title', '')}\n{about}")
-            if verdict is not None:
-                note = "طبق قوانین گروه"
-        except Exception:
-            log.debug("could not read group rules", exc_info=True)
-        if verdict is None:
-            try:
-                msgs = await self.client.get_messages(chat_id, limit=40)
-                texts = [m for m in msgs if getattr(m, "message", None)]
-                linked = [m for m in texts if has_link(m.message) and m.sender_id not in self.own_ids]
-                senders = {m.sender_id for m in linked}
-                if len(linked) >= 3 and len(senders) >= 2:
-                    verdict, note = 1, "لینکِ دیگران در گروه می‌ماند"
-                elif len(texts) >= 15 and not linked:
-                    verdict, note = 0, "در پیام‌های اخیر هیچ لینکی نیست"
-            except Exception:
-                log.debug("could not read group history", exc_info=True)
-        await self.store.set_link_status(chat_id, verdict, note)
+        await self.store.post_checked(chat_id, msg_id, msg is None or type(msg).__name__ == "MessageEmpty")
 
     async def leave(self, chat_id: int, reason: str, blocked: bool = False, quiet: bool = False,
                     *, require_confirmation: bool = False) -> None:
@@ -4368,16 +4916,19 @@ class Poster:
     async def posting_loop(self) -> None:
         while True:
             try:
-                if self.paused:
+                if self.paused or self.memory.level != "ok":
                     await asyncio.sleep(60)
                     continue
-                if self.st.in_quiet_hours():
+                if self.in_quiet_hours():
                     await asyncio.sleep(600)
+                    continue
+                if self.proxy_block:
+                    await asyncio.sleep(60)
                     continue
                 now = time.monotonic()
                 wait = max(
                     self.limited_until - now, self._next_post_at - now, self.rest_until - time.time(),
-                    await self.ad_gap_remaining(),
+                    await self.ad_gap_remaining(), self.ad_limiter.remaining(),
                 )
                 if wait > 0:
                     await asyncio.sleep(min(wait, 600))
@@ -4387,29 +4938,31 @@ class Poster:
                     await asyncio.sleep(60)
                     continue
 
-                links_enabled = bool(self.st.get("ad_links"))
-                if await pick_text(self.store, with_link=links_enabled) is None:
-                    await asyncio.sleep(300)
-                    continue
-                has_nolink = await pick_text(self.store, with_link=False) is not None
-                group = await pick_group(self.store, self.cfg, self.st, self.account_id, allow_nolink=has_nolink)
+                group = await pick_group(self.store, self.cfg, self.st, self.account_id)
                 if group is None:
                     await asyncio.sleep(600)
                     continue
-                if links_enabled and (group["link_mode"] or "auto") == "auto" and not group["links_checked"]:
-                    await self.probe_links(group)
-                    group = await self.store.group(group["chat_id"]) or group
-                with_link = bool(self.st.get("ad_links")) and group_wants_link(group, self.st)
-                text = await pick_text(self.store, with_link)
-                if text is None:  # the group turned out to be no-link and there is no such text
-                    await asyncio.sleep(60)
+                text = await pick_text(self.store, group["chat_id"])
+                if text is None:
+                    await asyncio.sleep(300)
                     continue
-                await self.post_once(group, text, with_link)
+                await self.post_once(group, text)
 
-            except (RPCError, OSError):
-                log.exception("posting loop error")
+                self._next_post_at = time.monotonic() + await self.next_gap()
 
-            self._next_post_at = time.monotonic() + await self.next_gap()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if self.api_sensitive:
+                    log.error("posting loop error for account %s (%s)", self.account_id, type(error).__name__)
+                else:
+                    log.exception("posting loop error")
+                try:  # keep the usual gap: the message may have gone out before the failure
+                    gap = await self.next_gap()
+                except Exception:
+                    gap = AD_GAP_FLOOR_SECONDS
+                self._next_post_at = time.monotonic() + gap
+                await asyncio.sleep(60)  # the check of that time may be what fails
 
     async def gap_range(self) -> tuple[int, int]:
         """Seconds between two posts of this account: the settings, shorter in
@@ -4542,7 +5095,7 @@ class Poster:
         return None
 
     async def _do_join(self, job: sqlite3.Row) -> None:
-        if self.limited_until > time.monotonic():
+        if self.resting() or self.limited_until > time.monotonic():
             return
         link = job["link"]
         acc = self.account_id
@@ -4696,6 +5249,10 @@ class Poster:
 
     PRUNE_GRACE = timedelta(hours=24)  # warning before leaving
     PRUNE_PER_DAY = 10                  # at most this many low-activity leaves per account per day
+    ADS_DELETED_MIN_CHECKED = 6         # judge deletions only after this many ads were looked up again
+    ADS_DELETED_SHARE = 0.5             # leave when this share of them was deleted
+    ADS_DELETED_AFTER = timedelta(days=7)  # never in the first week of membership
+    ADS_DELETED_REASON = "اکثر تبلیغ‌ها پاک می‌شود"
     PRUNE_CONFIRMS = 15                 # Telegram look-ups per round, to stay gentle
 
     async def _msgs_per_day(self, chat_id: int, days: int) -> float | None:
@@ -4722,16 +5279,21 @@ class Poster:
         """Why this group is not worth its slot, or None."""
         if g["keep"] or g["chat_id"] in leads or (g["muted_until"] and g["muted_until"] > utcnow()):
             return None
-        joined = g["joined_at"]
+        joined, member_for = g["joined_at"], None
         if joined:
             try:
                 j = datetime.fromisoformat(joined)
-                if datetime.now(timezone.utc) - (j if j.tzinfo else j.replace(tzinfo=timezone.utc)) < timedelta(days=days):
+                member_for = datetime.now(timezone.utc) - (j if j.tzinfo else j.replace(tzinfo=timezone.utc))
+                if member_for < timedelta(days=days):
                     return None  # too soon to judge
             except ValueError:
                 pass
         if g["members"] and g["members"] < self.st.get("min_members"):
             return f"فقط {fa(g['members'])} عضو"
+        if member_for is not None and member_for >= self.ADS_DELETED_AFTER:
+            checked, deleted = await self.store.group_deletions(g["chat_id"])
+            if checked >= self.ADS_DELETED_MIN_CHECKED and deleted / checked >= self.ADS_DELETED_SHARE:
+                return self.ADS_DELETED_REASON
         if observed < days:
             return None  # we have not been watching long enough
         per_day = counts.get(g["chat_id"], 0) / observed
@@ -4762,7 +5324,7 @@ class Poster:
             await asyncio.sleep(6 * 3600)
 
     async def _prune_round(self) -> None:
-        if self.limited_until > time.monotonic():
+        if self.memory.level != "ok" or self.limited_until > time.monotonic():
             return
         if not self.st.get("auto_leave"):
             await self.store.clear_prunes(self.account_id)
@@ -4789,7 +5351,7 @@ class Poster:
             latest = await self.store.group(g["chat_id"])
             if not latest or latest["left_at"] or (latest["muted_until"] and latest["muted_until"] > utcnow()):
                 continue
-            await self.leave(g["chat_id"], f"کم‌فعالیت: {reason}", quiet=True)
+            await self.leave(g["chat_id"], reason if reason == self.ADS_DELETED_REASON else f"کم‌فعالیت: {reason}", quiet=True)
             await self.store.bump_stat(stat_key)
             done_today += 1
             left.append(g["title"] or str(g["chat_id"]))
@@ -4832,6 +5394,102 @@ class Poster:
 # shared: every group belongs to one account (see Poster.may_own).
 
 
+PROXY_SWITCHING = "اتصال این اکانت در حال تعویض است؛ چند لحظه بعد دوباره امتحان کن."
+PROXY_POOL_EMPTY = "فهرست پروکسی پیدا نشد یا خالی است؛ اکانت بدون پروکسی تبلیغ نمی‌فرستد."
+PROXY_CHECK_TARGET = ("149.154.167.51", 443)  # a Telegram data center
+PROXY_CHECK_TIMEOUT = 10
+# Asked in turn until one answers. Only IPv4 answers count: they are compared with each other.
+PROXY_IP_SERVICES = (("api.ipify.org", "/"), ("ipv4.icanhazip.com", "/"), ("ifconfig.me", "/ip"))
+
+
+@dataclass(frozen=True)
+class ProxyEntry:
+    """One SOCKS5 proxy of the pool. key names it wherever a password must not appear."""
+    host: str
+    port: int
+    username: str | None = field(default=None, repr=False)
+    password: str | None = field(default=None, repr=False)
+
+    @property
+    def key(self) -> str:
+        return f"socks5://{f'[{self.host}]' if ':' in self.host else self.host}:{self.port}"
+
+    def telethon(self) -> dict[str, Any]:
+        return {"proxy_type": "socks5", "addr": self.host, "port": self.port, "rdns": True,
+                "username": self.username, "password": self.password}
+
+    async def connect(self, host: str, port: int) -> Any:
+        proxy = SocksProxy.create(proxy_type=ProxyType.SOCKS5, host=self.host, port=self.port,
+                                  username=self.username, password=self.password, rdns=True)
+        return await proxy.connect(dest_host=host, dest_port=port, timeout=PROXY_CHECK_TIMEOUT)
+
+
+def load_proxy_pool(path: str) -> tuple[dict[str, ProxyEntry], str]:
+    """The pool by key, and what is wrong with the file. Its content is never quoted."""
+    try:
+        items = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, "file not found"
+    except (OSError, ValueError) as error:
+        return {}, f"unreadable ({type(error).__name__})"
+    if not isinstance(items, list):
+        return {}, "not a JSON list"
+    pool: dict[str, ProxyEntry] = {}
+    skipped = 0
+    for item in items:
+        try:
+            url = urlsplit(item)
+            if url.scheme not in ("socks5", "socks5h") or not url.hostname or not url.port:
+                raise ValueError
+            entry = ProxyEntry(url.hostname, url.port, *(unquote(x) if x else None for x in (url.username, url.password)))
+        except (ValueError, TypeError, AttributeError):
+            skipped += 1
+            continue
+        if entry.key in pool:
+            skipped += 1
+        else:
+            pool[entry.key] = entry
+    problem = f"{skipped} invalid or repeated entries ignored" if skipped else ""
+    return pool, problem if pool else problem or "empty list"
+
+
+async def check_proxy(entry: ProxyEntry) -> bool:
+    """Can Telegram be reached through this proxy?"""
+    try:
+        (await entry.connect(*PROXY_CHECK_TARGET)).close()
+        return True
+    except Exception as error:
+        log.info("proxy port %s check failed (%s)", entry.port, type(error).__name__)
+        return False
+
+
+async def _ask_exit_ip(entry: ProxyEntry, host: str, path: str) -> str:
+    writer = None
+    try:
+        async with asyncio.timeout(PROXY_CHECK_TIMEOUT):
+            sock = await entry.connect(host, 443)
+            reader, writer = await asyncio.open_connection(sock=sock, ssl=True, server_hostname=host)
+            writer.write(f"GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+            await writer.drain()
+            answer = b""
+            while len(answer) < 16384 and (part := await reader.read(4096)):  # the body may come separately
+                answer += part
+        return str(ipaddress.IPv4Address(answer.rpartition(b"\r\n\r\n")[2].decode().strip()))
+    finally:
+        if writer is not None:
+            writer.close()
+
+
+async def proxy_exit_ip(entry: ProxyEntry) -> str:
+    """The address the outside world sees, or an empty string."""
+    for host, path in PROXY_IP_SERVICES:
+        try:
+            return await _ask_exit_ip(entry, host, path)
+        except Exception as error:
+            log.info("exit IP of proxy port %s unknown to %s (%s)", entry.port, host, type(error).__name__)
+    return ""
+
+
 class LoginError(Exception):
     """A login step failed in a way the admin should simply read."""
 
@@ -4846,6 +5504,9 @@ class LoginFlow:
     qr_wait: asyncio.Task | None = None
     qr_message_id: int | None = None
     qr_needs_password: bool = False
+    proxy: ProxyEntry | None = None  # reserved until the login ends
+    fingerprint: dict[str, str] | None = None  # device shown during this login
+    expiry: asyncio.Task | None = None  # Panel._expire_login
 
     @property
     def email_purpose(self) -> Any:
@@ -4866,10 +5527,162 @@ def mask_phone(phone: str | None) -> str:
     return f"+{digits[:4]}…{digits[-2:]}"
 
 
+PROXY_SOURCE_TICK = 60  # seconds between two looks at whether the subscription is due
+PROXY_SOURCE_RETRY = 900  # least seconds between two requests, also while the pool is small or requests fail
+PROXY_SOURCE_TIMEOUT = 20
+PROXY_SOURCE_MAX_BYTES = 4 << 20
+
+# Field of a config -> its names in a link or a JSON object, and its default.
+VLESS_FIELDS: dict[str, tuple[tuple[str, ...], str]] = {
+    "type": (("type", "network"), "tcp"), "security": (("security",), "none"),
+    "encryption": (("encryption",), "none"), "flow": (("flow",), ""), "sni": (("sni", "serverName"), ""),
+    "alpn": (("alpn",), ""), "fp": (("fp", "fingerprint"), ""), "pbk": (("pbk", "publicKey"), ""),
+    "sid": (("sid", "shortId"), ""), "spx": (("spx", "spiderX"), ""), "path": (("path",), ""),
+    "hostHeader": (("hostHeader",), ""), "serviceName": (("serviceName",), ""), "mode": (("mode",), ""),
+    "headerType": (("headerType",), ""),
+}
+
+
+def _vless_config(user: Any, host: Any, port: Any, params: dict[str, Any], location: Any) -> dict[str, Any]:
+    """A checked config; ValueError when the server cannot be used."""
+    host = host.strip("[]") if isinstance(host, str) else ""
+    if not re.fullmatch(r"[\w.:-]+", host) or isinstance(port, bool) or not 0 < int(port) < 65536:
+        raise ValueError
+    config: dict[str, Any] = {"uuid": str(uuid.UUID(user)), "host": host.lower(), "port": int(port)}
+    for name, (aliases, default) in VLESS_FIELDS.items():
+        value = next((params[a] for a in aliases if params.get(a) not in (None, "")), default)
+        config[name] = ",".join(map(str, value)) if isinstance(value, list) else str(value)
+    config["location"] = str(location or "").strip()
+    return config
+
+
+def _parse_vless(item: Any) -> dict[str, Any]:
+    """One entry of a subscription: a vless:// link, or an object with a link or with the fields themselves."""
+    if isinstance(item, dict):
+        label = next((item[k] for k in ("location", "label", "name", "remark", "remarks") if item.get(k)), "")
+        if item.get("url"):
+            config = _parse_vless(item["url"])
+            return config | {"location": config["location"] or str(label).strip()}
+        return _vless_config(item.get("uuid") or item.get("id"), item.get("host") or item.get("address"),
+                             item.get("port"), item, label)
+    url = urlsplit(item.strip())
+    if url.scheme != "vless":
+        raise ValueError
+    params: dict[str, Any] = {k: v[0] for k, v in parse_qs(url.query).items()}
+    params["hostHeader"] = params.get("host", "")  # in a link, "host" is the HTTP header
+    return _vless_config(unquote(url.username or ""), url.hostname, url.port, params, unquote(url.fragment))
+
+
+def vless_url(config: dict[str, Any]) -> str:
+    """The link of a config without its label: the same server gives the same link."""
+    host = f"[{config['host']}]" if ":" in config["host"] else config["host"]
+    query = urlencode({"host" if name == "hostHeader" else name: config[name] for name in VLESS_FIELDS if config[name]})
+    return f"vless://{config['uuid']}@{host}:{config['port']}?{query}"
+
+
+def config_digest(url: str) -> str:
+    """Names a config where its link, which holds a UUID, must not appear."""
+    return hashlib.sha256(url.encode()).hexdigest()
+
+
+def parse_subscription(text: str) -> list[dict[str, Any]]:
+    """The VLESS configs of a JSON list, of links on separate lines, or of such lines in base64.
+    Unusable entries are only counted in the log: they may hold secrets."""
+    try:
+        items = json.loads(text)
+    except (ValueError, RecursionError):
+        if "vless://" not in text:
+            try:
+                raw = "".join(text.split()).rstrip("=").replace("-", "+").replace("_", "/")
+                text = base64.b64decode(raw + "=" * (-len(raw) % 4), validate=True).decode("utf-8", "replace")
+            except ValueError:
+                return []
+        # Lines of other protocols are normal in a subscription.
+        items = [line for line in text.splitlines() if line.strip().startswith("vless://")]
+    if not isinstance(items, list):
+        return []
+    configs: dict[str, dict[str, Any]] = {}
+    skipped = 0
+    for item in items:
+        try:
+            config = _parse_vless(item)
+        except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+            skipped += 1
+        else:
+            configs.setdefault(vless_url(config), config)
+    if skipped:
+        log.info("proxy subscription: %s invalid entries ignored", skipped)
+    return list(configs.values())
+
+
+def fetch_subscription(url: str) -> list[dict[str, Any]]:
+    """The configs behind this address, or an empty list. It blocks, so call it in a thread.
+
+    The panel has a self-signed certificate, so only these requests skip the certificate check.
+    The address is a secret: errors are logged by type."""
+    url = url.partition("#")[0]
+    if not url.lower().startswith(("http://", "https://")):
+        return []
+    for address in (f"{url}{'&' if '?' in url else '?'}format=json", url):
+        try:
+            with urlopen(address, timeout=PROXY_SOURCE_TIMEOUT, context=ssl._create_unverified_context()) as response:
+                text = response.read(PROXY_SOURCE_MAX_BYTES).decode("utf-8", "replace")
+            configs = parse_subscription(text)
+        except Exception as error:
+            log.warning("proxy subscription request failed (%s)", type(error).__name__)
+            continue
+        if configs:
+            return configs
+    return []
+
+
+def fetch_jarvis_configs(path: str, limit: int = 60) -> list[str]:
+    """Second source, only when the subscription is empty: working vless links from Jarvis' db."""
+    if not Path(path).is_file():
+        return []
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
+            rows = conn.execute(
+                "SELECT config FROM vpn_configs WHERE protocol='vless' AND config IS NOT NULL "
+                "AND COALESCE(is_working,1)!=0 ORDER BY COALESCE(speed_mbps,0) DESC, last_working DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [str(row[0]) for row in rows if row[0]]
+    except Exception as error:
+        log.warning("jarvis configs unreadable (%s)", type(error).__name__)
+        return []
+
+
+def apply_proxy_outbound(port: int, vless_url: str, cfg: "Config") -> bool:
+    """Ask the proxy host to put this config on its port. Blocks; call it in a thread."""
+    if not Path(cfg.proxy_apply_key).is_file():
+        log.warning("proxy apply key is missing")
+        return False
+    command = [
+        "ssh", "-p", str(cfg.proxy_apply_port), "-i", cfg.proxy_apply_key,
+        "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10", cfg.proxy_apply_host,
+    ]
+    try:
+        result = subprocess.run(
+            command, input=json.dumps({"port": port, "vless_url": vless_url}), text=True,
+            capture_output=True, timeout=45,
+        )
+    except Exception as error:
+        log.warning("proxy apply failed (%s)", type(error).__name__)
+        return False
+    if result.returncode:
+        log.warning("proxy apply rejected port %s (%s)", port, (result.stderr or "").strip()[:120])
+        return False
+    return True
+
+
 class Accounts:
     RECONNECT_DELAYS = (60, 300, 900, 1800)
+    START_GAP = (45, 90)  # seconds between two accounts when the bot starts
     API_RECONNECT_TIMEOUT = 35
-    WORKER_LABELS = {"telegram": "اتصال تلگرام", "posting": "ارسال", "pruning": "پاک‌سازی", "mute-review": "بررسی سکوت"}
+    WORKER_LABELS = {"telegram": "اتصال تلگرام", "posting": "ارسال", "pruning": "پاک‌سازی", "mute-review": "بررسی سکوت",
+                     "dialog-sync": "همگام‌سازی گروه‌ها"}
 
     def __init__(self, store: Store, cfg: Config, st: "Settings", client_factory: Any = None) -> None:
         self.store = store
@@ -4878,7 +5691,7 @@ class Accounts:
         self.posters: dict[int, Poster] = {}
         self._tasks: dict[int, asyncio.Task] = {}
         self._start_locks: dict[int, asyncio.Lock] = {}
-        self._starting: dict[int, asyncio.Task] = {}  # so stop() need not wait for a long dialog sync
+        self._starting: dict[int, asyncio.Task] = {}  # so stop() need not wait for a slow connection
         self._stop_tasks: dict[int, asyncio.Task] = {}
         self._stopping: dict[int, bool] = {}  # account id -> log out as part of stopping
         self._account_changes: dict[int, asyncio.Lock] = {}
@@ -4892,13 +5705,23 @@ class Accounts:
         self.own_ids: set[int] = set()  # user ids of our accounts: never a lead
         self.logins: dict[int, LoginFlow] = {}  # admin user id -> login in progress
         self.client_factory = client_factory
+        self.memory = MemoryGuard(cfg.memory_limit_mb)
+        self.ad_limiter = AdLimiter(cfg.global_ad_gap, cfg.global_ads_per_hour)
+        self._photo_changes: set[int] = set()
+        self._proxy_reserved: set[str] = set()  # being tried; not in the database yet
+        self._proxy_checks: dict[int, asyncio.Lock] = {}
+        self._pool_problem = ""
+        self._source_tried = self._source_done = float("-inf")  # monotonic: last request, last answer with configs
 
-    def _account_client(self, session: str, pair: tuple[int, str] | None = None):
+    def _account_client(self, session: str, pair: tuple[int, str] | None = None, proxy: ProxyEntry | None = None,
+                        fingerprint: dict[str, str] | None = None):
         if self.client_factory is not None:
             return self.client_factory(session)
+        fp = {key: value for key, value in (fingerprint or {}).items()
+              if key in ("device_model", "system_version", "app_version", "lang_code") and value}
         return TelegramClient(
-            session, *(pair if pair is not None else account_api(self.cfg, session)), entity_cache_limit=400,
-            sequential_updates=True, flood_sleep_threshold=0,
+            session, *(pair if pair is not None else account_api(self.cfg, session)), entity_cache_limit=80,
+            sequential_updates=True, flood_sleep_threshold=0, proxy=proxy.telethon() if proxy else None, **fp,
         )
 
     # -- pause ------------------------------------------------------------
@@ -4942,7 +5765,9 @@ class Accounts:
 
     async def start_all(self) -> None:
         await self.store.ensure_first_account(self.cfg.session)
-        for row in await self.store.accounts():
+        for number, row in enumerate(await self.store.accounts()):
+            if number:
+                await asyncio.sleep(random.uniform(*self.START_GAP))
             account_id = row["id"]
             if await self.start(row):
                 continue
@@ -4959,8 +5784,11 @@ class Accounts:
                 self._tasks.pop(account_id, None)
 
     async def start(self, row: sqlite3.Row, client: Any = None, quiet: bool = False, *,
-                    api_change: bool = False, pair: tuple[int, str] | None = None) -> bool:
-        """Connect one account and start its loops."""
+                    api_change: bool = False, pair: tuple[int, str] | None = None,
+                    proxy: ProxyEntry | None | bool = False) -> bool:
+        """Connect one account and start its loops.
+
+        proxy: the one to use (or that client uses), None for a direct connection; False = as saved."""
         account_id, label = row["id"], row["label"] or account_label(row["id"])
         if self._shutting_down or account_id in self._stopping or (account_id in self._api_changes and not api_change):
             return False
@@ -4979,8 +5807,22 @@ class Accounts:
             poster = None
             started = False
             try:
-                client = client or self._account_client(row["session"], pair)
+                if proxy is False:
+                    proxy = await self._saved_proxy(account_id) if client is None else None
+                    if self._shutting_down or account_id in self._stopping:  # choosing a proxy takes a while
+                        return False
+                fingerprint = await self.store.ensure_fingerprint(account_id) if client is None else None
+                client = client or self._account_client(row["session"], pair, proxy, fingerprint)
                 poster = Poster(client, self.store, self.cfg, self.st, account_id=account_id, label=label)
+                schedule = await self.store.ensure_account_schedule(account_id)
+                poster.quiet_shift_min = schedule["quiet_shift_min"]
+                poster.start_shift_sec = schedule["start_shift_sec"]
+                if poster.start_shift_sec and not poster._next_post_at:
+                    poster._next_post_at = time.monotonic() + poster.start_shift_sec
+                poster.proxy_key = proxy.key if proxy else ""
+                poster.proxy_block = await self._proxy_block(poster)
+                poster.memory = self.memory
+                poster.ad_limiter = self.ad_limiter
                 poster.api_sensitive = api_change or _api_file(row["session"]).exists()
                 self.posters[account_id] = poster
                 if api_change:
@@ -5068,17 +5910,9 @@ class Accounts:
         await poster.refresh()
         client.add_event_handler(poster.on_raw, events.Raw(types=[
             tl_types.UpdateNewChannelMessage, tl_types.UpdateNewMessage,
-            tl_types.UpdateEditChannelMessage,
             tl_types.UpdateShortMessage, tl_types.UpdateShortChatMessage,
             tl_types.UpdateChannel, tl_types.UpdateChannelParticipant,
         ]))
-        try:
-            await poster.sync_dialogs()
-        except Exception:
-            if poster.api_sensitive:
-                log.warning("dialog sync failed for account %s", account_id)
-            else:
-                log.exception("dialog sync failed for account %s", account_id)
         if account_id in self._stopping or self._shutting_down:
             return False
         poster.online = True
@@ -5172,6 +6006,7 @@ class Accounts:
             asyncio.create_task(poster.posting_loop(), name="posting"),
             asyncio.create_task(poster.prune_loop(), name="pruning"),
             asyncio.create_task(poster.mute_review_loop(), name="mute-review"),
+            asyncio.create_task(poster.dialog_sync_loop(), name="dialog-sync"),
         )
         reason = "اتصال قطع شد"
         try:
@@ -5377,13 +6212,13 @@ class Accounts:
                     self._api_changes.discard(account_id)
             return "saved" if committed else "restored" if restored else "offline"
 
-    async def _restore_account_api(self, row: sqlite3.Row) -> bool:
+    async def _restore_account_api(self, row: sqlite3.Row, proxy: ProxyEntry | None | bool = False) -> bool:
         # An interrupted or rejected trial never modifies the previous file.
         # Close and drain the trial client before reopening the same session.
         account_id = row["id"]
         try:
             await self.stop(account_id)
-            if await self.start(row, quiet=True, api_change=True):
+            if await self.start(row, quiet=True, api_change=True, proxy=proxy):
                 return True
         except Exception as error:
             log.warning("API recovery failed for account %s (%s)", account_id, type(error).__name__)
@@ -5391,6 +6226,459 @@ class Accounts:
             await self.store.update_account(account_id, status="error",
                                             status_note="اتصال با تنظیمات قبلی برقرار نشد.")
         return False
+
+    # -- proxies: one per account, only for its Telegram connection ----------
+
+    SEND_WAIT = 60  # seconds a proxy change waits for a message on its way
+
+    def proxy_pool(self) -> dict[str, ProxyEntry]:
+        pool, problem = load_proxy_pool(self.cfg.proxy_pool_file)
+        if problem != self._pool_problem:
+            self._pool_problem = problem
+            if problem:
+                log.warning("proxy pool %s: %s%s", self.cfg.proxy_pool_file, problem,
+                            "" if pool else "; accounts without a proxy do not advertise")
+        return pool
+
+    async def _free_proxies(self) -> list[ProxyEntry]:
+        used = {row["proxy_url"] for row in (await self.store.account_proxies()).values()} | self._proxy_reserved
+        used |= (await self.store.proxy_bans()).keys()
+        return [entry for key, entry in self.proxy_pool().items() if key not in used]
+
+    async def _reserve_proxy(self, skip: tuple[str, ...] = ()) -> ProxyEntry | None:
+        """A free proxy that works right now, reserved for the caller."""
+        tried: set[str] = set(skip)
+        while entry := next((e for e in await self._free_proxies() if e.key not in tried), None):
+            tried.add(entry.key)
+            self._proxy_reserved.add(entry.key)
+            works = False
+            try:
+                works = await check_proxy(entry)
+            finally:
+                if not works:
+                    self._proxy_reserved.discard(entry.key)
+            if works:
+                return entry
+        return None
+
+    def _unreserve(self, entry: ProxyEntry | None) -> None:
+        if entry is not None:
+            self._proxy_reserved.discard(entry.key)
+
+    async def _account_proxy(self, account_id: int) -> sqlite3.Row | None:
+        """The account's proxy; one that is no longer in the pool is given up."""
+        row, pool = await self.store.account_proxy(account_id), self.proxy_pool()
+        if row is not None and pool and row["proxy_url"] not in pool:
+            await self.store.drop_account_proxy(account_id)
+            return None
+        return row
+
+    async def _saved_proxy(self, account_id: int) -> ProxyEntry | None:
+        """What a new connection of this account goes through. An account without a proxy gets one here."""
+        if not self.cfg.proxy_enabled:
+            return None
+        row = await self._account_proxy(account_id)
+        if row is None:
+            entry = await self._reserve_proxy()
+            if entry is not None:
+                await self.store.assign_account_proxy(account_id, entry.key)
+                self._unreserve(entry)
+            return entry
+        if not row["enabled"] or (await self.store.proxy_info(account_id))["direct"]:
+            return None
+        return self.proxy_pool().get(row["proxy_url"])
+
+    async def _proxy_block(self, poster: Poster) -> str:
+        """Why the proxy rules stop ads of this account; empty when they do not."""
+        if not self.cfg.proxy_enabled:
+            return ""
+        row = await self.store.account_proxy(poster.account_id)
+        if row is None:
+            return PROXY_POOL_EMPTY if not self.proxy_pool() else "این اکانت هنوز پروکسی ندارد؛ تبلیغ بعد از تخصیص پروکسی شروع می‌شود."
+        info = await self.store.proxy_info(poster.account_id)
+        if info["direct"]:
+            started = info.get("direct_since") or info.get("failing_since") or 0
+            if not started or time.time() - started >= self.cfg.proxy_direct_max:
+                return "اتصال مستقیم موقت تمام شد؛ تبلیغ تا برگشت پروکسی متوقف است."
+            return ""
+        if not row["enabled"]:
+            return "پروکسی این اکانت خاموش است و تبلیغ نمی‌فرستد."
+        if row["state"] != "ok":
+            return "پروکسی این اکانت قطع است؛ تبلیغ تا وصل شدن دوباره‌اش متوقف است."
+        if poster.proxy_key != row["proxy_url"]:
+            return "این اکانت هنوز از پروکسی خودش وصل نشده؛ تبلیغ متوقف است."
+        return ""
+
+    async def refresh_proxy_blocks(self) -> None:
+        for poster in list(self.posters.values()):
+            poster.proxy_block = await self._proxy_block(poster)
+
+    async def change_account_proxy(self, account_id: int, action: str, *, tried: list[str] | None = None) -> str:
+        """Move an account to another connection and keep it only after get_me confirms the account.
+
+        new: another proxy, on / off: panel switch, direct / back: decided by the health check.
+        tried: keys that "new" must not choose; the chosen one is appended.
+        Returns saved, restored, offline, busy, none_free or unavailable."""
+        if not self.cfg.proxy_enabled:
+            return "unavailable"
+        async with self._account_changes.setdefault(account_id, asyncio.Lock()):
+            row = await self.store.account(account_id)
+            if (self._shutting_down or not row or row["removed_at"] or not row["user_id"]
+                    or row["status"] == "needs_login" or not _session_file(row["session"]).is_file()):
+                return "unavailable"
+            saved = await self._account_proxy(account_id)
+            if action != "new" and saved is None:
+                return "unavailable"
+            if action in ("direct", "back") and not saved["enabled"]:
+                return "unavailable"  # changed from the panel meanwhile
+            entry = None
+            if action == "new":
+                entry = await self._reserve_proxy(tuple(tried or ()))
+                if entry is None:
+                    return "none_free"
+                if tried is not None:
+                    tried.append(entry.key)
+            elif action in ("on", "back"):
+                entry = self.proxy_pool().get(saved["proxy_url"])
+                if entry is None:
+                    return "unavailable"
+            try:
+                poster = self.posters.get(account_id)
+                if poster is None:
+                    return await self._switch_proxy(row, action, entry)
+                # Never replace the connection under a message: new ones are refused, the last one may finish.
+                poster.switching = True
+                try:
+                    async with asyncio.timeout(self.SEND_WAIT):
+                        await poster.wait_idle()
+                        await poster._ad_send_lock.acquire()
+                    try:
+                        return await self._switch_proxy(row, action, entry)
+                    finally:
+                        poster._ad_send_lock.release()
+                except TimeoutError:
+                    return "busy"
+                finally:
+                    # a replaced poster must not send any more
+                    poster.switching = self.posters.get(account_id) is not poster
+            finally:
+                if action == "new":
+                    self._unreserve(entry)
+                await self.refresh_proxy_blocks()
+
+    async def _switch_proxy(self, row: sqlite3.Row, action: str, entry: ProxyEntry | None) -> str:
+        account_id = row["id"]
+        self._api_changes.add(account_id)
+        committed = restored = False
+        had_proxy = await self.store.account_proxy(account_id) is not None
+        try:
+            await self.stop(account_id)
+            connected = await self.start(row, quiet=True, api_change=True, proxy=entry)
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            if connected and not self._shutting_down:
+                await self._save_proxy_change(account_id, action, entry)
+                committed = True
+        except Exception as error:
+            log.warning("proxy change failed for account %s (%s)", account_id, type(error).__name__)
+        finally:
+            try:
+                if not committed and not self._shutting_down:
+                    restored = await self._await_cleanup(asyncio.create_task(
+                        self._restore_account_api(row, None if action == "new" and not had_proxy else False)))
+            finally:
+                self._api_changes.discard(account_id)
+                if not committed and not restored and not self._shutting_down and account_id not in self._tasks:
+                    # Neither way works now: keep trying, as after any lost connection.
+                    self._tasks[account_id] = asyncio.create_task(self._retry_start(account_id, row["label"]))
+        return "saved" if committed else "restored" if restored else "offline"
+
+    async def _save_proxy_change(self, account_id: int, action: str, entry: ProxyEntry | None) -> None:
+        if action == "new":
+            await self.store.drop_account_proxy(account_id)
+            await self.store.assign_account_proxy(account_id, entry.key)
+        elif action == "direct":
+            await self.store.set_proxy_info(account_id, direct=True)
+        else:
+            on = action != "off"
+            await self.store.update_account_proxy(
+                account_id, enabled=int(on), state="ok" if on else "off", fail_count=0, ok_count=0)
+            await self.store.set_proxy_info(account_id, direct=False, failing_since=0)
+
+    async def _ip_used_elsewhere(self, account_id: int, ip: str) -> bool:
+        """Another account already exits through this address."""
+        if not ip:
+            return False
+        for other, info in (await self.store.proxy_infos()).items():
+            if other != account_id and info.get("ip") == ip:
+                return True
+        return False
+
+    async def check_account_proxy(self, account_id: int, *, manual: bool = False) -> bool | None:
+        """Test the account's proxy and act on the result; None when there is nothing to test.
+
+        manual: only report, and save the exit IP and the time of the check."""
+        async with self._proxy_checks.setdefault(account_id, asyncio.Lock()):
+            row = await self.store.account_proxy(account_id)
+            if not self.cfg.proxy_enabled or row is None or not row["enabled"]:
+                return None
+            entry = self.proxy_pool().get(row["proxy_url"])
+            if entry is None:
+                return None  # a missing or broken pool file says nothing about the proxy
+            works = await check_proxy(entry)
+            ip = await proxy_exit_ip(entry) if works else ""  # an unknown address is no failure
+            shared = await self._ip_used_elsewhere(account_id, ip)
+            if ip and (await self.store.proxy_info(account_id)).get("blocked_ip") == ip:
+                shared = True  # the same address this account already rejected
+            works = works and not shared
+            now = await self.store.account_proxy(account_id)
+            if now is None or not now["enabled"] or now["proxy_url"] != row["proxy_url"]:
+                return works  # the panel changed it during the test
+            if ip and not shared:
+                await self.store.set_proxy_info(account_id, ip=ip)
+            elif shared and (await self.store.proxy_info(account_id))["ip"] == ip:
+                await self.store.set_proxy_info(account_id, ip="")  # one owner is enough
+            if manual:
+                await self.store.update_account_proxy(account_id, **{"last_ok" if works else "last_fail": utcnow()})
+            else:
+                await (self._proxy_worked if works else self._proxy_failed)(now)
+            await self.refresh_proxy_blocks()
+            return works
+
+    async def _proxy_label(self, account_id: int) -> str:
+        account = await self.store.account(account_id)
+        return account["label"] or account_label(account_id)
+
+    async def _proxy_worked(self, row: sqlite3.Row) -> None:
+        account_id, count = row["account_id"], row["ok_count"] + 1
+        await self.store.update_account_proxy(account_id, ok_count=count, fail_count=0, last_ok=utcnow())
+        await self.store.set_proxy_info(account_id, failing_since=0)
+        if row["state"] == "ok":
+            poster = self.posters.get(account_id)
+            if poster is not None and poster.online and poster.proxy_key != row["proxy_url"]:
+                # connected while the pool file was missing
+                await self.change_account_proxy(account_id, "back")
+            return
+        if count < self.cfg.proxy_recover_threshold:
+            return
+        if (await self.store.proxy_info(account_id))["direct"]:
+            await self.store.unban_proxy(row["proxy_url"])
+            if await self.change_account_proxy(account_id, "back") != "saved":
+                return  # the next check tries again
+            await self.store.set_proxy_info(account_id, direct_since=0)
+        else:
+            await self.store.update_account_proxy(account_id, state="ok")
+        await self._say(f"🟢 {await self._proxy_label(account_id)}: پروکسی دوباره وصل شد و تبلیغ ادامه پیدا می‌کند.")
+
+    def _proxy_ban_end(self) -> float:
+        return time.time() + self.cfg.proxy_ban_hours * 3600
+
+    async def _replace_port_from_source(self, account_id: int, row: sqlite3.Row, old_ip: str) -> bool:
+        """Put a fresh subscription config on the account's own port and restart xray there."""
+        try:
+            port = urlsplit(row["proxy_url"]).port
+        except ValueError:
+            return False
+        entry = self.proxy_pool().get(row["proxy_url"])
+        if not port or entry is None:
+            return False
+        configs = await self.store.live_proxy_configs()
+        used = await self.store.port_config_urls() | await self.store.proxy_config_bans()
+        tried = 0
+        for config in configs:
+            url = config["url"]
+            if config_digest(url) in used:
+                continue
+            tried += 1
+            if tried > 3:
+                break
+            if not await asyncio.to_thread(apply_proxy_outbound, port, url, self.cfg):
+                return False
+            await self.store.record_port_config(port, url)
+            reachable = await check_proxy(entry)
+            new_ip = await proxy_exit_ip(entry) if reachable else ""
+            blocked = (await self.store.proxy_info(account_id)).get("blocked_ip") or ""
+            if reachable and (not new_ip or (new_ip != old_ip and new_ip != blocked
+                                             and not await self._ip_used_elsewhere(account_id, new_ip))):
+                await self.store.unban_proxy(row["proxy_url"])
+                await self.store.update_account_proxy(account_id, state="ok", fail_count=0, ok_count=0, last_ok=utcnow())
+                await self.store.set_proxy_info(account_id, ip=new_ip, direct=False, direct_since=0, failing_since=0,
+                                                blocked_ip="")
+                await self.store.log_proxy_switch(account_id, row["proxy_url"], row["proxy_url"], "source-refill")
+                shown = new_ip or "نامعلوم"
+                await self._say(f"🟠 {await self._proxy_label(account_id)}: کانفیگ خراب کنار گذاشته شد و پورت "
+                                f"{fa(port)} با کانفیگ تازه و IP خروجی {shown} جایگزین شد.")
+                return True
+            # The next refill must reach the configs behind this one.
+            await self.store.ban_proxy_config(url, self._proxy_ban_end())
+        return False
+
+    async def _failover_to_next_proxy(self, account_id: int, old_url: str, old_ip: str) -> bool:
+        """Give the account the next free working proxy and keep it only when the exit IP changed."""
+        tried: list[str] = []
+        blocked = (await self.store.proxy_info(account_id)).get("blocked_ip") or ""
+        for _ in range(3):
+            result = await self.change_account_proxy(account_id, "new", tried=tried)
+            if result in ("restored", "offline") and not self._shutting_down:
+                account = await self.store.account(account_id)
+                if account is None or account["status"] == "needs_login":
+                    return False  # the session is the problem, not the proxy
+                if tried:
+                    await self.store.ban_proxy(tried[-1], self._proxy_ban_end())
+                continue
+            if result != "saved":
+                return False
+            row = await self.store.account_proxy(account_id)
+            entry = self.proxy_pool().get(row["proxy_url"]) if row is not None else None
+            new_ip = await proxy_exit_ip(entry) if entry is not None else ""
+            changed = (bool(new_ip) and new_ip != old_ip and new_ip != blocked
+                       and not await self._ip_used_elsewhere(account_id, new_ip))
+            if changed or entry is None or not new_ip:
+                if not changed:  # reachable, but none of the IP services answered: keep it
+                    new_ip = ""
+                    blocked_now = blocked
+                else:
+                    blocked_now = ""
+                await self.store.set_proxy_info(account_id, ip=new_ip, direct=False, direct_since=0, failing_since=0,
+                                                blocked_ip=blocked_now)
+                await self.store.update_account_proxy(account_id, state="ok")
+                await self.store.log_proxy_switch(account_id, old_url, row["proxy_url"], "failover")
+                await self._say(f"🟠 {await self._proxy_label(account_id)}: پروکسی خراب کنار گذاشته شد و اکانت "
+                                f"به پروکسی بعدی با IP خروجی {new_ip or 'نامعلوم'} رفت.")
+                return True
+            if row is not None and new_ip:
+                await self.store.ban_proxy(row["proxy_url"], self._proxy_ban_end())
+                blocked = new_ip
+                await self.store.set_proxy_info(account_id, blocked_ip=blocked)  # rejected: never come back to it
+                old_url, old_ip = row["proxy_url"], new_ip
+        return False
+
+    async def _go_direct(self, account_id: int, since: float) -> bool:
+        """Leave a proxy that was refused; since is when the direct connection began."""
+        if (await self.store.proxy_info(account_id))["direct"]:
+            return False
+        if await self.change_account_proxy(account_id, "direct") != "saved":
+            return False
+        await self.store.set_proxy_info(account_id, direct=True, direct_since=since)
+        return True
+
+    async def _leave_direct(self, account_id: int) -> None:
+        """Move an account from the temporary direct connection to a free proxy, if there is one."""
+        async with self._proxy_checks.setdefault(account_id, asyncio.Lock()):
+            row, info = await self.store.account_proxy(account_id), await self.store.proxy_info(account_id)
+            if row is None or not row["enabled"] or not info["direct"] or not await self._free_proxies():
+                return
+            if not await self._failover_to_next_proxy(account_id, row["proxy_url"], info["ip"]):
+                await self._go_direct(account_id, info["direct_since"])
+
+    async def _proxy_failed(self, row: sqlite3.Row) -> None:
+        account_id, count = row["account_id"], row["fail_count"] + 1
+        info = await self.store.proxy_info(account_id)
+        since = info["failing_since"] or time.time()
+        await self.store.update_account_proxy(account_id, fail_count=count, ok_count=0, last_fail=utcnow())
+        await self.store.set_proxy_info(account_id, failing_since=since)
+        if count < self.cfg.proxy_fail_threshold:
+            return
+        if count > self.cfg.proxy_fail_threshold and info["direct"]:
+            return  # already on the temporary direct connection
+        await self.store.update_account_proxy(account_id, state="degraded")
+        old_url, old_ip = row["proxy_url"], info.get("ip") or ""
+        if not info["direct"]:
+            await self.store.ban_proxy(old_url, self._proxy_ban_end())
+        switched = await self._replace_port_from_source(account_id, row, old_ip)
+        if not switched:
+            switched = await self._failover_to_next_proxy(account_id, old_url, old_ip)
+        if not switched and await self.proxy_source_url():
+            await self.source_round()
+            # The first attempt may have moved the account, or the panel changed it.
+            row = await self.store.account_proxy(account_id)
+            if row is None or not row["enabled"]:
+                return
+            old_url = row["proxy_url"]
+            switched = await self._replace_port_from_source(account_id, row, old_ip)
+            if not switched:
+                switched = await self._failover_to_next_proxy(account_id, old_url, old_ip)
+        if not switched:
+            since = info["direct_since"] if info["direct"] else time.time()
+            if await self._go_direct(account_id, since) and not info["direct"]:
+                await self._say(f"🟠 {await self._proxy_label(account_id)}: پروکسی آزادی نماند و اکانت موقتاً مستقیم "
+                                "وصل شد؛ تبلیغ با نصف سقف و حداکثر یک ساعت ادامه دارد.")
+        await self.refresh_proxy_blocks()
+
+    async def proxy_round(self) -> None:
+        """Check every proxy, then give one to each account that has none (even a paused one)."""
+        for account in await self.store.accounts():
+            account_id = account["id"]
+            if account["status"] == "needs_login":
+                continue
+            try:
+                if await self._account_proxy(account_id) is not None:
+                    was_direct = (await self.store.proxy_info(account_id))["direct"]
+                    await self.check_account_proxy(account_id)
+                    if was_direct:  # otherwise the check itself has just tried the free proxies
+                        await self._leave_direct(account_id)
+                else:
+                    poster = self.posters.get(account_id)
+                    if poster is not None and poster.online:
+                        if await self._free_proxies():
+                            await self.change_account_proxy(account_id, "new")
+                    else:
+                        entry = await self._reserve_proxy()
+                        if entry is not None:
+                            await self.store.assign_account_proxy(account_id, entry.key)
+                            self._unreserve(entry)
+            except Exception as error:
+                log.error("proxy check of account %s failed (%s)", account_id, type(error).__name__)
+        await self.refresh_proxy_blocks()
+
+    async def proxy_loop(self) -> None:
+        while self.cfg.proxy_enabled:
+            try:
+                await self.proxy_round()
+            except Exception as error:
+                log.error("proxy round failed (%s)", type(error).__name__)
+            await asyncio.sleep(self.cfg.proxy_health_interval)
+
+    async def proxy_source_url(self) -> str:
+        """The subscription address from the panel, else from the environment."""
+        return ((await self.store.get("proxy_subscription_url")) or self.cfg.proxy_subscription_url or "").strip()
+
+    async def source_round(self) -> int:
+        """Read the subscription again when its time has come or few proxies are free.
+        Returns how many configs were fetched (0 when skipped or empty)."""
+        url = await self.proxy_source_url()
+        if not url:
+            return 0
+        now = time.monotonic()
+        interval = self.cfg.proxy_source_interval
+        if now - self._source_tried < min(PROXY_SOURCE_RETRY, interval):
+            return 0
+        if now - self._source_done < interval and len(await self._free_proxies()) >= self.cfg.proxy_pool_min:
+            return 0
+        self._source_tried = now
+        configs = await asyncio.to_thread(fetch_subscription, url)
+        answered = bool(configs)
+        if not configs and self.cfg.proxy_jarvis_db and Path(self.cfg.proxy_jarvis_db).is_file():
+            raw = await asyncio.to_thread(fetch_jarvis_configs, self.cfg.proxy_jarvis_db)
+            configs = parse_subscription("\n".join(raw)) if raw else []
+        if not configs:  # a broken answer must not mark every config dead
+            log.warning("proxy subscription gave no configs; the saved ones stay")
+            return 0
+        added = await self.store.save_proxy_configs(configs, keep_others=not answered,
+                                                    source="sub" if answered else "jarvis")
+        if answered:
+            self._source_done = now
+        log.info("proxy %s: %s configs, %s new", "subscription" if answered else "second source", len(configs), added)
+        return len(configs)
+
+    async def source_loop(self) -> None:
+        while self.cfg.proxy_enabled:
+            try:
+                if await self.proxy_source_url():
+                    await self.source_round()
+            except Exception as error:
+                log.error("proxy subscription round failed (%s)", type(error).__name__)
+            await asyncio.sleep(PROXY_SOURCE_TICK)
 
     async def remove(self, account_id: int) -> int:
         """Log the account out of Telegram and stop managing its groups."""
@@ -5428,6 +6716,8 @@ class Accounts:
         released = await self.store.release_account_groups(account_id)
         await self.store.update_account(account_id, removed_at=utcnow(), status="removed", enabled=0)
         await self.renumber()
+        await self.store.drop_account_proxy(account_id)
+        await self.refresh_proxy_blocks()
         return released
 
     async def renumber(self) -> None:
@@ -5452,14 +6742,20 @@ class Accounts:
         for row in await self.store.accounts():
             if row["phone"] and re.sub(r"\D", "", row["phone"]) == digits:
                 raise LoginError(f"این شماره قبلاً به‌عنوان «{row['label']}» اضافه شده.")
+        fingerprint = new_fingerprint()
         session = self._new_session()
-        client = self._account_client(session)
+        proxy = await self._reserve_proxy() if self.cfg.proxy_enabled else None
         try:
-            await client.connect()
-        except (Exception, asyncio.CancelledError):
-            await self._discard(client, session)
+            client = self._account_client(session, proxy=proxy, fingerprint=fingerprint)
+            try:
+                await client.connect()
+            except (Exception, asyncio.CancelledError):
+                await self._discard(client, session)
+                raise
+        except BaseException:
+            self._unreserve(proxy)
             raise
-        flow = self.logins[admin_id] = LoginFlow(client, "+" + digits, session)
+        flow = self.logins[admin_id] = LoginFlow(client, "+" + digits, session, proxy=proxy, fingerprint=fingerprint)
         return flow
 
     async def login_start(self, admin_id: int, phone: str) -> Any:
@@ -5568,6 +6864,12 @@ class Accounts:
         if self.logins.get(admin_id) is not flow:
             raise asyncio.CancelledError
         self.logins.pop(admin_id)
+        try:
+            return await self._login_accept(flow, me, existing)
+        finally:
+            self._unreserve(flow.proxy)
+
+    async def _login_accept(self, flow: LoginFlow, me: Any, existing: list[sqlite3.Row]) -> int:
         if flow.qr_wait is not None and tg_utils.parse_phone(getattr(me, "phone", None)) != flow.phone.removeprefix("+"):
             await self._reject_new_session(flow)
             raise LoginError("QR با حساب دیگری اسکن شد. در گوشی وارد اکانت همان شماره شو و دوباره امتحان کن.")
@@ -5576,9 +6878,13 @@ class Accounts:
                 # a second session of an account we already run: drop it
                 await self._reject_new_session(flow)
                 raise LoginError(f"این اکانت قبلاً به‌عنوان «{row['label']}» اضافه شده.")
-        account_id = await self.store.add_account(flow.session, phone=flow.phone, user_id=me.id)
+        account_id = await self.store.add_account(flow.session, phone=flow.phone, user_id=me.id,
+                                                  **(flow.fingerprint or {}))
+        if flow.proxy is not None:
+            await self.store.assign_account_proxy(account_id, flow.proxy.key)
         row = await self.store.account(account_id)
-        await self.start(row, client=flow.client)
+        await self.start(row, client=flow.client, proxy=flow.proxy)
+        await self.refresh_proxy_blocks()
         return account_id
 
     async def _reject_new_session(self, flow: LoginFlow) -> None:
@@ -5594,6 +6900,7 @@ class Accounts:
         if flow is None or (expected is not None and flow is not expected):
             return
         self.logins.pop(admin_id)
+        self._unreserve(flow.proxy)
         if flow.qr_wait is None:
             await self._discard(flow.client, flow.session)
             return
@@ -5615,6 +6922,143 @@ class Accounts:
             _session_file(session).unlink(missing_ok=True)
         except Exception:
             pass
+
+    # -- profile photos ----------------------------------------------------
+
+    PHOTO_TIMEOUT = 120
+    PHOTO_ROUND = (300, 900)  # seconds between two rounds; each changes one photo at most
+
+    async def change_photo(self, account_id: int) -> tuple[bool, str]:
+        """Give the account another profile photo and plan the next one: (done, reason if not)."""
+        poster, account = self.posters.get(account_id), await self.store.account(account_id)
+        if account is None or poster is None or not poster.online:
+            return False, "این اکانت الان وصل نیست."
+        if account_id in self._photo_changes or poster.switching:
+            return False, "کار قبلی روی این اکانت هنوز تمام نشده."
+        if early := photo_too_early(account):
+            return False, f"تا ۴۸ ساعت بعد از افزودن اکانت، عکسش عوض نمی‌شود ({fa(math.ceil(early / 3600))} ساعت مانده)."
+        if poster.limited_until > time.monotonic():
+            return False, ACCOUNT_LIMITED
+        pool = photo_pool(account_id)
+        if not pool:
+            return False, "هنوز عکسی اضافه نشده."
+        gap = random.uniform(*PHOTO_GAP_HOURS) * 3600
+        photo = pick_photo(pool, await self.store.recent_photos(account_id))
+        if photo is None:
+            await self.store.plan_photo(account_id, time.time() + gap)
+            return False, "تنها عکس موجود قبلاً برای این اکانت استفاده شده؛ عکس دیگری اضافه کن."
+        self._photo_changes.add(account_id)
+        try:
+            with poster.sending():  # a proxy change waits for it
+                async with asyncio.timeout(self.PHOTO_TIMEOUT):
+                    file = await poster.client.upload_file(str(photo))
+                    await poster.client(functions.photos.UploadProfilePhotoRequest(file=file))
+        except Exception as error:
+            cause = type(error).__name__
+            log.warning("profile photo of account %s not changed (%s)", account_id, cause)
+            if isinstance(error, FloodWaitError):  # about photos only: sending goes on
+                await self.store.plan_photo(account_id, time.time() + error.seconds + gap)
+                return False, f"تلگرام برای تغییر عکس {fa(math.ceil(error.seconds / 60))} دقیقه محدودیت گذاشت."
+            if await poster._account_send_error(error):
+                await self.store.plan_photo(account_id, time.time() + gap)
+                return False, ACCOUNT_LIMITED
+            if isinstance(error, RPCError) and (error.code or 0) == 400:
+                # do not pick a file again that Telegram does not take
+                await self.store.record_photo(account_id, photo.name, False, time.time() + PHOTO_RETRY)
+                return False, f"تلگرام عکس {photo.name} را قبول نکرد ({cause})."
+            await self.store.plan_photo(account_id, time.time() + PHOTO_RETRY)
+            return False, f"عکس عوض نشد ({cause})."
+        finally:
+            self._photo_changes.discard(account_id)
+        await self.store.record_photo(account_id, photo.name, True, time.time() + gap)
+        return True, ""
+
+    async def photo_round(self) -> None:
+        """Plan missing dates and change the photo of the account that has waited longest."""
+        if self.memory.level != "ok" or self.st.in_quiet_hours():
+            return
+        now, due = time.time(), []
+        for account in await self.store.accounts():
+            account_id, at = account["id"], account["next_photo_at"]
+            if not photo_pool(account_id):
+                if at:  # start over once there are photos, or every account would change at once
+                    await self.store.plan_photo(account_id, 0)
+            elif not at:
+                await self.store.plan_photo(account_id, now + max(
+                    random.uniform(*PHOTO_GAP_HOURS) * 3600, photo_too_early(account)))
+            elif at <= now and (poster := self.posters.get(account_id)) is not None and poster.online \
+                    and not poster.advertise_guard() and not photo_too_early(account):
+                due.append((at, account_id))
+        if due:
+            await self.change_photo(min(due)[1])
+
+    async def photo_loop(self) -> None:
+        while True:
+            try:
+                await self.photo_round()
+            except Exception:
+                log.exception("photo loop error")
+            await asyncio.sleep(random.uniform(*self.PHOTO_ROUND))
+
+    # -- @SpamBot: does Telegram limit the account? --------------------------
+
+    SPAMBOT_ROUND = 600  # seconds between two rounds; each asks for one account at most
+    SPAMBOT_TIMEOUT = 60
+
+    async def spambot_info(self, account_id: int) -> dict[str, Any]:
+        """The last check: at, state (free, limited, unknown, error), until."""
+        return json.loads(await self.store.get(f"spambot:{account_id}") or "{}")
+
+    async def check_spambot(self, account_id: int) -> str:
+        """Ask @SpamBot about one account; a limited account stops sending."""
+        poster = self.posters[account_id]
+        state, until = "error", None
+        try:
+            with poster.sending():  # a proxy change waits for it
+                async with asyncio.timeout(self.SPAMBOT_TIMEOUT):
+                    async with poster.client.conversation(SPAMBOT, timeout=self.SPAMBOT_TIMEOUT) as chat:
+                        await chat.send_message("/start")
+                        answer = await chat.get_response()
+            state, until = read_spambot(answer.raw_text or "")
+        except Exception as error:
+            log.warning("SpamBot check of account %s failed (%s)", account_id, type(error).__name__)
+            await poster._account_send_error(error)
+        before = (await self.spambot_info(account_id)).get("state")
+        await self.store.set(f"spambot:{account_id}", json.dumps({"at": time.time(), "state": state, "until": until}))
+        if state == "limited":
+            seconds = max(60.0, until - time.time()) if until else Poster.LIMIT_PAUSE
+            log.warning("SpamBot: account %s is limited", account_id)
+            poster.limited_until = max(poster.limited_until, time.monotonic() + seconds)
+            await self.store.hold_account_sends(account_id, time.time() + seconds)
+            if before != "limited":
+                await poster._event("peerflood")
+                await poster._say("⛔️ @SpamBot می‌گوید این اکانت محدود است. ارسالش تا پایان محدودیت متوقف شد.")
+        elif state == "free" and before == "limited":
+            await poster._say("✅ @SpamBot می‌گوید این اکانت دیگر محدود نیست.")
+        elif state == "unknown" and before != "unknown":
+            await poster._say("❔ جواب @SpamBot شناخته نشد. وضعیت این اکانت را خودت در @SpamBot ببین.")
+        return state
+
+    async def spambot_round(self) -> None:
+        """Check the account whose last check is the oldest, if it is due."""
+        if self.memory.level != "ok":
+            return
+        due = []
+        for account_id, poster in self.posters.items():
+            if poster.online and poster.enabled and not poster.switching:
+                at = (await self.spambot_info(account_id)).get("at", 0)
+                if at + SPAMBOT_EVERY <= time.time():
+                    due.append((at, account_id))
+        if due:
+            await self.check_spambot(min(due)[1])
+
+    async def spambot_loop(self) -> None:
+        while True:
+            try:
+                await self.spambot_round()
+            except Exception:
+                log.exception("SpamBot loop error")
+            await asyncio.sleep(self.SPAMBOT_ROUND)
 
     # -- joining: one queue, spread over the accounts -----------------------
 
@@ -5644,7 +7088,7 @@ class Accounts:
         best: tuple[int, int, float] | None = None
         choice = None
         for p in candidates:
-            if p.full or p.join_blocked_until > now or p.limited_until > now:
+            if p.full or p.resting() or p.join_blocked_until > now or p.limited_until > now:
                 continue
             o = overview.get(p.account_id, {})
             if o.get("joins", 0) >= joins_allowed(p.speed, per_day) or o.get("groups", 0) >= self.cfg.max_groups:
@@ -5658,6 +7102,9 @@ class Accounts:
     async def join_loop(self) -> None:
         while True:
             try:
+                if self.memory.level != "ok":
+                    await asyncio.sleep(60)
+                    continue
                 sources = await self.store.channel_sources("pending", kind=None)
                 job = await self.store.next_join()
                 if not sources and job is None:
@@ -5683,6 +7130,8 @@ class Accounts:
                 else:
                     await poster._do_join(job)
                 await asyncio.sleep(self._join_delay())
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 log.exception("join loop error")
                 await asyncio.sleep(300)
@@ -5823,71 +7272,123 @@ class Accounts:
 
     @staticmethod
     async def _resolve_sender(client: Any, lead: Any) -> Any:
-        sender_id = lead["sender_id"]
+        """The input peer of the person behind a lead, or LookupError."""
+        sender_id, username = lead["sender_id"], lead["sender_username"]
         if not sender_id or sender_id <= 0:
             raise LookupError("sender is not a private user")
-        for key in (sender_id, lead["sender_username"]):
-            if not key:
-                continue
+
+        async def from_message() -> Any:
+            # The group message can provide the access hash for the same user.
+            msg = await client.get_messages(lead["group_id"], ids=lead["msg_id"])
+            return await msg.get_input_sender() if msg is not None else None
+
+        async def from_username() -> Any:
+            # Ask Telegram again: the session may remember an old owner of the username.
+            found = await client(functions.contacts.ResolveUsernameRequest(username))
+            user = next((u for u in found.users if u.id == sender_id), None)
+            return tg_utils.get_input_peer(user) if user is not None else None
+
+        attempts = [lambda: client.get_input_entity(sender_id)]
+        if username:
+            attempts.append(lambda: client.get_input_entity(username))
+        if lead["group_id"]:
+            attempts.append(from_message)
+        if username:
+            attempts.append(from_username)
+        for attempt in attempts:
             try:
-                peer = await client.get_input_entity(key)
-                if tg_utils.get_peer_id(peer) == sender_id:
+                peer = await attempt()
+                if peer is not None and tg_utils.get_peer_id(peer) == sender_id:
                     return peer
-            except (FloodWaitError, PeerFloodError, UserBannedInChannelError):
-                raise
+            except (FloodWaitError, PeerFloodError, UserBannedInChannelError, OSError, asyncio.TimeoutError):
+                raise  # a limit or a lost connection does not mean the user is unknown
             except Exception as exc:
                 if getattr(exc, "message", "") == "FROZEN_METHOD_INVALID":
                     raise
-        # The group message can provide the access hash for the same user.
-        msg = await client.get_messages(lead["group_id"], ids=lead["msg_id"])
-        if msg is not None and getattr(msg, "sender_id", None) == sender_id:
-            peer = await msg.get_input_sender()
-            if peer is not None and tg_utils.get_peer_id(peer) == sender_id:
-                return peer
         raise LookupError("sender not found")
 
-    async def send_reply(self, lead: Any, text: str, mode: str, *, plain: bool = False,
-                         delivery_ids: list[int] | None = None) -> str | None:
-        """Send text to a lead: mode 'g' = reply in the group, 'p' = private
-        message. Returns None on success, otherwise a reason the team can read."""
-        if mode != "p" and AD_LINK_RE.search(text):
-            return "جواب گروه باید بدون لینک و @آیدی باشه."
-        poster = self.poster(lead["account_id"])
-        if poster is None or not poster.online:
-            return "اکانتی که این پیام را دیده الان وصل نیست."
-        if error := poster.reply_send_guard():
-            return error
-        client = poster.client
+    async def _try_reply(self, poster: Poster, lead: Any, text: str, mode: str, *,
+                         plain: bool) -> tuple[Any, str, bool]:
+        """One attempt at one destination: the sent message or None, the reason
+        it failed, and whether that destination is definitely closed."""
+        client, gid = poster.client, lead["group_id"]
         format_args = {"parse_mode": None} if plain or mode != "p" else {}
         try:
             if mode == "p":
-                requested = PRIVATE_REPLY_REQUEST_RE.fullmatch(normalize_lead_text(lead["body"] or ""))
-                if not requested and not await self.store.has_incoming_dm(poster.account_id, lead["sender_id"]):
-                    return PRIVATE_REPLY_PERMISSION_REQUIRED
+                if error := poster.reply_guard():
+                    return None, error, False
                 peer = await self._resolve_sender(client, lead)
-                if error := poster.reply_send_guard():
-                    return error
-                sent = await client.send_message(peer, text, link_preview=False, **format_args)
+                if error := poster.reply_guard():
+                    return None, error, False
+                with poster.sending():
+                    await poster._simulate_typing(peer, text)
+                    if error := poster.reply_guard(under_way=True):
+                        return None, error, False
+                    sent = await client.send_message(peer, text, link_preview=False, **format_args)
                 # if they answer, the conversation shows up in the DM bridge
                 await self.store.touch_dm(lead["sender_id"], lead["sender_username"], lead["sender_name"])
                 await self.store.bump_stat("dm_out")
             else:
-                if error := (await poster.group_send_guard(lead["group_id"]) or poster.reply_send_guard()):
-                    return error
-                sent = await client.send_message(
-                    lead["group_id"], text, reply_to=lead["msg_id"], link_preview=False, **format_args,
-                )
-            if delivery_ids is not None:
-                delivery_ids.append(sent.id)
-            await self.store.bump_stat("lead_replies")
-            return None
+                if error := await poster.group_send_guard(gid):
+                    return None, error, await self._group_mute_confirmed(poster.account_id, gid)
+                with poster.sending():
+                    await poster._simulate_typing(gid, text)
+                    if error := poster.reply_guard(under_way=True):
+                        return None, error, False
+                    sent = await client.send_message(gid, text, reply_to=lead["msg_id"], link_preview=False, **format_args)
+            return sent, "", False
         except Exception as e:  # noqa: BLE001
             log.warning("lead reply failed: %s", type(e).__name__, exc_info=True)
             if await poster._account_send_error(e):
-                return poster.account_send_guard() or reply_error_text(e)
-            if mode != "p" and (error := await poster.group_send_error(lead["group_id"], e)):
+                return None, poster.reply_guard() or reply_error_text(e), False
+            if mode == "p":
+                return None, reply_error_text(e), type(e).__name__ in PRIVATE_CLOSED
+            error = await poster.group_send_error(gid, e) or reply_error_text(e)
+            return None, error, type(e).__name__ in GROUP_CLOSED
+
+    async def _group_mute_confirmed(self, account_id: int, chat_id: int) -> bool:
+        """Telegram already refused this account here, so there is no need to ask again."""
+        group = await self.store.group(chat_id)
+        if group is None or group["account_id"] != account_id:
+            return False
+        if group["left_at"]:
+            return (group["left_reason"] or "").startswith(MUTE_EXIT_REASON)
+        return bool(group["confirmed_mute_until"] and group["confirmed_mute_until"] > utcnow())
+
+    async def send_reply(self, lead: Any, text: str, mode: str, *, plain: bool = False,
+                         delivery_ids: list[int] | None = None, used_mode: list[str] | None = None) -> str | None:
+        """Send text to a lead: mode 'g' = reply in the group, 'p' = private
+        message. If Telegram definitely refuses that destination, the other one
+        is tried once. Returns None on success, otherwise a reason the team can
+        read. used_mode receives the destination that was really used."""
+        mode = "p" if mode == "p" else "g"
+        linked = bool(AD_LINK_RE.search(text))
+        if mode == "g" and linked:
+            return "جواب گروه باید بدون لینک و @آیدی باشه."
+        poster = self.poster(lead["account_id"])
+        if poster is None or not poster.online:
+            return "اکانتی که این پیام را دیده الان وصل نیست."
+        if error := poster.reply_guard():
+            return error
+        sent, error, closed = await self._try_reply(poster, lead, text, mode, plain=plain)
+        if sent is None:
+            if not closed:
                 return error
-            return reply_error_text(e)
+            mode = "g" if mode == "p" else "p"
+            if mode == "g":
+                if error := await poster.group_send_guard(lead["group_id"]):
+                    return error
+                if linked:
+                    return "پیوی این کاربر بسته است و جواب گروه باید بدون لینک و @آیدی باشه."
+            sent, error, closed = await self._try_reply(poster, lead, text, mode, plain=plain)
+            if sent is None:
+                return poster.reply_guard() or (PRIVATE_REPLY_PERMISSION_REQUIRED if closed else error)
+        if delivery_ids is not None:
+            delivery_ids.append(sent.id)
+        if used_mode is not None:
+            used_mode.append(mode)
+        await self.store.bump_stat("lead_replies")
+        return None
 
     async def send_cooperation_reply(self, row: Any, text: str) -> str | None:
         chat_id, account_id = row["peer_id"], row["account_id"]
@@ -5896,7 +7397,7 @@ class Accounts:
         poster = self.poster(account_id)
         if poster is None or not poster.online:
             return "اکانت این گروه به تلگرام وصل نیست."
-        if error := poster.reply_send_guard():
+        if error := poster.reply_guard():
             return error
         if not await self.store.active_channel_source(chat_id, account_id, kind="cooperation"):
             return "پایش این گروه متوقف شده."
@@ -5910,18 +7411,19 @@ class Accounts:
                 return "پیام یا تاپیک اصلی در دسترس نیست."
             if not await self.store.active_channel_source(chat_id, account_id, kind="cooperation"):
                 return "پایش این گروه متوقف شده."
-            if error := (await poster.group_send_guard(chat_id, cooperation=True) or poster.reply_send_guard()):
+            if error := (await poster.group_send_guard(chat_id, cooperation=True) or poster.reply_guard()):
                 return error
             topic_id = row["topic_id"]
             top = topic_id if topic_id not in (None, 1, original.id) else None
             reply_to = tl_types.InputReplyToMessage(reply_to_msg_id=original.id, top_msg_id=top)
-            await client(functions.messages.SendMessageRequest(peer=peer, message=text, reply_to=reply_to, no_webpage=True))
+            with poster.sending():
+                await client(functions.messages.SendMessageRequest(peer=peer, message=text, reply_to=reply_to, no_webpage=True))
             return None
         except (RPCError, ValueError) as e:
             if isinstance(e, RPCError) and (e.code or 0) >= 500:
                 raise
             if await poster._account_send_error(e):
-                return poster.account_send_guard() or reply_error_text(e)
+                return poster.reply_guard() or reply_error_text(e)
             if (getattr(e, "message", "") in ("TOPIC_CLOSED", "TOPIC_DELETED")
                     or type(e).__name__ in ("TopicClosedError", "TopicDeletedError")):
                 return "تاپیک اصلی بسته یا حذف شده."
@@ -6036,12 +7538,12 @@ class Message:
 
     __slots__ = ("bot", "message_id", "chat", "from_user", "text", "caption", "entities",
                  "caption_entities", "reply_markup", "reply_to_message", "voice", "audio",
-                 "contact", "forwarded", "forwarded_from_channel", "_raw", "_reply")
+                 "contact", "forwarded", "forwarded_from_channel", "image", "_raw", "_reply")
 
     def __init__(self, bot: Any, message_id: int, chat: TgChat, from_user: TgUser | None = None,
                  text: str | None = None, raw: Any = None, reply_to: Any = None, voice: Any = None,
                  audio: Any = None, contact: Any = None, entities: Any = (), reply_markup: Any = None,
-                 forwarded: bool = False, forwarded_from_channel: bool = False) -> None:
+                 forwarded: bool = False, forwarded_from_channel: bool = False, image: Any = None) -> None:
         self.bot, self.message_id, self.chat, self.from_user = bot, message_id, chat, from_user
         self.text, self.caption = text, None
         self.entities, self.caption_entities = list(entities or []), []
@@ -6051,6 +7553,7 @@ class Message:
         self.reply_to_message = MsgRef(rid) if rid else None
         self.voice, self.audio, self.contact = voice, audio, contact
         self.forwarded, self.forwarded_from_channel = forwarded, forwarded_from_channel
+        self.image = image  # (file name, size) of a photo or any other file
         self._raw = raw
 
     @classmethod
@@ -6066,11 +7569,14 @@ class Message:
         contact = None
         if type(media).__name__ == "MessageMediaContact":
             contact = SimpleNamespace(phone_number=media.phone_number)
+        image = None
+        if type(media).__name__ in ("MessageMediaPhoto", "MessageMediaDocument") and getattr(msg, "file", None):
+            image = ("photo.jpg" if msg.photo else msg.file.name or "", msg.file.size or 0)
         fwd = getattr(msg, "fwd_from", None)
         return cls(
             bot, msg.id, TgChat.of(msg.chat_id), TgUser.of(sender, msg.sender_id), msg.message or "",
             raw=msg, reply_to=msg.reply_to_msg_id, voice=msg.voice, audio=msg.audio, contact=contact,
-            entities=msg.entities, reply_markup=markup, forwarded=fwd is not None,
+            entities=msg.entities, reply_markup=markup, forwarded=fwd is not None, image=image,
             forwarded_from_channel=fwd is not None and (
                 type(getattr(fwd, "from_id", None)).__name__ == "PeerChannel" or bool(getattr(fwd, "channel_post", None))
             ),
@@ -6213,6 +7719,12 @@ class Bot:
     async def send_voice(self, chat_id: int, voice: FSInputFile, caption: str | None = None) -> None:
         await self._call(self.client.send_file(chat_id, str(voice.path), voice_note=True, caption=caption))
 
+    async def send_photos(self, chat_id: int, photos: list[Path], captions: list[str]) -> None:
+        """Up to ten photos, shown as photos and not as files."""
+        await self._call(self.client.send_file(
+            chat_id, [str(p) for p in photos] if len(photos) > 1 else str(photos[0]),
+            caption=captions if len(photos) > 1 else captions[0], force_document=False))
+
     async def download(self, message: Message, destination: Any) -> None:
         if isinstance(message._raw, bytes):  # uploaded from the app
             Path(destination).write_bytes(message._raw)
@@ -6237,7 +7749,7 @@ class Bot:
 
 #: Telegram group links in any of the shapes people actually paste.
 _LINK_RE = re.compile(
-    r"(?:https?://)?t\.me/(?:joinchat/|\+)?[A-Za-z0-9_\-]{4,}(?:/[A-Za-z0-9_\-]+)?",
+    r"(?:https?://)?t\.me/(?:c/[0-9]+(?:/[0-9]+)*|(?:joinchat/|\+)?[A-Za-z0-9_\-]{4,}(?:/[A-Za-z0-9_\-]+)?)",
     re.IGNORECASE,
 )
 
@@ -6484,9 +7996,13 @@ def find_group_links(text: str) -> list[str]:
     out: list[str] = []
     for raw in _LINK_RE.findall(text or ""):
         link = raw if raw.startswith("http") else f"https://{raw}"
-        tail = link.rsplit("/", 1)[-1].lower()
-        # skip message links (t.me/group/1234) and bot deep links
-        if tail.isdigit() or tail.endswith("bot"):
+        head, _, tail = link.rpartition("/")
+        if head.lower().endswith("t.me/c"):  # a private group by its id
+            if not _TG_PEER.fullmatch(tail):
+                continue
+            link = f"https://t.me/c/{tail}"  # the form telegram_join_input reads
+        # skip message links (t.me/group/1234, t.me/c/1234/5) and bot deep links
+        elif tail.isdigit() or tail.lower().endswith("bot"):
             continue
         if link not in out:
             out.append(link)
@@ -6893,17 +8409,19 @@ class Control:
     # -- morning report and backup -------------------------------------
 
     async def best_texts(self, min_sent: int = 20) -> tuple[list[tuple], list[tuple]]:
-        """([(rate, deleted rate, text id, with link, numbers)] best first, [too little data])."""
+        """([(rate, deleted rate, text id, numbers)] best first, [(text id, numbers)] with too little data).
+        The deleted rate is None when none of the posts was looked up again."""
         live = {t["id"] for t in await self.store.texts()}
         ranked, thin = [], []
-        for (tid, wl), r in (await self.store.text_results()).items():
+        for tid, r in (await self.store.text_results()).items():
             if tid not in live:
                 continue
             if r["sent"] < min_sent:
-                thin.append((tid, wl, r))
+                thin.append((tid, r))
                 continue
-            ranked.append((100 * r["kicked"] / r["sent"], 100 * r["deleted"] / r["sent"], tid, wl, r))
-        ranked.sort(key=lambda x: (x[0], x[1], -x[4]["sent"]))
+            deleted = 100 * r["deleted"] / r["checked"] if r["checked"] else None
+            ranked.append((100 * r["kicked"] / r["sent"], deleted, tid, r))
+        ranked.sort(key=lambda x: (x[0], x[1] is None, x[1] or 0, -x[3]["sent"]))
         return ranked, thin
 
     async def build_report(self, days_ago: int = 1) -> str:
@@ -6917,9 +8435,9 @@ class Control:
         lines = [
             f"📬 <b>گزارش {when}</b> — {jalali_label(d['day'])}",
             _SEP,
-            f"📤 ارسال: <b>{fa(tot('posts'))}</b>   (🔗 {fa(tot('link'))} با لینک · 🚫 {fa(tot('nolink'))} بدون لینک)",
+            f"📤 ارسال: <b>{fa(tot('posts'))}</b>",
             f"➕ عضویت: {fa(tot('joins'))}   🚪 خروج: {fa(s.get('left_groups', 0))}",
-            f"🛑 اخراج/سکوت: {fa(tot('kicks'))}   🗑 پیام پاک‌شده: {fa(tot('deleted'))}",
+            f"🛑 اخراج/سکوت: {fa(tot('kicks'))}   🗑 پاک‌شده: {fa(tot('deleted'))} از {fa(tot('checked'))} بررسی‌شده",
             f"🔎 سرنخ: {fa(s.get('lead_reported', 0))} گزارش · {fa(s.get('lead_replies', 0))} پاسخ"
             + (f" · {fa(s.get('free_auto', 0))} جواب خودکار رایگان" if s.get("free_auto") else ""),
             f"✉️ پیام خصوصی: {fa(s.get('dm_in', 0))} دریافت · {fa(s.get('dm_out', 0))} پاسخ",
@@ -6948,17 +8466,14 @@ class Control:
                 warnings.append(f"{label} اخراج زیاد دارد ({sp.health_name})")
         ranked, _ = await self.best_texts()
         if ranked:
-            rate, dele, tid, wl, r = ranked[0]
-            lines += ["", f"🏆 کم‌دردسرترین متن (۳۰ روز): {self.store.number('text', tid)} {'🔗' if wl else '🚫'} — "
-                          f"{fa(rate, 1)}٪ اخراج · {fa(dele, 1)}٪ پاک‌شده از {fa(r['sent'])} ارسال"]
+            rate, dele, tid, r = ranked[0]
+            lines += ["", f"🏆 کم‌دردسرترین متن (۱۴ روز): {self.store.number('text', tid)} — "
+                          f"{fa(rate, 1)}٪ اخراج از {fa(r['sent'])} ارسال · {deleted_share(dele, r['checked'])}"]
         texts = await self.store.texts()
-        links = await self.store.link_summary()
         if not texts:
             warnings.append("هیچ متن تبلیغی نیست")
-        elif not self.st.get("ad_links") and not any(nolink_body(t) for t in texts):
-            warnings.append("ارسال لینک‌دار خاموش است و هیچ تبلیغ بدون لینک آماده نیست")
-        elif links["no"] and not any(nolink_body(t) for t in texts):
-            warnings.append(f"متن بدون لینک نداری؛ {fa(links['no'])} گروه بی‌تبلیغ ماندند")
+        elif linked := sum(ad_body(t) is None for t in texts):
+            warnings.append(f"{fa(linked)} متن لینک یا آیدی @ دارد و ارسال نمی‌شود")
         pending = await self.store.prune_list()
         if pending:
             warnings.append(f"{fa(len(pending))} گروه کم‌فعالیت در صف خروج است")
@@ -7145,7 +8660,7 @@ class Control:
         if poster is None or not poster.online:
             await m.reply("❌ اکانتی که این پیام را گرفته الان وصل نیست.")
             return None
-        if error := poster.reply_send_guard():
+        if error := poster.reply_guard():
             await m.reply(error)
             return None
 
@@ -7155,13 +8670,25 @@ class Control:
             return None
         self._dm_delivering.add(thread)
         try:
-            await poster.client.send_message(user_id, m.text or "")
+            known, = await self.store.q("SELECT username FROM dm_threads WHERE user_id=?", (user_id,))
+            peer = await self.mgr._resolve_sender(
+                poster.client, {"sender_id": user_id, "sender_username": known["username"], "group_id": None},
+            )
+            if error := poster.reply_guard():
+                await m.reply(error)
+                return None
+            with poster.sending():
+                await poster.client.send_message(peer, m.text or "")
             await self.store.bump_stat("dm_out")
             await m.reply("✅ فرستاده شد")
             return ""
+        except LookupError:
+            error = f"❌ {DM_PEER_NOT_FOUND}"
+            await m.reply(error)
+            return error
         except Exception as e:  # noqa: BLE001
             if await poster._account_send_error(e):
-                error = poster.account_send_guard() or reply_error_text(e)
+                error = poster.reply_guard() or reply_error_text(e)
             else:
                 error = f"❌ نرسید: {str(e)[:120]}"
             await m.reply(error)
@@ -7217,6 +8744,7 @@ class Control:
             (cmd("delvoice"), self.cmd_delvoice),
             (cmd("pause"), self.cmd_pause),
             (cmd("resume"), self.cmd_resume),
+            (cmd("now"), self.cmd_now),
             (cmd("leadcsv"), self.cmd_leadcsv),
             (self.is_manual_ai_reply, self.on_manual_ai_reply),
             # an open "send me a text / link / voice" prompt takes the next message
@@ -7247,10 +8775,14 @@ class Control:
     async def feed_message(self, m: Message) -> None:
         admin = self._admin_pm(m.chat, m.from_user)
         pending = self.panel._waiting.get((m.chat.id, m.from_user.id)) if admin else None
-        if pending and pending[0].startswith("accountapi:") and self.panel.is_awaited(m):
+        secret = _looks_like_api_credentials(m.text or m.caption or "")
+        # An open prompt gets its answer first. Only a prompt whose answer is
+        # published or given to the AI still refuses something like an API hash.
+        if pending and self.panel.is_awaited(m) and (
+                not secret or pending[0].partition(":")[0] in self.panel.UNPUBLISHED_INPUTS):
             await self.panel.on_input(m)
             return
-        if _looks_like_api_credentials(m.text or m.caption or ""):
+        if secret:
             if m.chat.type == "private":
                 try:
                     await m.delete()
@@ -7813,7 +9345,8 @@ class Control:
         account = await self.store.account(lead["account_id"] or 1)
         via = f" از «{_esc(account['label'])}»" if account else ""
         where = "ریپلای روی پیامش در گروه" if mode == "g" else "پیام خصوصی"
-        hint = f"💬 <b>پاسخ{via}</b> — به‌صورت {where}"
+        hint = (f"💬 <b>پاسخ{via}</b> — به‌صورت {where}\n"
+                "<i>هر دو مقصد خودکار امتحان می‌شوند؛ اگر این یکی بسته باشد، پاسخ به آن یکی می‌رود.</i>")
         if not templates:
             hint += "\n<i>هنوز پاسخ آماده‌ای نیست؛ از پنل ربات › 🔎 سرنخ‌ها › 💬 پاسخ‌های آماده اضافه کن.</i>"
         if lead["ad_text_id"]:
@@ -7831,7 +9364,7 @@ class Control:
         page = max(0, min(page, last_page))
         rows = [[_b("📋 فقط اطلاعات کلی", f"ld:ai:{gid}:{mid}:0")]]
         for ad in ads[page * per:(page + 1) * per]:
-            name = f"@{ad['bio_username']}" if ad["bio_username"] else _short(" ".join((ad["body"] or "").split()), 38)
+            name = f"@{ad['bio_username']}" if ad["bio_username"] else _short(" ".join((ad_body(ad) or ad["body"] or "").split()), 38)
             rows.append([_b(f"{self.store.number('text', ad['id'])} {name}", f"ld:ai:{gid}:{mid}:{ad['id']}")])
         pager = []
         if page:
@@ -7879,8 +9412,10 @@ class Control:
 
     async def _deliver(self, lead: Any, body: str, mode: str, actor: Any,
                        template_id: int | None, *, plain: bool = False,
-                       delivery_ids: list[int] | None = None, carded: bool = False) -> str | None:
-        """`carded`: sent from a draft card, whose caller records the answer itself."""
+                       delivery_ids: list[int] | None = None, used_mode: list[str] | None = None,
+                       carded: bool = False) -> str | None:
+        """`carded`: sent from a draft card, whose caller records the answer itself.
+        `used_mode` receives the destination that was really used."""
         if self._lead_is_seller(lead):
             return "این پیام آگهی فروشه و از لیدها کنار گذاشته شده."
         gid, mid = lead["group_id"], lead["msg_id"]
@@ -7893,12 +9428,12 @@ class Control:
         text = body if plain else body.replace("{name}", first)
         self._lead_delivering.add(key)
         try:
-            if delivery_ids is None:
-                error = await self.mgr.send_reply(lead, text, mode, plain=plain)
-            else:
-                error = await self.mgr.send_reply(lead, text, mode, plain=plain, delivery_ids=delivery_ids)
+            used_mode = [] if used_mode is None else used_mode
+            error = await self.mgr.send_reply(
+                lead, text, mode, plain=plain, delivery_ids=delivery_ids, used_mode=used_mode,
+            )
             await self.store.log_reply(
-                gid, mid, actor_id=actor.id, actor_name=self._actor(actor), mode=mode,
+                gid, mid, actor_id=actor.id, actor_name=self._actor(actor), mode=used_mode[-1] if used_mode else mode,
                 template_id=template_id, body=text, ok=error is None, error=error,
             )
             if error is None and not carded and actor.id not in self.cfg.admin_ids:
@@ -7906,7 +9441,8 @@ class Control:
                     drafts = await self.store.q(
                         "SELECT * FROM ai_reply_reviews WHERE kind='lead' AND peer_id=? AND message_id=?", key)
                     await self.record_outside_answer(
-                        drafts[0] if drafts else None, actor, text, mode, own=template_id is None and not plain,
+                        drafts[0] if drafts else None, actor, text, used_mode[-1] if used_mode else mode,
+                        own=template_id is None and not plain,
                         account_id=lead["account_id"] or 1, kind="lead", sender_id=lead["sender_id"] or 0,
                         sender_name=lead["sender_name"], incoming=lead["body"] or "",
                     )
@@ -8094,13 +9630,13 @@ class Control:
         if not group or group["account_id"] != account_id:
             return "g"
         if group["left_at"]:
-            return "p" if group["left_reason"] == MUTE_EXIT_REASON else "g"
+            return "p" if (group["left_reason"] or "").startswith(MUTE_EXIT_REASON) else "g"
         now = utcnow()
         cached = group["confirmed_mute_until"]
         if not verify:
             return "p" if cached and cached > now else "g"
         poster = self.mgr.poster(account_id)
-        if poster is None or not poster.online or poster.account_send_guard():
+        if poster is None or not poster.online or poster.reply_guard():
             return "g"
         permission, until = await poster._write_block(chat_id)
         if permission == "open":
@@ -8305,15 +9841,22 @@ class Control:
             return "اکانت این گفتگو آنلاین نیست."
         self._dm_delivering.add(thread)
         try:
-            latest = await poster.client.get_messages(row["peer_id"], limit=1)
+            try:
+                peer = await self.mgr._resolve_sender(poster.client, {
+                    "sender_id": row["peer_id"], "sender_username": row["sender_username"], "group_id": None,
+                })
+            except LookupError:
+                return DM_PEER_NOT_FOUND
+            latest = await poster.client.get_messages(peer, limit=1)
             if (not latest or latest[0].id != row["message_id"] or latest[0].out
                     or (latest[0].message or "")[:1500] != row["incoming"]):
                 return "گفتگو تغییر کرده. آخرین پیام را بررسی کن."
-            if error := poster.reply_send_guard():
+            if error := poster.reply_guard():
                 return error
-            sent = await poster.client.send_message(
-                row["peer_id"], row["draft"], reply_to=row["message_id"], parse_mode=None, link_preview=False,
-            )
+            with poster.sending():
+                sent = await poster.client.send_message(
+                    peer, row["draft"], reply_to=row["message_id"], parse_mode=None, link_preview=False,
+                )
             if delivery_ids is not None:
                 delivery_ids.append(sent.id)
             await self.store.bump_stat("dm_out")
@@ -8477,16 +10020,10 @@ class Control:
         if account is not None and not account["enabled"]:
             await cq.answer(ACCOUNT_REPLY_PAUSED, show_alert=True)
             return None
-        if row["kind"] == "lead" and not private and (
+        group_closed = row["kind"] == "lead" and not private and (
             await self._approved_group_reply_mode(row["account_id"], row["peer_id"], verify=True) == "p"
-        ):
-            await cq.answer("ارسال در این گروه محدود است.", show_alert=True)
-            if not own:
-                await self.show_ai_review_result(
-                    cq, row, "برای پاسخ در پیوی، فرستنده باید درخواست داده باشه یا قبلاً به همین اکانت پیام داده باشه.",
-                    self.ai_review_buttons(row, sendable=True, limited=limited), answer=False,
-                )
-            return None
+        )
+        private = private or group_closed
         changed = await self.store.ex(
             "UPDATE ai_reply_reviews SET state='sending',reviewer_id=? WHERE id=? AND state='ready' "
             "AND manual_input_id IS ? "
@@ -8502,7 +10039,8 @@ class Control:
             await cq.answer("این پیشنهاد قبلاً بررسی شده یا گفت‌وگو بسته است.", show_alert=True)
             return None
         await cq.answer("در حال ارسال…")
-        delivery_ids = [] if row["sales_topic"] and not private else None
+        delivery_ids = [] if row["sales_topic"] else None
+        used_mode: list[str] = []
         uncertain = False
         mode = "p" if private else "g"
         try:
@@ -8526,25 +10064,35 @@ class Control:
                 error = await self._ai_reply_unavailable(lead) if lead is not None else "لید دیگر موجود نیست."
                 if not error:
                     error = await self._deliver(lead, sent_body, mode, cq.from_user, None, plain=True,
-                                                delivery_ids=delivery_ids, carded=True)
+                                                delivery_ids=delivery_ids, used_mode=used_mode, carded=True)
         except Exception as exc:
             log.warning("approved draft delivery failed: %s", type(exc).__name__)
             error = "نتیجهٔ ارسال مشخص نیست. قبل از ارسال دوباره، گفتگو را بررسی کن."
             uncertain = True
-        if error in (ACCOUNT_REPLY_PAUSED, PRIVATE_REPLY_PERMISSION_REQUIRED):
+        # Nothing went out: private is closed and the group is not open to us either.
+        both_closed = error == PRIVATE_REPLY_PERMISSION_REQUIRED or (
+            mode == "p" and error in (GROUP_STOPPED, GROUP_COOPERATION_ONLY, GROUP_WRITE_CLOSED))
+        if error == ACCOUNT_REPLY_PAUSED or both_closed:
             reopened = await self.store.ex(
                 "UPDATE ai_reply_reviews SET state='ready',reviewer_id=NULL WHERE id=? AND state='sending'", (row["id"],),
             )
             if reopened.rowcount:
                 await self.bot.send_message(chat_id, f"⚠️ {error}", reply_to=card_id)
                 return None
+        sent_mode = used_mode[-1] if used_mode else mode
+        # Follow-ups are matched by message id inside the group, so a private id must not be stored.
+        outgoing = delivery_ids[0] if delivery_ids and sent_mode == "g" else None
         await self.store.finish_ai_review(
-            row, "uncertain" if uncertain else "failed" if error else "sent", delivery_ids[0] if delivery_ids else None,
+            row, "uncertain" if uncertain else "failed" if error else "sent", outgoing,
             sent_body, manual, own=own_body is not None,
         )
         status = "✅ جواب تو ارسال شد." if own_body is not None else "✅ جواب تو ارسال و ذخیره شد." if manual else "✅ تأیید، ارسال و ثبت شد."
-        if mode == "p":
+        if sent_mode == "p":
             status = "✅ پاسخ تأییدشده در پیوی فرستنده ارسال شد."
+            if group_closed or mode == "g":
+                status = "✅ ارسال در گروه محدود بود؛ پاسخ تأییدشده در پیوی فرستنده ارسال شد."
+        elif mode == "p":
+            status = "✅ پیوی این کاربر بسته بود؛ پاسخ تأییدشده در گروه ارسال شد."
         status = f"⚠️ {error}" if error else status
         name = self._actor(cq.from_user)
         if limited:
@@ -8552,7 +10100,7 @@ class Control:
                 review_id=row["id"], admin_id=cq.from_user.id, admin_name=name, account_id=row["account_id"],
                 kind=row["kind"], sender_id=row["sender_id"], sender_name=row["sender_name"],
                 topic=row["sales_topic"] or "manual", incoming=row["incoming"], draft=row["draft"] or "",
-                body=sent_body, own=int(own_body is not None), mode="dm" if row["kind"] == "dm" else mode,
+                body=sent_body, own=int(own_body is not None), mode="dm" if row["kind"] == "dm" else sent_mode,
                 ok=int(not error), error=error or None,
             )
             await self.publish_admin_answer(answer, row["admin_msg_id"])
@@ -8730,10 +10278,10 @@ class Control:
             if self._ai_drafts.get(key) is not draft:
                 await cq.answer("این پیش‌نویس قبلاً بررسی شده.", show_alert=True)
                 return
-            if mode != draft.mode:
+            if mode == "g" and draft.mode == "p":
                 draft.mode = mode
                 gid, mid = draft.lead_id
-                destination = "پیوی" if mode == "p" else "گروه"
+                destination = "گروه"
                 await cq.answer("محل ارسال تغییر کرده. دوباره تأیید کن.", show_alert=True)
                 await self.bot.edit_message_text(
                     f"<blockquote>{_esc(draft.body)}</blockquote>\nمحل ارسال فعلی {destination}",
@@ -8749,15 +10297,17 @@ class Control:
             return
         self._ai_sending.add(draft.lead_id)
         revision = self._ai_settings_revision
+        used_mode: list[str] = []
         try:
             await cq.answer("در حال ارسال…")
             if self.st.get("lead_ai") and revision == self._ai_settings_revision:
-                error = await self._deliver(lead, draft.body, mode, cq.from_user, None, plain=True)
+                error = await self._deliver(lead, draft.body, mode, cq.from_user, None, plain=True,
+                                            used_mode=used_mode)
             else:
                 error = "تنظیمات هوش مصنوعی عوض شد. دوباره پیشنهاد بگیر."
         finally:
             self._ai_sending.discard(draft.lead_id)
-        destination = "پیوی" if mode == "p" else "گروه"
+        destination = "پیوی" if (used_mode[-1] if used_mode else mode) == "p" else "گروه"
         status = f"❌ ارسال نشد: {error}" if error else f"✅ پاسخ در {destination} فرستاده شد."
         await self.bot.edit_message_text(f"{status}\n\n{draft.body}", *key)
         if not error:
@@ -8807,14 +10357,15 @@ class Control:
                 if template is None:
                     await cq.answer("این پاسخ آماده دیگر وجود ندارد.", show_alert=True)
                     return
-                error = await self._deliver(lead, template["body"], mode, cq.from_user, template["id"])
+                used_mode: list[str] = []
+                error = await self._deliver(lead, template["body"], mode, cq.from_user, template["id"], used_mode=used_mode)
                 if error:
                     kb, hint = await self._reply_menu(lead, mode)
                     await self._redraw_lead(chat_id, report_id, gid, mid, kb=kb, extra=f"{hint}\n❌ {_esc(error)}")
                     await cq.answer(f"❌ {error}", show_alert=True)
                 else:
                     await self._redraw_lead(chat_id, report_id, gid, mid)
-                    await cq.answer("✅ فرستاده شد" + (" (پیوی)" if mode == "p" else " (ریپلای در گروه)"))
+                    await cq.answer("✅ فرستاده شد" + (" (پیوی)" if (used_mode or [mode])[-1] == "p" else " (ریپلای در گروه)"))
             else:
                 await cq.answer()
         except Exception:
@@ -8857,11 +10408,12 @@ class Control:
         lead = await self.store.lead(gid, mid)
         if lead is None:
             return
-        error = await self._deliver(lead, body, mode, m.from_user, None)
+        used_mode: list[str] = []
+        error = await self._deliver(lead, body, mode, m.from_user, None, used_mode=used_mode)
         if error:
             await m.reply(f"❌ نرسید: {error}")
             return
-        await m.reply("✅ فرستاده شد" + (" (پیوی)" if mode == "p" else " (ریپلای در گروه)"))
+        await m.reply("✅ فرستاده شد" + (" (پیوی)" if (used_mode or [mode])[-1] == "p" else " (ریپلای در گروه)"))
         await self._redraw_lead(m.chat.id, key[1], gid, mid)
 
     async def cmd_addtext(self, m: Message) -> None:
@@ -8879,6 +10431,9 @@ class Control:
                 "و <code>/addtext</code> بزن.",
                 parse_mode=ParseMode.HTML,
             )
+            return
+        if AD_LINK_RE.search(body):
+            await m.answer(f"⚠️ {TEXT_HAS_LINK}")
             return
         tid = await self.store.add_text(body)
         await m.answer(f"✅ متن {self.store.number('text', tid)} اضافه شد.")
@@ -8992,6 +10547,36 @@ class Control:
         await self.bot.download(message, destination=dest)
         return dest
 
+    async def save_photo(self, message: Message, account_id: int) -> bool:
+        """Add a photo to a pool; False when it is already there. ValueError says what is wrong with the file."""
+        if message.image is None:
+            raise ValueError("این پیام عکس نبود")
+        name, size = message.image
+        suffix = Path(name).suffix.lower()
+        if suffix not in PHOTO_MAGIC:
+            raise ValueError("فقط فایل .jpg و .png قبول است")
+        if size > PHOTO_MAX_BYTES:
+            raise ValueError("حجم بیشتر از ۱۰ مگابایت است")
+        folder = photo_folder(account_id, create=True)
+        part = folder / f"{os.urandom(8).hex()}.part"
+        try:
+            await self.bot.download(message, destination=part)
+            if not part.is_file() or not 0 < part.stat().st_size <= PHOTO_MAX_BYTES:
+                raise ValueError("فایل خالی یا بزرگ‌تر از ۱۰ مگابایت است")
+            with open(part, "rb") as file:
+                if not file.read(8).startswith(PHOTO_MAGIC[suffix]):
+                    raise ValueError("محتوای فایل با پسوندش نمی‌خواند")
+                file.seek(0)
+                # Named after its content: the same photo is stored once and recognised in the history.
+                target = folder / (hashlib.file_digest(file, "sha256").hexdigest()[:16] + suffix)
+            if target.exists():
+                return False
+            part.chmod(0o600)
+            os.replace(part, target)
+            return True
+        finally:
+            part.unlink(missing_ok=True)
+
     async def cmd_delvoice(self, m: Message) -> None:
         parts = (m.text or "").split(maxsplit=1)
         if len(parts) < 2:
@@ -9020,22 +10605,17 @@ class Control:
         await m.answer("▶️ ارسال شروع شد.")
 
     async def cmd_now(self, m: Message) -> None:
-        links_enabled = bool(self.st.get("ad_links"))
-        if await pick_text(self.store, with_link=links_enabled) is None:
-            await m.answer("متنی برای ارسال نیست." if links_enabled else "یک متن بدون لینک به تبلیغ‌ها اضافه کن.")
+        text = await pick_text(self.store)
+        if text is None:
+            await m.answer("متنی برای ارسال نیست.")
             return
-        has_nolink = await pick_text(self.store, with_link=False) is not None
-        group = await pick_group(self.store, self.cfg, self.st, allow_nolink=has_nolink)
+        group = await pick_group(self.store, self.cfg, self.st)
+        text = group and await pick_text(self.store, group["chat_id"]) or text
         poster = self.mgr.poster(group["account_id"]) if group else None
         if group is None or poster is None:
             await m.answer("الان هیچ گروهی واجد شرایط نیست (سقف روزانه یا فاصله زمانی).")
             return
-        with_link = links_enabled and group_wants_link(group, self.st)
-        text = await pick_text(self.store, with_link)
-        if text is None:
-            await m.answer("متنی برای ارسال نیست.")
-            return
-        ok, err = await poster.post_once(group, text, with_link)
+        ok, err = await poster.post_once(group, text)
         await m.answer(
             f"✅ در «{_esc(group['title'])}» ارسال شد" if ok else f"❌ نشد: {_esc(err)}"
         )
@@ -9195,7 +10775,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 
 <b>فقط این چند قدم:</b>
 ۱. <b>👤 اکانت‌ها</b>: اکانتی که تبلیغ می‌کند باید 🟢 باشد. اکانت قبلی‌ات «اکانت ۱» است. برای اکانت بیشتر «➕ افزودن اکانت» را بزن.
-۲. <b>📝 متن‌ها</b>: «➕ افزودن متن جدید» را بزن و تبلیغت را دو بار بفرست: یک بار با آیدی یا لینک، یک بار بدون آن (مثلاً «پیوی پیام بدید»).
+۲. <b>📝 متن‌ها</b>: «➕ افزودن متن جدید» را بزن و تبلیغت را بدون لینک و آیدی @ بفرست (مثلاً «پیوی پیام بدید»).
 ۳. <b>📥 صف عضویت</b>: لینک گروه‌های تبلیغاتی را همین‌جا بفرست. ربات آرام‌آرام عضو می‌شود.
 ۴. در صفحه اصلی <b>«▶️ شروع ارسال»</b> را بزن.
 ۵. (اختیاری) <b>🔎 سرنخ‌ها › 💬 پاسخ‌های آماده</b>: چند جواب آماده برای مشتری‌ها بنویس.
@@ -9211,7 +10791,9 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
     ("home", "🏠 صفحه اصلی و توقف", """🏠 <b>صفحه اصلی</b>
 
 <b>وضعیت:</b>
-🟢 در حال ارسال · ⏸ متوقف · 🌙 ساعت سکوت (تبلیغ نمی‌شود)
+🟢 در حال ارسال · ⏸ متوقف · 🌙 ساعت سکوت (تبلیغ نمی‌شود) · 💾 توقف موقت (رم ربات پر است)
+
+<b>💾 رم:</b> وقتی رم به ۸۰٪ سقف برسد، تبلیغ، عضویت و پاک‌سازی خودکار می‌ایستند و ربات حافظه آزاد می‌کند. همین که رم زیر ۷۵٪ برود، خودکار ادامه پیدا می‌کنند. پنل و جواب دستی همیشه کار می‌کنند.
 
 <b>ریتم هر اکانت</b>: هر چند دقیقه یک ارسال. اکانت تازه یا اکانتی که زیاد اخراج شده کندتر است.
 
@@ -9227,18 +10809,14 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 
     ("texts", "📝 متن‌ها و ویس", """📝 <b>متن‌های تبلیغ</b>
 
-هر متن یک شماره دارد و <b>دو نسخه</b>:
-🔗 <b>با لینک</b>: برای گروه‌هایی که لینک را پاک نمی‌کنند. لینک یعنی هر آدرس، t.me یا آیدی @.
-🚫 <b>بدون لینک</b>: برای گروه‌هایی که لینک را پاک می‌کنند. هیچ لینک و آیدی نباید داشته باشد.
-ربات خودش می‌فهمد هر گروه کدام را قبول می‌کند (راهنمای 👥 گروه‌ها).
+هر متن یک شماره دارد و در همهٔ گروه‌ها فرستاده می‌شود. متن نباید لینک، آدرس سایت یا آیدی @ داشته باشد؛ مثلاً بنویس «پیوی پیام بدید». از متن‌های قدیمی که دو نسخه دارند، نسخهٔ بدون لینک فرستاده می‌شود.
 
-<b>افزودن:</b> «➕ افزودن متن جدید» ← نسخه با لینک را بفرست ← نسخه بدون لینک را بفرست (یا «⏭ بعداً»).
+<b>افزودن:</b> «➕ افزودن متن جدید» ← متن را بفرست.
 <b>ویرایش:</b> روی متن بزن ← «✏️ ویرایش». متن فعلی نشان داده می‌شود؛ با یک ضربه کپی‌اش کن، اصلاحش کن و بفرست.
-<b>حذف:</b> «🗑 حذف نسخه بدون لینک» یا «🗑 حذف کل متن». هر دو قبلش تأیید می‌خواهند.
-متنی که اصلاً لینک ندارد، همه‌جا فرستاده می‌شود و نسخه دوم لازم ندارد.
+<b>حذف:</b> «🗑 حذف متن». قبلش تأیید می‌خواهد.
 
-<b>عددها:</b> «۱۲×» یعنی چند بار فرستاده شده. «🛑۳» یعنی بعد از این متن چند بار اخراج یا سکوت شدیم (۳۰ روز اخیر).
-<b>🏆 مقایسه متن‌ها</b>: نسخه‌ها را از کم‌دردسرترین مرتب می‌کند. متنی که زیاد اخراج می‌آورد را عوض کن.
+<b>عددها:</b> «۱۲×» یعنی چند بار فرستاده شده. «🛑۳» یعنی بعد از این متن چند بار اخراج یا سکوت شدیم (۱۴ روز اخیر).
+<b>🏆 مقایسه متن‌ها</b>: متن‌ها را از کم‌دردسرترین مرتب می‌کند. متنی که زیاد اخراج می‌آورد را عوض کن.
 
 🎤 <b>ویس:</b> «🎤 ویس‌ها» › «➕ افزودن ویس» و یک ویس بفرست. «⚙️ درصد ویس» تعیین می‌کند چند درصد ارسال‌ها ویس باشد؛ پیش‌فرض خاموش است. در گروهی که ویس را بسته، متن فرستاده می‌شود."""),
 
@@ -9251,12 +10829,11 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 <b>فهرست گروه‌ها:</b>
 🟢 / 🔴 یعنی امروز هنوز جا دارد / به سقف روزانه رسیده
 «۱/۳» یعنی ارسال امروز / سقف روزانه
-🔗 🚫 ❔ یعنی با لینک / بدون لینک / هنوز نامشخص
 [۲] یعنی ردیف اکانتی که در این گروه است
 
-<b>صفحه هر گروه:</b> سقف روزانه همان گروه (➖ ➕)، لینک (🤖 خودکار / 🔗 همیشه با لینک / 🚫 همیشه بدون لینک)، 🔎 پایش سرنخ، 📌 نگه‌دار و 🚪 خروج.
+<b>صفحه هر گروه:</b> سقف روزانه همان گروه (➖ ➕)، 🔎 پایش سرنخ، 📌 نگه‌دار و 🚪 خروج.
 
-<b>تشخیص لینک:</b> قبل از اولین ارسال، قوانین و پیام‌های اخیر گروه خوانده می‌شود. بعد از هر ارسالِ لینک‌دار هم چک می‌شود که پاک شد یا نه. اگر پاک شده باشد، آن گروه از آن به بعد نسخه بدون لینک می‌گیرد.
+<b>پاک شدن تبلیغ:</b> بعد از حدود نیمی از ارسال‌ها چک می‌شود که پیام پاک شد یا نه. بعد از هفتهٔ اول عضویت، گروهی که از حداقل ۶ تبلیغِ بررسی‌شده در ۱۴ روز اخیر، نصف یا بیشترش پاک شده باشد در صف خروج می‌رود.
 
 <b>وقتی اجازه نوشتن نداریم:</b>
 • محدودیت موقت: صبر می‌کند تا تمام شود
@@ -9295,6 +10872,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 <b>🛑 ترمز خودکار:</b> با اولین اخراج یا محدودیت گروه، سرعت اکانت در حالت خودکار به ۷۵٪ یا کمتر می‌رسد. اخراج یا محدودیت‌های بیشتر در ۲۴ ساعت اخیر ممکن است سرعت را به ۵۰ یا ۲۵٪ برساند. در حالت بحرانی عضویت در گروه جدید متوقف می‌شود.
 <b>✋ سرعت دستی:</b> از ۱۰٪ تا ۱۵۰٪. در حالت دستی ترمز خودکار عمل نمی‌کند، ولی هشدار می‌دهد.
 <b>⛔️ محدودیت ارسال تلگرام:</b> ارسال آن اکانت ۶ ساعت متوقف می‌شود. برای FloodWait تا پایان زمان تعیین‌شده از طرف تلگرام صبر می‌کند. وضعیت محدودیت حساب را در @SpamBot ببین.
+<b>📷 عکس پروفایل:</b> عکس هر اکانت هر ۲۴ تا ۸۰ ساعت، بیرون از ساعات سکوت، خودکار عوض می‌شود. اکانتی که عکس اختصاصی دارد فقط از همان‌ها استفاده می‌کند؛ بقیه از «📷 عکس‌های همگانی». در ۴۸ ساعت اول، عکس اکانت عوض نمی‌شود.
 <b>🗑 حذف اکانت:</b> Herald از آن اکانت خارج می‌شود. خود اکانت در گروه‌ها می‌ماند."""),
 
     ("leads", "🔎 سرنخ‌ها", """🔎 <b>سرنخ‌ها (مشتری‌های احتمالی)</b>
@@ -9329,9 +10907,9 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 
 <b>برای سالم ماندن اکانت:</b>
 • هر نفر فقط یک بار در ۶ ساعت جواب می‌گیرد
-• بین دو جواب یک اکانت حداقل ۳۰ ثانیه فاصله است
+• بین دو جواب یک اکانت حداقل ۳۰ ثانیه فاصله است؛ در زمان استراحت اکانت، ۶۰ ثانیه
 • وقتی ارسال متوقف است، جواب نمی‌دهد
-• اگر متنت آیدی یا لینک دارد، در گروه‌هایی که لینک ممنوع است جواب نمی‌دهد
+• متن جواب نباید لینک یا آیدی @ داشته باشد
 
 گزارش این درخواست‌ها به گروه مدیریت جداگانه است و در صفحه «🔎 سرنخ‌ها» با دکمه «🆓 رایگان» روشن یا خاموش می‌شود."""),
 
@@ -9349,14 +10927,13 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 همه تغییرها فوری‌اند و ری‌استارت لازم ندارند.
 روی <b>اسم</b> هر گزینه بزن تا توضیحش بیاید. با ➖ و ➕ مقدارش عوض می‌شود. «↺ بازگشت به پیش‌فرض» آن بخش را برمی‌گرداند.
 
-⏱ <b>زمان‌بندی ارسال</b>: فاصله دو ارسال هر اکانت (یک زمان تصادفی بین کمینه و بیشینه)، سقف روزانه هر گروه، و کوتاه‌تر شدن فاصله در ساعات پیک
+⏱ <b>زمان‌بندی ارسال</b>: فاصله دو ارسال هر اکانت (یک زمان تصادفی بین کمینه و بیشینه)، سقف روزانه هر گروه، کوتاه‌تر شدن فاصله در ساعات پیک و تغییر بایو
 🌙 <b>ساعات سکوت</b>: ساعت‌هایی که تبلیغ نمی‌شود
 ➕ <b>عضویت</b>: سقف عضویت روزانه هر اکانت و فاصله بین عضویت‌ها
 🎤 <b>ویس</b>: چند درصد ارسال‌ها ویس باشد
 🧹 <b>پاکسازی</b>: خروج از گروه‌های خیلی کوچک یا کم‌پیام و حدهایش
 🔎 <b>سرنخ‌ها</b>: فاصله گزارش از هر نفر، گزارش پروکسی و رایگان، جای پیش‌فرض پاسخ
 🌱 <b>گرم‌کردن و ترمز</b>: سرعت اکانت جدید و کم شدن خودکار سرعت با اخراج
-🔗 <b>لینک</b>: در گروه‌های نامشخص اول نسخه با لینک امتحان شود یا نه، و تشخیص دوباره همه
 🤖 <b>جواب خودکار رایگان</b> و 📬 <b>گزارش و بکاپ</b>: راهنمای خودشان را ببین
 
 اگر مطمئن نیستی، به تنظیمات دست نزن. پیش‌فرض‌ها برای شروع مناسب‌اند."""),
@@ -9385,7 +10962,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 <i>اگر اسم سرویست herald نیست، اسم خودش را بنویس.</i>
 
 <b>چیزی ارسال نمی‌شود</b>
-صفحه اصلی را ببین: متوقف است؟ ساعت سکوت است؟ متن تبلیغ داری؟ گروه‌های بدون لینک، نسخه بدون لینک می‌خواهند. هر گروه سقف روزانه دارد. گروه‌های محدودشده تا پایان محدودیت صبر می‌کنند.
+صفحه اصلی را ببین: متوقف است؟ ساعت سکوت است؟ متن تبلیغ داری؟ متنی که لینک یا آیدی @ دارد ارسال نمی‌شود. هر گروه سقف روزانه دارد. گروه‌های محدودشده تا پایان محدودیت صبر می‌کنند.
 
 <b>اکانت 🔴 است</b>
 خودش دوباره وصل می‌شود. اگر نشد، «🔄 اتصال دوباره» را بزن. اگر 🔑 بود، اکانت را حذف و دوباره اضافه کن.
@@ -9416,13 +10993,14 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 /panel یعنی پنل · /help یعنی راهنما · /cancel یعنی لغو کار نیمه‌تمام
 /stats /groups /texts /queue /leads /settings /voices /peak هر کدام مستقیم همان صفحه را باز می‌کند
 
-<code>/addtext متن</code> متن با لینک اضافه می‌کند (یا روی یک پیام ریپلای کن و /addtext بزن)
+<code>/addtext متن</code> متن تبلیغ اضافه می‌کند (یا روی یک پیام ریپلای کن و /addtext بزن)
 <code>/deltext 3</code> متن شماره ۳ را حذف می‌کند
 <code>/join لینک</code> لینک را به صف عضویت اضافه می‌کند (فقط فرستادن لینک هم کافی است)
 <code>/leave -1001234567890</code> از گروهی با این آیدی عددی خارج می‌شود
 /addvoice را روی یک ویس ریپلای کن تا اضافه شود
 <code>/delvoice v1.ogg</code> ویس را حذف می‌کند
 /pause و /resume ارسال را متوقف یا ادامه می‌دهند
+/now همین حالا یک تبلیغ می‌فرستد (برای تست)
 /leadcsv خروجی سرنخ‌ها را می‌فرستد"""),
 ]
 HELP_INDEX = {key: (label, text) for key, label, text in HELP_TOPICS}
@@ -9445,16 +11023,15 @@ class Panel:
     INPUT_TTL = 600  # how long a "send me X" prompt stays open, in seconds
 
     CATEGORIES: dict[str, tuple[str, str, list[str]]] = {
-        "post": ("⏱", "زمان‌بندی ارسال", ["gap_min", "gap_max", "ad_gap_floor", "posts_per_group", "posts_per_account", "peak_boost"]),
+        "post": ("⏱", "زمان‌بندی ارسال", ["gap_min", "gap_max", "ad_gap_floor", "posts_per_group", "posts_per_account", "peak_boost", "ad_bio"]),
         "quiet": ("🌙", "ساعات سکوت", ["quiet_start", "quiet_end"]),
         "join": ("➕", "عضویت در گروه", ["joins_per_day", "join_gap_min", "join_gap_max"]),
         "voice": ("🎤", "ارسال ویس", ["voice_pct"]),
-        "prune": ("🧹", "پاکسازی گروه‌ها", ["auto_leave", "min_msgs_per_day", "min_members"]),
+        "prune": ("🧹", "پاکسازی گروه‌ها", ["auto_leave", "mute_exit_days", "min_msgs_per_day", "min_members"]),
         "lead": ("🔎", "لیدها", ["lead_cooldown_h", "lead_proxy", "lead_free", "lead_reply_pv"]),
         "ai": ("🤖", "هوش مصنوعی لید", ["lead_ai", "lead_ai_auto"]),
         "warm": ("🌱", "گرم‌کردن و ترمز", ["warmup_days", "warmup_start", "auto_brake", "kick_limit"]),
         "rest": ("😴", "استراحت اکانت", ["rest_threshold", "rest_hours"]),
-        "link": ("🔗", "لینک و بایو", ["ad_links", "ad_bio", "link_probe"]),
         "free": ("🤖", "جواب خودکار رایگان", ["free_reply", "free_delay_min", "free_delay_max"]),
         "report": ("📬", "گزارش و بکاپ", ["report_on", "report_hour", "backup_days"]),
     }
@@ -9465,9 +11042,8 @@ class Panel:
         "gap_min": "کمترین فاصله بین دو ارسال پشت سر هم در هر اکانت (هر اکانت جدا ارسال می‌کند).",
         "gap_max": "بیشترین فاصله بین دو ارسال. هر بار یک عدد تصادفی بین کمینه و بیشینه انتخاب می‌شود.",
         "ad_gap_floor": "وقتی روشن باشد، بین دو تبلیغ موفق هر اکانت حداقل ۱۰ دقیقه فاصله است. ارسال دستی /now هم این فاصله را رعایت می‌کند.",
-        "ad_links": "وقتی خاموش باشد، در همهٔ گروه‌ها فقط نسخهٔ بدون لینک ارسال می‌شود. جواب خودکارِ لینک‌دار هم فرستاده نمی‌شود.",
-        "ad_bio": "بعد از ارسال موفق متن، آی‌دی ثبت‌شده برای همان تبلیغ جای بایوی اکانت فرستنده را می‌گیرد.",
-        "posts_per_group": "سقف پیش‌فرض ارسال در هر گروه در روز. هر گروه می‌تواند سقف جداگانه داشته باشد.",
+        "ad_bio": "قبل از ارسال متن، آی‌دی ثبت‌شده برای همان تبلیغ جای بایوی اکانت فرستنده را می‌گیرد. خطای بایو جلوی ارسال را نمی‌گیرد.",
+        "posts_per_group": "هر گروه هر روز سقفی تصادفی بین ۱ تا ۳ می‌گیرد که از این عدد بیشتر نمی‌شود. سقف جداگانهٔ هر گروه جای آن را می‌گیرد.",
         "posts_per_account": "حداکثر تبلیغ موفق هر اکانت در مجموع گروه‌ها، از نیمه‌شب به وقت تنظیم‌شدهٔ ربات.",
         "peak_boost": "در ساعات پیک (۲۲ تا ۲) فاصله ارسال‌ها به همین نسبت کوتاه‌تر می‌شود.",
         "quiet_start": "از این ساعت به بعد هیچ تبلیغی ارسال نمی‌شود.",
@@ -9476,7 +11052,8 @@ class Panel:
         "join_gap_min": "کمترین فاصله بین دو عضویت.",
         "join_gap_max": "بیشترین فاصله بین دو عضویت.",
         "voice_pct": "چند درصد ارسال‌ها به‌جای متن، یکی از ویس‌ها باشد.",
-        "auto_leave": "خروج از گروهی که ارسال در آن دو روز محدود مانده، پس از بررسی دوباره. گروه‌های کوچک یا کم‌پیام بعد از ۲۴ ساعت مهلت و خبر قبلی بررسی می‌شوند.",
+        "auto_leave": "خروج از گروهی که ارسال در آن به اندازهٔ «مدت سکوت تا خروج» محدود مانده، پس از بررسی دوباره. گروه‌های کوچک یا کم‌پیام بعد از ۲۴ ساعت مهلت و خبر قبلی بررسی می‌شوند.",
+        "mute_exit_days": "اگر سکوت تأییدشدهٔ گروه این تعداد روز ادامه داشته باشد و خروج خودکار روشن باشد، اکانت از آن خارج می‌شود.",
         "min_msgs_per_day": "گروهی که کمتر از این پیام در روز داشته باشد، مرده حساب می‌شود.",
         "min_members": "گروهی که کمتر از این عضو داشته باشد، ترک می‌شود.",
         "glim": "سقف ارسال روزانه فقط برای همین گروه. با ➖ و ➕ عوضش کن.",
@@ -9485,7 +11062,6 @@ class Panel:
         "warmup_start": "سرعت اکانت جدید در روز اول، نسبت به تنظیمات عادی.",
         "auto_brake": "در حالت خودکار، اخراج و محدودیت اکانت در امتیاز سلامت اثر دارند. محدودیت فعال گروه فقط با سابقهٔ ارسال موفق در ۲۴ ساعت اخیر شمرده می‌شود.",
         "kick_limit": "اخراج و محدودیت در هر ۱۰۰ ارسال (۲۴ ساعت اخیر). نصف این عدد = زیر نظر، بیشتر = ترمز ۷۵٪، ۵۰٪ یا ۲۵٪.",
-        "link_probe": "گروهی که هنوز معلوم نیست لینک را قبول می‌کند یا نه: روشن = اول نسخه با لینک فرستاده و بعد چک می‌شود پاک شد یا نه؛ خاموش = تا معلوم شدن، بدون لینک.",
         "free_reply": "به کسی که در گروه کانفیگ یا فیلترشکن رایگان می‌خواهد، از همان اکانت روی پیامش با متن خودت جواب داده شود.",
         "free_delay_min": "جواب بعد از یک زمان تصادفی بین کمینه و بیشینه فرستاده می‌شود تا طبیعی باشد.",
         "free_delay_max": "بیشترین زمان صبر قبل از جواب.",
@@ -9519,6 +11095,7 @@ class Panel:
         self.mgr = control.mgr
         # (chat_id, user_id) -> (mode, expires_at, prompt_message_id)
         self._waiting: dict[tuple[int, int], tuple[str, float, int]] = {}
+        self._photo_batches: dict[tuple[int, int, str], dict[str, Any]] = {}
         self._qr_tasks: set[asyncio.Task] = set()
         self._routes = {
             "home": self.r_home,
@@ -9534,16 +11111,12 @@ class Panel:
             "text": self.r_text,
             "tdel": self.r_tdel,
             "tdel!": self.r_tdel_yes,
-            "tdeln": self.r_tdel_nolink,
-            "tdeln!": self.r_tdel_nolink_yes,
-            "glink": self.r_glink,
             "gkeep": self.r_gkeep,
             "rnow": self.r_report_now,
             "bnow": self.r_backup_now,
             "trank": self.r_text_rank,
             "prune": self.r_prune,
             "prunex": self.r_prune_cancel,
-            "lreset": self.r_link_reset,
             "groups": self.r_groups,
             "gone": self.r_gone,
             "grp": self.r_group,
@@ -9589,6 +11162,15 @@ class Panel:
             "awarm": self.r_acc_warm,
             "arecon": self.r_acc_reconnect,
             "ashared": self.r_api_shared,
+            "aproxy": self.r_acc_proxy,
+            "proxycfg": self.r_proxy_cfg,
+            "proxyfetch": self.r_proxy_fetch,
+            "photos": self.r_photos,
+            "photo": self.r_photo,
+            "photoshow": self.r_photo_show,
+            "photodel": self.r_photo_delete,
+            "photodel!": self.r_photo_delete_yes,
+            "photonow": self.r_photo_now,
             "adel": self.r_acc_delete,
             "adel!": self.r_acc_delete_yes,
             "inbox": self._owner_only(self.r_inbox),
@@ -9923,6 +11505,8 @@ class Panel:
 
         if self.mgr.paused:
             state = "⏸ <b>متوقف</b>"
+        elif self.mgr.memory.level != "ok":
+            state = "💾 <b>توقف موقت</b> — رم ربات پر است"
         elif st.in_quiet_hours():
             state = f"🌙 <b>ساعت سکوت</b> — تا {fa_hour(st.get('quiet_end'))}"
         else:
@@ -9957,11 +11541,18 @@ class Panel:
         ]
         if resting:
             lines += ["", "😴 خواب: " + "، ".join(f"{_esc(a['label'])} {self._rest_end(a)}" for a in resting)]
+        lines += ["", self.mgr.memory.status()]
         if s.get("flood_waits"):
             lines.append(f"⚠️ محدودیت تلگرام: {fa(s['flood_waits'])} بار")
         if down:
             lines += ["", "🔴 قطع: " + "، ".join(_esc(a["label"]) for a in down) + " — از «👤 اکانت‌ها» ببین"]
         braked = [p for p in self.mgr.online() if p.speed.health >= 2]
+        lines += self._proxy_warning()
+        if self.cfg.proxy_enabled:
+            degraded = [a for i, p in (await store.account_proxies()).items() if p["state"] == "degraded"
+                        for a in accounts if a["id"] == i]
+            if degraded:
+                lines.append("🌐 پروکسی قطع: " + "، ".join(_esc(a["label"]) for a in degraded) + " — تبلیغشان متوقف است")
         if braked:
             lines.append("🛑 اخراج زیاد: " + "، ".join(f"{_esc(p.label)} ({fa(p.speed.pct)}٪)" for p in braked))
         warming = [p for p in self.mgr.online() if p.speed.warm_day is not None]
@@ -9969,11 +11560,8 @@ class Panel:
             lines.append("🌱 گرم‌کردن: " + "، ".join(f"{_esc(p.label)} روز {fa(p.speed.warm_day)}" for p in warming))
         if not texts:
             lines += ["", "⚠️ هنوز متن تبلیغی نیست — از «📝 متن‌ها» اضافه کن."]
-        elif not any(nolink_body(t) for t in texts):
-            if not st.get("ad_links"):
-                lines += ["", "⚠️ ارسال لینک‌دار خاموش است. از «📝 متن‌ها» یک نسخهٔ بدون لینک اضافه کن."]
-            elif no_link_groups := (await store.link_summary())["no"]:
-                lines += ["", f"⚠️ متن بدون لینک نداری؛ {fa(no_link_groups)} گروه بدون لینک تبلیغ نمی‌گیرند — از «📝 متن‌ها» اضافه کن."]
+        elif linked := sum(ad_body(t) is None for t in texts):
+            lines += ["", f"⚠️ {fa(linked)} متن لینک یا آیدی @ دارد و ارسال نمی‌شود — از «📝 متن‌ها» ویرایشش کن."]
         if not groups:
             lines += ["", "⚠️ هنوز عضو هیچ گروهی نیستیم — از «📥 صف عضویت» لینک بده."]
         lines += [_SEP, self._stamp()]
@@ -10173,6 +11761,8 @@ class Panel:
 
     async def r_hint(self, cq, args) -> View:
         key = args[0] if args else ""
+        if key not in self.HINTS and key not in Settings.FIELDS:
+            return self._old_menu()
         return View(toast=self.HINTS.get(key, ""), alert=bool(self.HINTS.get(key)))
 
     async def r_toggle(self, cq, args) -> View:
@@ -10256,17 +11846,18 @@ class Panel:
 
     # which guide topic explains which screen
     HELP_OF_ROUTE = {
-        **dict.fromkeys(("texts", "text", "tdel", "tdel!", "tdeln", "tdeln!", "trank", "voices", "voice",
+        **dict.fromkeys(("texts", "text", "tdel", "tdel!", "trank", "voices", "voice",
                          "vplay", "vdel", "vdel!"), "texts"),
-        **dict.fromkeys(("groups", "grp", "glim", "gvpn", "gleave", "gleave!", "glink", "gkeep", "gone",
+        **dict.fromkeys(("groups", "grp", "glim", "gvpn", "gleave", "gleave!", "gkeep", "gone",
                          "prune", "prunex", "queue", "qretry"), "groups"),
-        **dict.fromkeys(("accs", "acc", "aen", "aspd", "aspn", "awarm", "arecon", "adel", "adel!"), "accounts"),
+        **dict.fromkeys(("accs", "acc", "aen", "aspd", "aspn", "awarm", "arecon", "adel", "adel!",
+                         "aproxy", "proxycfg", "proxyfetch", "photos", "photo", "photodel", "photodel!", "photonow"), "accounts"),
         **dict.fromkeys(("leads", "tpls", "tpl", "tpldel", "ltog", "leadcsv"), "leads"),
         **dict.fromkeys(("stats", "peak"), "home"),
         **dict.fromkeys(("admins", "adm", "admp", "admnew", "admdel", "admdel!", "admlog", "admtop", "admsales"), "admins"),
         "set": "settings",
     }
-    HELP_OF_CATEGORY = {"prune": "groups", "link": "groups", "warm": "accounts", "lead": "leads",
+    HELP_OF_CATEGORY = {"prune": "groups", "warm": "accounts", "lead": "leads",
                         "free": "free", "report": "report"}
 
     def _help_for(self, route: str, args: list[str]) -> str:
@@ -10434,53 +12025,33 @@ class Panel:
 
     # -- texts ----------------------------------------------------------
 
-    async def v_texts(self, page: int, header: str = "", tab: str = "l") -> View:
+    async def v_texts(self, page: int, header: str = "") -> View:
         rows = await self.store.texts()
-        tab = "n" if tab == "n" else "l"
         per = self.TEXTS_PER_PAGE
         pages = max(1, -(-len(rows) // per))
         page = max(0, min(page, pages - 1))
-        links = await self.store.link_summary()
-        usable_nolink = [r for r in rows if nolink_body(r)]
         lines = [header] if header else []
         lines += ["📝 <b>متن‌های تبلیغ</b>", _SEP]
         if rows:
-            lines += [
-                f"{fa(len(rows))} متن   ·   🔗 با لینک: {fa(len(rows))}   ·   🚫 بدون لینک: {fa(len(usable_nolink))}",
-                f"گروه‌ها: 🔗 {fa(links['yes'])} با لینک  ·  🚫 {fa(links['no'])} بدون لینک  ·  ❔ {fa(links['unknown'])} نامشخص",
-            ]
-            missing = [r for r in rows if not nolink_body(r)]
-            if not usable_nolink and links["no"]:
-                lines += ["", f"⚠️ هیچ متن بدون لینکی نداری؛ در {fa(links['no'])} گروه بدون لینک چیزی ارسال نمی‌شود."]
-            elif missing:
-                lines += ["", "ℹ️ نسخه بدون لینک ندارند: " + "، ".join(self.store.number('text', r['id']) for r in missing[:10])]
-            lines += ["", "<i>هر متن دو نسخه دارد: با لینک برای گروه‌هایی که لینک آزاد است، بدون لینک برای بقیه. "
-                          "ربات خودش تشخیص می‌دهد کجا کدام را بفرستد. روی هر متن بزن تا ببینی، ویرایش یا حذفش کنی. "
-                          "🛑 = اخراج/سکوت بعد از ارسال همین متن (۳۰ روز اخیر).</i>"]
+            lines.append(f"{fa(len(rows))} متن")
+            linked = [r for r in rows if ad_body(r) is None]
+            if linked:
+                lines += ["", "⚠️ لینک یا آیدی @ دارند و ارسال نمی‌شوند: "
+                          + "، ".join(f"{self.store.number('text', r['id'])}" for r in linked[:10])]
+            lines += ["", "<i>روی هر متن بزن تا ببینی، ویرایش یا حذفش کنی. "
+                          "🛑 = اخراج/سکوت بعد از ارسال همین متن (۱۴ روز اخیر).</i>"]
         else:
             lines.append("هنوز متنی نیست. با «➕ افزودن متن جدید» اولین را بساز.")
         results = await self.store.text_results()
-        tabs = [
-            _b(("● " if tab == "l" else "") + "🔗 با لینک", f"h:texts:{page}:l"),
-            _b(("● " if tab == "n" else "") + "🚫 بدون لینک", f"h:texts:{page}:n"),
-        ]
         buttons = []
         for r in rows[page * per:(page + 1) * per]:
-            k = results.get((r["id"], tab == "l"), {}).get("kicked", 0)
+            k = results.get(r["id"], {}).get("kicked", 0)
             kicked = f" · 🛑{fa(k)}" if k else ""
-            if tab == "l":
-                label = f"{self.store.number('text', r['id'])}  {_short(r['body'], 22)}  ·  {fa(r['times_sent'] or 0)}×{kicked}"
-            elif r["body_nolink"]:
-                label = f"{self.store.number('text', r['id'])}  {_short(r['body_nolink'], 22)}  ·  {fa(r['sent_nolink'] or 0)}×{kicked}"
-            elif nolink_body(r):
-                label = f"{self.store.number('text', r['id'])}  (همان متن؛ لینک ندارد)  ·  {fa(r['sent_nolink'] or 0)}×"
-            else:
-                label = f"{self.store.number('text', r['id'])}  ⚠️ ندارد — بزن تا اضافه کنی"
-            buttons.append([_b(label, f"h:text:{r['id']}:{page}:{tab}")])
+            buttons.append([_b(f"{self.store.number('text', r['id'])}  {_short(ad_body(r) or r['body'], 22)}  ·  {fa(text_sends(r))}×{kicked}",
+                               f"h:text:{r['id']}:{page}")])
         kb = _kb(
-            tabs if rows else [],
             *buttons,
-            self._pager("texts", page, pages, suffix=f":{tab}"),
+            self._pager("texts", page, pages),
             [_b("➕ افزودن متن جدید", "h:in:text")],
             [_b("🏆 مقایسه متن‌ها", "h:trank")] if rows else [],
             [_b(*HOME_BTN)],
@@ -10489,31 +12060,31 @@ class Panel:
 
     def _numbers(self, r: dict[str, int] | None) -> str:
         if not r or not r["sent"]:
-            return "   <i>۳۰ روز اخیر: هنوز ارسالی نداشته</i>"
+            return "   <i>۱۴ روز اخیر: هنوز ارسالی نداشته</i>"
         rate = 100 * r["kicked"] / r["sent"]
-        return (f"   <i>۳۰ روز اخیر: {fa(r['sent'])} ارسال · 🗑 {fa(r['deleted'])} پاک‌شده · "
+        return (f"   <i>۱۴ روز اخیر: {fa(r['sent'])} ارسال · 🗑 {fa(r['deleted'])} پاک‌شده از {fa(r['checked'])} بررسی‌شده · "
                 f"🛑 {fa(r['kicked'])} اخراج/سکوت ({fa(rate, 1)}٪)</i>")
 
     async def v_text_rank(self) -> View:
         ranked, thin = await self.c.best_texts()
         lines = [
-            "🏆 <b>مقایسه متن‌ها</b>  <i>(۳۰ روز اخیر)</i>",
+            "🏆 <b>مقایسه متن‌ها</b>  <i>(۱۴ روز اخیر)</i>",
             _SEP,
-            "هرچه درصد اخراج/سکوت و پاک‌شدن کمتر، متن کم‌دردسرتر. هر نسخه (با لینک / بدون لینک) جدا حساب می‌شود؛ "
-            "فقط نسخه‌هایی با حداقل ۲۰ ارسال رتبه می‌گیرند.",
+            "هرچه درصد اخراج/سکوت و پاک‌شدن کمتر، متن کم‌دردسرتر. "
+            "فقط متن‌هایی با حداقل ۲۰ ارسال رتبه می‌گیرند. "
+            "پاک‌شدن حدود نیمی از ارسال‌ها بررسی می‌شود و درصدش از همان‌هاست.",
             "",
         ]
         medals = ["🥇", "🥈", "🥉"]
         buttons = []
-        for i, (rate, dele, tid, wl, r) in enumerate(ranked[:12]):
+        for i, (rate, dele, tid, r) in enumerate(ranked[:12]):
             badge = medals[i] if i < 3 else f"{fa(i + 1)}."
-            kind = "🔗" if wl else "🚫"
-            lines.append(f"{badge} {self.store.number('text', tid)} {kind} — 🛑 {fa(rate, 1)}٪ · 🗑 {fa(dele, 1)}٪ · {fa(r['sent'])} ارسال")
-            buttons.append([_b(f"{badge} متن {self.store.number('text', tid)} {kind}", f"h:text:{tid}:0:{'l' if wl else 'n'}")])
+            lines.append(f"{badge} {self.store.number('text', tid)} — 🛑 {fa(rate, 1)}٪ از {fa(r['sent'])} ارسال · 🗑 {deleted_share(dele, r['checked'])}")
+            buttons.append([_b(f"{badge} متن {self.store.number('text', tid)}", f"h:text:{tid}:0")])
         if not ranked:
-            lines.append("هنوز هیچ نسخه‌ای ۲۰ ارسال نداشته؛ چند روز بعد دوباره ببین.")
+            lines.append("هنوز هیچ متنی ۲۰ ارسال نداشته؛ چند روز بعد دوباره ببین.")
         if thin:
-            lines += ["", "<i>داده کم: " + "، ".join(f"{self.store.number('text', t)} {'🔗' if w else '🚫'} ({fa(r['sent'])})" for t, w, r in thin[:10]) + "</i>"]
+            lines += ["", "<i>داده کم: " + "، ".join(f"{self.store.number('text', t)} ({fa(r['sent'])})" for t, r in thin[:10]) + "</i>"]
         kb = _kb(*buttons[:8], [_b("🔙 متن‌ها", "h:texts:0"), _b(*HOME_BTN)])
         return View("\n".join(lines), kb)
 
@@ -10521,73 +12092,45 @@ class Panel:
         return await self.v_text_rank()
 
     async def r_texts(self, cq, args) -> View:
-        return await self.v_texts(_arg(args, 0), tab=args[1] if len(args) > 1 else "l")
+        return await self.v_texts(_arg(args, 0))
 
     @staticmethod
     def _clip(text: str, n: int = 1700) -> str:
         return text if len(text) <= n else text[:n] + "…"
 
-    async def v_text(self, text_id: int, page: int, tab: str = "l", header: str = "") -> View | None:
+    async def v_text(self, text_id: int, page: int, header: str = "") -> View | None:
         r = await self.store.text_by_id(text_id)
         if r is None:
             return None
         results = await self.store.text_results()
+        sent_body = ad_body(r)
         lines = [header] if header else []
         lines += [
             f"📝 <b>متن {self.store.number('text', r['id'])}</b>   <i>ساخته‌شده {ago(r['created_at'])}</i>",
             "",
-            f"🔗 <b>با لینک</b> — {fa(r['times_sent'] or 0)} بار ارسال",
-            self._numbers(results.get((text_id, True))),
-            f"<blockquote>{_esc(self._clip(r['body'] or ''))}</blockquote>",
+            f"📤 {fa(text_sends(r))} بار ارسال",
+            self._numbers(results.get(text_id)),
+            f"<blockquote>{_esc(self._clip(sent_body or r['body'] or ''))}</blockquote>",
         ]
-        if not AD_LINK_RE.search(r["body"] or ""):
-            lines.append("<i>ℹ️ این نسخه لینک یا آیدی ندارد.</i>")
-        lines += ["", f"🚫 <b>بدون لینک</b> — {fa(r['sent_nolink'] or 0)} بار ارسال"]
-        if nolink_body(r):
-            lines.append(self._numbers(results.get((text_id, False))))
-        if r["body_nolink"]:
-            lines.append(f"<blockquote>{_esc(self._clip(r['body_nolink']))}</blockquote>")
-        elif nolink_body(r):
-            lines.append("<i>همان متن بالا (لینک ندارد، پس همه‌جا قابل ارسال است).</i>")
-        else:
-            lines.append("⚠️ <i>ندارد؛ در گروه‌های بدون لینک از متن‌های دیگر استفاده می‌شود.</i>")
+        if sent_body is None:
+            lines.append("⚠️ این متن لینک یا آیدی @ دارد و ارسال نمی‌شود؛ ویرایشش کن.")
+        elif sent_body != r["body"]:
+            lines.append("<i>ℹ️ این متن قدیمی دو نسخه دارد؛ همین نسخهٔ بدون لینک ارسال می‌شود.</i>")
         bio = f"@{r['bio_username']}" if r["bio_username"] else "تنظیم نشده"
         lines += ["", f"👤 آی‌دی بایو: <code>{_esc(bio)}</code>"]
         lines.append(f"🎯 اطلاعات و هدف تبلیغ: {'ثبت شده' if r['ai_context'] else 'تنظیم نشده'}")
-        rows = [[
-            _b("✏️ ویرایش با لینک", f"h:in:tedl:{text_id}"),
-            _b("✏️ ویرایش بدون لینک" if r["body_nolink"] else "➕ افزودن بدون لینک", f"h:in:tedn:{text_id}"),
-        ]]
-        if r["body_nolink"]:
-            rows.append([_b("🗑 حذف نسخه بدون لینک", f"h:tdeln:{text_id}:{page}")])
+        rows = [[_b("✏️ ویرایش", f"h:in:tedl:{text_id}")]]
         rows.append([_b("👤 تنظیم آی‌دی بایو", f"h:in:tbio:{text_id}")])
         rows.append([_b("🎯 اطلاعات و هدف این تبلیغ", f"h:in:adfacts:{text_id}")])
-        rows.append([_b(f"🗑 حذف کل متن {self.store.number('text', text_id)}", f"h:tdel:{text_id}:{page}")])
-        rows.append([_b("🔙 متن‌ها", f"h:texts:{page}:{tab}"), _b(*HOME_BTN)])
+        rows.append([_b(f"🗑 حذف متن {self.store.number('text', text_id)}", f"h:tdel:{text_id}:{page}")])
+        rows.append([_b("🔙 متن‌ها", f"h:texts:{page}"), _b(*HOME_BTN)])
         return View("\n".join(lines), _kb(*rows))
 
     async def r_text(self, cq, args) -> View:
-        view = await self.v_text(_arg(args, 0), _arg(args, 1), args[2] if len(args) > 2 else "l")
+        view = await self.v_text(_arg(args, 0), _arg(args, 1))
         if view is None:
             view = await self.v_texts(_arg(args, 1))
             view.toast, view.alert = "این متن دیگر وجود ندارد.", True
-        return view
-
-    async def r_tdel_nolink(self, cq, args) -> View:
-        tid, page = _arg(args, 0), _arg(args, 1)
-        r = await self.store.text_by_id(tid)
-        if r is None or not r["body_nolink"]:
-            return await self.r_text(cq, args)
-        text = (f"🗑 <b>حذف نسخه بدون لینکِ متن {self.store.number('text', tid)}</b>\n\n"
-                f"<blockquote>{_esc(_short(r['body_nolink'], 300))}</blockquote>\n\n"
-                "نسخه با لینک می‌ماند. مطمئنی؟")
-        return View(text, _kb([_b("✅ بله، حذف کن", f"h:tdeln!:{tid}:{page}"), _b("✖️ انصراف", f"h:text:{tid}:{page}:n")]))
-
-    async def r_tdel_nolink_yes(self, cq, args) -> View:
-        tid, page = _arg(args, 0), _arg(args, 1)
-        await self.store.set_text(tid, clear_nolink=True)
-        view = await self.v_text(tid, page, "n") or await self.v_texts(page)
-        view.toast = "🗑 نسخه بدون لینک حذف شد"
         return view
 
     async def r_tdel(self, cq, args) -> View:
@@ -10596,8 +12139,8 @@ class Panel:
         if r is None:
             return await self.r_text(cq, args)
         text = (
-            f"🗑 <b>حذف کل متن {self.store.number('text', tid)}</b> (هر دو نسخه)\n\n"
-            f"<blockquote>{_esc(_short(r['body'], 300))}</blockquote>\n\n"
+            f"🗑 <b>حذف متن {self.store.number('text', tid)}</b>\n\n"
+            f"<blockquote>{_esc(_short(ad_body(r) or r['body'], 300))}</blockquote>\n\n"
             "مطمئنی؟"
         )
         kb = _kb([
@@ -10623,12 +12166,12 @@ class Panel:
     # -- groups ---------------------------------------------------------
 
     async def v_groups(self, page: int, header: str = "") -> View:
+        await self.store.plan_groups()
         rows = await self.store.all_groups()
         live = [r for r in rows if r["left_at"] is None]
         gone = len(rows) - len(live)
         pruning = sum(1 for r in live if r["prune_at"])
         today = await self.store.posts_today_all()
-        default = self.st.get("posts_per_group")
         per = self.GROUPS_PER_PAGE
         pages = max(1, -(-len(live) // per))
         page = max(0, min(page, pages - 1))
@@ -10641,7 +12184,7 @@ class Panel:
         ]
         if live:
             lines += ["", "<i>روی هر گروه بزن تا جزئیات و تنظیماتش باز شود.\n"
-                          "عدد کنار نام = ارسال امروز / سقف روزانه · 🔗 با لینک · 🚫 بدون لینک · ❔ نامشخص</i>"]
+                          "عدد کنار نام = ارسال امروز / سقف روزانه</i>"]
         else:
             lines += ["", "هنوز گروهی نیست. با «➕ افزودن گروه» لینک بفرست."]
         positions = {a["id"]: fa(n) for n, a in enumerate(await self.store.accounts(), 1)}
@@ -10650,15 +12193,12 @@ class Panel:
             lines.append("<i>عدد داخل [ ] = ردیف اکانتِ صاحب گروه در «👤 اکانت‌ها»</i>")
         buttons = []
         for g in live[page * per:(page + 1) * per]:
-            limit = g["daily_limit"] or default
+            limit = group_day_limit(g, self.st)
             done = today.get(g["chat_id"], 0)
             dot = "🔴" if done >= limit else "🟢"
             tag = f"[{positions.get(g['account_id'] or 1, '؟')}] " if multi else ""
-            lm = g["link_mode"] or "auto"
-            link = "🔗" if lm == "on" or (lm == "auto" and g["links_ok"] == 1) else (
-                "🚫" if lm == "off" or (lm == "auto" and g["links_ok"] == 0) else "❔")
             buttons.append([_b(
-                f"{dot} {tag}{_short(g['title'] or str(g['chat_id']), 22)}  ·  {fa(done)}/{fa(limit)} {link}",
+                f"{dot} {tag}{_short(g['title'] or str(g['chat_id']), 22)}  ·  {fa(done)}/{fa(limit)}",
                 f"h:grp:{g['chat_id']}:{page}",
             )])
         kb = _kb(
@@ -10689,13 +12229,13 @@ class Panel:
         return View("\n".join(lines), kb)
 
     async def v_group(self, chat_id: int, page: int) -> View | None:
+        await self.store.plan_groups()
         g = await self.store.group(chat_id)
         if g is None:
             return None
         live = g["left_at"] is None
-        default = self.st.get("posts_per_group")
         custom = g["daily_limit"] is not None
-        limit = g["daily_limit"] or default
+        limit = group_day_limit(g, self.st)
         per_day = (await self.store.group_activity()).get(chat_id)
         today = await self.store.posts_today(chat_id)
         watched = await self.store.is_vpn_approved(chat_id)
@@ -10708,25 +12248,14 @@ class Panel:
             f"🤖 اکانت: <b>{_esc(owner['label'] if owner else '?')}</b>",
             f"👤 اعضا: <b>{fa(g['members'] or 0)}</b>",
             "💬 پیام روزانه: " + (f"<b>~{fa(per_day)}</b>" if per_day is not None else "<i>هنوز داده‌ای نیست</i>"),
-            f"📤 ارسال امروز: <b>{fa(today)}</b> از {fa(limit)}" + ("" if custom else " <i>(پیش‌فرض)</i>"),
+            f"📤 ارسال امروز: <b>{fa(today)}</b> از {fa(limit)}" + ("" if custom else " <i>(سقف امروز)</i>"),
             f"📈 کل ارسال‌ها: {fa(g['posts_total'] or 0)}",
             f"🕐 آخرین ارسال: {ago(g['last_post_at'])}",
             f"🔎 پایش سرنخ: {'روشن' if watched else 'خاموش'}",
         ]
-        mode = g["link_mode"] or "auto"
-        if mode == "on":
-            lines.append("🔗 لینک: همیشه نسخه با لینک <i>(دستی)</i>")
-        elif mode == "off":
-            lines.append("🚫 لینک: همیشه نسخه بدون لینک <i>(دستی)</i>")
-        elif g["links_ok"] == 1:
-            lines.append(f"🔗 لینک: مجاز <i>({_esc(g['links_note'] or 'تشخیص خودکار')})</i>")
-        elif g["links_ok"] == 0:
-            lines.append(f"🚫 لینک: ممنوع <i>({_esc(g['links_note'] or 'تشخیص خودکار')})</i>")
-        else:
-            lines.append("❔ لینک: هنوز مشخص نیست — " + (
-                "اولین ارسال با لینک امتحان می‌شود" if self.st.get("link_probe") else "فعلاً بدون لینک"))
-        if g["deleted_posts"]:
-            lines.append(f"🗑 پیام‌های پاک‌شده‌ی ما در این گروه: {fa(g['deleted_posts'])}")
+        checked, deleted = await self.store.group_deletions(chat_id)
+        if deleted:
+            lines.append(f"🗑 پیام‌های پاک‌شده‌ی ما در این گروه: {fa(deleted)} از {fa(checked)} بررسی‌شده <i>(۱۴ روز اخیر)</i>")
         if g["muted_until"] == PERMANENT_MUTE.isoformat(timespec="seconds"):
             lines.append("🔇 اجازه نوشتن نداریم؛ منتظر رفع محدودیت گروه هستیم.")
         elif g["muted_until"] and g["muted_until"] > utcnow():
@@ -10750,12 +12279,7 @@ class Panel:
                 _b("➕", f"h:glim:{chat_id}:{page}:1"),
             ])
             if custom:
-                rows.append([_b(f"↺ برگرد به پیش‌فرض ({fa(default)})", f"h:glim:{chat_id}:{page}:0")])
-            rows.append([
-                _b(("● " if mode == "auto" else "") + "🤖 خودکار", f"h:glink:{chat_id}:{page}:auto"),
-                _b(("● " if mode == "on" else "") + "🔗 با لینک", f"h:glink:{chat_id}:{page}:on"),
-                _b(("● " if mode == "off" else "") + "🚫 بدون لینک", f"h:glink:{chat_id}:{page}:off"),
-            ])
+                rows.append([_b("↺ برگرد به سقف تصادفی روزانه", f"h:glim:{chat_id}:{page}:0")])
             rows.append([_b(f"🔎 پایش سرنخ: {'روشن ✅' if watched else 'خاموش'}",
                             f"h:gvpn:{chat_id}:{page}")])
             rows.append([_b("📌 نگه‌داشته شده ✅" if g["keep"] else ("✋ خارج نشو، نگه‌دار" if g["prune_at"] else "📌 نگه‌دار"),
@@ -10771,17 +12295,19 @@ class Panel:
             view.toast, view.alert = "این گروه دیگر در فهرست نیست.", True
         return view
 
+    GROUP_LIMIT_MAX = 20  # a limit set for one group replaces the drawn cap and may be above it
+
     async def r_glim(self, cq, args) -> View:
         chat_id, page, delta = _arg(args, 0), _arg(args, 1), _arg(args, 2)
         g = await self.store.group(chat_id)
         if g is None:
             return await self.r_group(cq, args)
-        _, _, lo, hi, _ = Settings.FIELDS["posts_per_group"]
+        lo, hi = 1, self.GROUP_LIMIT_MAX
         if delta == 0:
             await self.store.set_group_limit(chat_id, None)
-            toast = "سقف به پیش‌فرض برگشت"
+            toast = "سقف تصادفی روزانه برگشت"
         else:
-            current = g["daily_limit"] or self.st.get("posts_per_group")
+            current = group_day_limit(g, self.st)
             new = max(lo, min(hi, current + delta))
             if new == current:
                 return View(toast=f"سقف باید بین {fa(lo)} و {fa(hi)} باشد")
@@ -10789,15 +12315,6 @@ class Panel:
             toast = f"سقف روزانه: {fa(new)}"
         view = await self.v_group(chat_id, page)
         view.toast = toast
-        return view
-
-    async def r_glink(self, cq, args) -> View:
-        chat_id, page = _arg(args, 0), _arg(args, 1)
-        mode = args[2] if len(args) > 2 and args[2] in ("auto", "on", "off") else "auto"
-        await self.store.set_link_mode(chat_id, mode)
-        view = await self.v_group(chat_id, page) or await self.v_groups(page)
-        view.toast = {"auto": "🤖 ربات خودش تشخیص می‌دهد", "on": "🔗 همیشه با لینک",
-                      "off": "🚫 همیشه بدون لینک"}[mode]
         return view
 
     async def r_report_now(self, cq, args) -> View:
@@ -10843,12 +12360,6 @@ class Panel:
         n = await self.store.clear_prunes()
         view = await self.v_prune()
         view.toast = f"✋ خروج از {fa(n)} گروه لغو شد (دور بعد دوباره بررسی می‌شوند)"
-        return view
-
-    async def r_link_reset(self, cq, args) -> View:
-        n = await self.store.reset_link_detection()
-        view = await self.v_setcat("link")
-        view.toast = f"🔄 تشخیص لینک برای {fa(n)} گروه از اول انجام می‌شود"
         return view
 
     async def r_gvpn(self, cq, args) -> View:
@@ -11084,6 +12595,227 @@ class Panel:
         view.toast = f"🗑 {path.name} حذف شد" if path else "پیدا نشد"
         return view
 
+    # -- profile photos: owner 0 is the shared pool, otherwise an account id --
+
+    PHOTOS_PER_PAGE = 10  # as many as one Telegram album
+    PHOTO_BATCH_WAIT = 1.5  # seconds without a new photo before one answer is sent for all
+
+    async def _photo_owner(self, args: list[str]) -> tuple[int, str] | None:
+        """(id, name) of the pool a button is about; None if the account is gone."""
+        owner = _arg(args, 0, -1)
+        if owner == 0:
+            return 0, "همگانی"
+        row = await self.store.account(owner)
+        return None if row is None or row["removed_at"] else (owner, row["label"])
+
+    async def v_photos(self, owner: int, page: int = 0, header: str = "") -> View | None:
+        found = await self._photo_owner([str(owner)])
+        if found is None:
+            return None
+        photos, size = list_photos(owner), self.PHOTOS_PER_PAGE
+        pages = max(1, math.ceil(len(photos) / size))
+        page = max(0, min(page, pages - 1))
+        lines = [header] if header else []
+        lines += ["📷 <b>عکس‌های همگانی</b>" if not owner else f"📷 <b>عکس‌های {_esc(found[1])}</b>", _SEP]
+        lines.append(f"{fa(len(photos))} عکس" if photos else "هنوز عکسی نیست. با «➕ افزودن عکس» چندتا بفرست.")
+        lines += ["", "<i>" + (
+            "اکانت‌هایی که عکس اختصاصی ندارند از این عکس‌ها استفاده می‌کنند." if not owner else
+            "تا وقتی این اکانت عکس اختصاصی دارد، فقط از همین‌ها استفاده می‌کند؛ وگرنه از عکس‌های همگانی."
+        ) + f"\nعکس هر اکانت هر {fa(PHOTO_GAP_HOURS[0])} تا {fa(PHOTO_GAP_HOURS[1])} ساعت، بیرون از ساعات سکوت عوض می‌شود.</i>"]
+        rows = [[_b(f"🖼 {fa(n)}  ·  {fa(math.ceil(photo.stat().st_size / 1024))} KB", f"h:photo:{owner}:{photo_ref(photo)}")]
+                for n, photo in enumerate(photos[page * size:(page + 1) * size], page * size + 1)]
+        rows.append(self._pager(f"photos:{owner}", page, pages))
+        rows.append([_b("➕ افزودن عکس", f"h:in:photo:{owner}")]
+                    + ([_b("👁 پیش‌نمایش", f"h:photoshow:{owner}:{page}")] if photos else []))
+        if owner:
+            rows.append([_b("🔄 همین حالا عوض کن", f"h:photonow:{owner}")])
+        rows.append([_b("🔙 این اکانت", f"h:acc:{owner}") if owner else _b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
+        return View("\n".join(lines), _kb(*rows))
+
+    async def v_proxy_cfg(self, header: str = "") -> View:
+        configs = await self.store.live_proxy_configs()
+        url = await self.mgr.proxy_source_url()
+        lines = [header] if header else []
+        lines += ["🔌 <b>کانفیگ‌های پروکسی</b>", _SEP,
+                  f"{fa(len(configs))} کانفیگ زنده",
+                  "لینک اشتراک: تنظیم شده ✅" if url else "لینک اشتراک: تنظیم نشده"]
+        spots: dict[str, int] = {}
+        for row in configs:
+            name = row["location"] or row["host"] or "?"
+            spots[str(name)] = spots.get(str(name), 0) + 1
+        if spots:
+            lines.append("")
+            lines += [f"• {_esc(name[:48])} — {fa(count)}" for name, count in list(spots.items())[:25]]
+        lines += ["", "<i>می‌توانی چند لینک vless (هر خط یکی) یا یک لینک اشتراک https بفرستی؛ "
+                      "کانفیگ تازه خودش تشخیص داده می‌شود.</i>"]
+        kb = _kb([_b("➕ افزودن کانفیگ / لینک ساب", "h:in:proxycfg"), _b("🔄 دریافت از ساب", "h:proxyfetch")],
+                 [_b("🔙 اکانت‌ها", "h:accs"), _b(*HOME_BTN)])
+        return View("\n".join(lines), kb)
+
+    async def r_proxy_cfg(self, cq, args) -> View:
+        return await self.v_proxy_cfg()
+
+    async def r_proxy_fetch(self, cq, args) -> View:
+        if not await self.mgr.proxy_source_url():
+            view = await self.v_proxy_cfg("⚠️ اول یک لینک اشتراک بده.")
+            view.toast, view.alert = "لینک اشتراک تنظیم نشده", True
+            return view
+        self.mgr._source_tried = float("-inf")
+        self.mgr._source_done = float("-inf")
+        fetched = await self.mgr.source_round()
+        live = len(await self.store.live_proxy_configs())
+        if fetched:
+            view = await self.v_proxy_cfg(f"🔄 دریافت انجام شد: {fa(fetched)} کانفیگ ({fa(live)} زنده).")
+            view.toast = "🔄 دریافت شد"
+        else:
+            view = await self.v_proxy_cfg(f"⚠️ دریافت از ساب جواب نداد؛ {fa(live)} کانفیگ قبلی سر جایشان‌اند.")
+            view.toast, view.alert = "⚠️ دریافتی انجام نشد", True
+        return view
+
+    async def _take_proxy_cfg(self, m: Message) -> tuple[View, bool]:
+        body = (m.text or "").strip()
+        if not body:
+            return View("⚠️ این پیام متنی نداشت؛ دوباره بفرست."), False
+        if body == "-":
+            await self.store.set("proxy_subscription_url", "")
+            return await self.v_proxy_cfg("✅ لینک اشتراک پاک شد."), True
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        urls = [line for line in lines if line.startswith(("http://", "https://"))]
+        vless = [line for line in lines if line.startswith("vless://")]
+        if len(urls) > 1 or any(any(ch.isspace() for ch in line) for line in urls):
+            return View("⚠️ لینک اشتراک باید یک خط بدون فاصله باشد؛ خط‌های vless را جدا بفرست."), False
+        added = 0
+        if vless:
+            configs = parse_subscription("\n".join(vless))
+            if not configs:
+                return View("⚠️ کانفیگ معتبری پیدا نشد؛ چند لینک vless یا لینک اشتراک بفرست."), False
+            added = await self.store.save_proxy_configs(configs, keep_others=True, source="manual")
+        if urls:
+            await self.store.set("proxy_subscription_url", urls[0])
+            self.mgr._source_tried = float("-inf")
+            self.mgr._source_done = float("-inf")
+            fetched = await self.mgr.source_round()
+            live = len(await self.store.live_proxy_configs())
+            head = f"✅ لینک اشتراک ذخیره شد ({fa(fetched)} کانفیگ دریافت شد، {fa(live)} زنده)."
+            if added:
+                head += f"\n✅ {fa(added)} کانفیگ دستی هم اضافه شد."
+            return await self.v_proxy_cfg(head), True
+        return await self.v_proxy_cfg(f"✅ {fa(added)} کانفیگ تازه اضافه شد."), True
+
+    async def _photos_or_accounts(self, args: list[str], toast: str = "", alert: bool = False) -> View:
+        view = await self.v_photos(_arg(args, 0, -1), _arg(args, 1))
+        if view is None:
+            view, toast, alert = await self.v_accounts(), "این اکانت دیگر وجود ندارد.", True
+        view.toast, view.alert = toast, alert
+        return view
+
+    async def _find_photo(self, args: list[str]) -> Path | None:
+        if len(args) != 2 or await self._photo_owner(args) is None:
+            return None
+        return next((path for path in list_photos(_arg(args, 0)) if photo_ref(path) == args[1]), None)
+
+    async def r_photos(self, cq, args) -> View:
+        return await self._photos_or_accounts(args)
+
+    async def r_photo(self, cq, args) -> View:
+        path = await self._find_photo(args)
+        if path is None:
+            return await self._photos_or_accounts(args[:1], "این عکس دیگر وجود ندارد.", True)
+        owner, info = args[0], path.stat()
+        added = datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat()
+        return View(
+            f"🖼 <b>{_esc(path.name)}</b>\n"
+            f"حجم: {fa(math.ceil(info.st_size / 1024))} KB   ·   افزوده‌شده: {ago(added)}",
+            _kb([_b("👁 پیش‌نمایش", f"h:photoshow:{owner}:{photo_ref(path)}"), _b("🗑 حذف", f"h:photodel:{owner}:{photo_ref(path)}")],
+                [_b("🔙 عکس‌ها", f"h:photos:{owner}"), _b(*HOME_BTN)]))
+
+    async def r_photo_show(self, cq, args) -> View:
+        """Send one photo, or a page of them with the numbers of the list."""
+        path = await self._find_photo(args)
+        if path is not None:
+            await self.bot.send_photos(cq.from_user.id, [path], [path.name])
+            return View(toast="👁 ارسال شد")
+        page = _arg(args, 1, -1)
+        photos = list_photos(_arg(args, 0)) if page >= 0 and await self._photo_owner(args) else []
+        start = page * self.PHOTOS_PER_PAGE
+        photos = photos[start:start + self.PHOTOS_PER_PAGE]
+        if not photos:
+            return View(toast="عکس پیدا نشد", alert=True)
+        await self.bot.send_photos(cq.from_user.id, photos, [f"🖼 {fa(n)}" for n in range(start + 1, start + 1 + len(photos))])
+        return View(toast="👁 ارسال شد")
+
+    async def r_photo_delete(self, cq, args) -> View:
+        path = await self._find_photo(args)
+        if path is None:
+            return await self.r_photo(cq, args)
+        return View(
+            f"🗑 <b>حذف عکس</b>\n\n«{_esc(path.name)}» حذف شود؟ عکس پروفایل فعلی اکانت‌ها تغییری نمی‌کند.",
+            _kb([_b("✅ بله، حذف کن", f"h:photodel!:{args[0]}:{photo_ref(path)}"),
+                 _b("✖️ انصراف", f"h:photo:{args[0]}:{photo_ref(path)}")]))
+
+    async def r_photo_delete_yes(self, cq, args) -> View:
+        path = await self._find_photo(args)
+        if path is not None:
+            path.unlink(missing_ok=True)
+        return await self._photos_or_accounts(args[:1], "🗑 عکس حذف شد" if path else "پیدا نشد")
+
+    async def r_photo_now(self, cq, args) -> View:
+        account_id = _arg(args, 0)
+        done, reason = await self.mgr.change_photo(account_id)
+        view = await self.v_account(account_id) or await self.v_accounts()
+        view.toast, view.alert = ("📷 عکس پروفایل عوض شد" if done else f"⚠️ {reason}"), not done
+        return view
+
+    async def _photo_section(self, row: sqlite3.Row) -> tuple[list[str], list[list]]:
+        """Lines and buttons about the account's profile photo."""
+        account_id = row["id"]
+        own, shared = len(list_photos(account_id)), len(list_photos(0))
+        source = f"اختصاصی ({fa(own)})" if own else f"همگانی ({fa(shared)})" if shared else "هنوز عکسی اضافه نشده"
+        lines = [f"📷 <b>عکس پروفایل:</b> {source}"]
+        if own or shared:
+            at = row["next_photo_at"]
+            upcoming = _until(datetime.fromtimestamp(at, timezone.utc).isoformat()) if at else "هنوز برنامه‌ریزی نشده"
+            lines.append(f"   آخرین تغییر: {ago(await self.store.photo_set_at(account_id))}  ·  بعدی: {upcoming}")
+        rows = [[_b("📷 عکس‌های این اکانت", f"h:photos:{account_id}")]]
+        if own or shared:
+            rows[0].append(_b("🔄 همین حالا عوض کن", f"h:photonow:{account_id}"))
+        return lines, rows
+
+    async def _take_photo(self, m: Message, owner: int, waiting: tuple[str, float, int]) -> None:
+        """Save one photo; the last one of a batch answers for all of them."""
+        key = (m.chat.id, m.from_user.id)
+        batch = self._photo_batches.setdefault((*key, waiting[0]), {"active": 0, "seen": 0, "saved": 0, "same": 0, "bad": []})
+        batch["active"] += 1
+        try:
+            if await self._photo_owner([str(owner)]) is None:
+                raise ValueError("این اکانت دیگر وجود ندارد")
+            batch["saved" if await self.c.save_photo(m, owner) else "same"] += 1
+        except ValueError as error:
+            batch["bad"].append(str(error))
+        except Exception as error:
+            log.warning("photo upload failed (%s)", type(error).__name__)
+            batch["bad"].append("دریافت فایل کامل نشد")
+        finally:
+            batch["active"] -= 1
+            batch["seen"] += 1
+        if (current := self._waiting.get(key)) and current[0] == waiting[0]:  # not after «پایان»
+            self._waiting[key] = (current[0], time.monotonic() + self.INPUT_TTL, current[2])
+        seen = batch["seen"]
+        await asyncio.sleep(self.PHOTO_BATCH_WAIT)
+        if batch["active"] or batch["seen"] != seen:
+            return
+        self._photo_batches.pop((*key, waiting[0]), None)
+        lines = [f"✅ {fa(batch['saved'])} عکس ذخیره شد."] if batch["saved"] else []
+        if batch["same"]:
+            lines.append(f"↪️ {fa(batch['same'])} عکس تکراری بود.")
+        lines += [f"⚠️ {fa(batch['bad'].count(reason))} مورد ذخیره نشد: {reason}." for reason in dict.fromkeys(batch["bad"])]
+        if self._waiting.get(key, ("",))[0] == waiting[0]:
+            lines.append("\n<i>عکس بعدی را بفرست، یا «✔️ پایان».</i>")
+            buttons = [_b(self.STEP_LABEL["photo"], f"h:cancel:{waiting[0]}")]
+        else:
+            buttons = [_b("🔙 عکس‌ها", f"h:photos:{owner}"), _b(*HOME_BTN)]
+        await m.answer("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=_kb(buttons))
+
     # -- settings -------------------------------------------------------
 
     def fmt(self, key: str) -> str:
@@ -11094,8 +12826,6 @@ class Panel:
             return "خاموش" if not value else ("هر روز" if value == 1 else f"هر {fa(value)} روز")
         if key == "lead_reply_pv":
             return "پیوی" if value else "ریپلای در گروه"
-        if key == "link_probe":
-            return "اول با لینک امتحان شود" if value else "بدون لینک تا مشخص شود"
         if key in Settings.BOOLEAN:
             return "روشن" if value else "خاموش"
         if key == "lead_cooldown_h" and not value:
@@ -11122,7 +12852,7 @@ class Panel:
             f"فاصله {fa(st.get('join_gap_min'))} تا {fa(st.get('join_gap_max'))} دقیقه",
             f"🎤 ویس: {fa(st.get('voice_pct'))}٪ ارسال‌ها",
             f"🧹 پاکسازی کم‌فعالیت‌ها: {self.fmt('auto_leave')}",
-            f"🔗 ارسال لینک‌دار: {self.fmt('ad_links')}  ·  👤 تغییر بایو: {self.fmt('ad_bio')}",
+            f"👤 تغییر بایو: {self.fmt('ad_bio')}",
             f"⏱ حداقل ۱۰ دقیقه بین تبلیغ‌ها: {self.fmt('ad_gap_floor')}",
             f"🌱 گرم‌کردن اکانت جدید: {self.fmt('warmup_days')} از {self.fmt('warmup_start')}  ·  ترمز خودکار: {self.fmt('auto_brake')}",
             f"🤖 جواب خودکار رایگان: {self.fmt('free_reply')}  ·  📬 گزارش: {self.fmt('report_on')} ساعت {self.fmt('report_hour')}  ·  💾 بکاپ: {self.fmt('backup_days')}",
@@ -11139,7 +12869,7 @@ class Panel:
         return await self.v_settings()
 
     async def v_setcat(self, cat: str) -> View:
-        emoji, title, keys = self.CATEGORIES.get(cat, self.CATEGORIES["post"])
+        emoji, title, keys = self.CATEGORIES[cat]
         st = self.st
         lines = [f"{emoji} <b>تنظیمات › {title}</b>", _SEP]
         for key in keys:
@@ -11164,8 +12894,8 @@ class Panel:
                 "",
                 "• از همان اکانتی که پیام را دیده، به‌صورت ریپلای روی پیام همان نفر در گروه",
                 "• هر نفر حداکثر یک بار در هر بازه سرنخ (مثل گزارش‌ها)",
-                "• بین دو جواب خودکار هر اکانت حداقل ۳۰ ثانیه فاصله",
-                "• اگر متن لینک یا آیدی دارد، در گروه‌هایی که لینک ممنوع است فرستاده نمی‌شود تا اکانت سکوت نشود",
+                "• بین دو جواب خودکار هر اکانت حداقل ۳۰ ثانیه فاصله؛ در زمان استراحت اکانت، ۶۰ ثانیه",
+                "• متن نباید لینک یا آیدی @ داشته باشد؛ وگرنه فرستاده نمی‌شود تا اکانت سکوت نشود",
                 f"• گزارش این درخواست‌ها به گروه مدیریت جداگانه است: {self.fmt('lead_free')}",
             ]
         elif cat == "report":
@@ -11177,20 +12907,6 @@ class Panel:
                 f"آخرین گزارش: {jalali_label(last_r) if last_r else 'هنوز نه'}",
                 f"آخرین بکاپ: {ago(last_b) if last_b else 'هنوز نه'}",
                 "<i>نشست اکانت‌ها و .env داخل بکاپ نیست؛ آن‌ها دسترسی کامل به اکانت‌ها هستند.</i>",
-            ]
-        elif cat == "link":
-            ls = await self.store.link_summary()
-            lines += [
-                "",
-                self.HINTS["ad_links"],
-                "آی‌دی بایو را در صفحهٔ هر متن تبلیغ وارد کن. روشن کردن تغییر بایو، بایوی حساب فرستنده را با آن آی‌دی جایگزین می‌کند.",
-                "", f"گروه‌ها: 🔗 {fa(ls['yes'])} با لینک  ·  🚫 {fa(ls['no'])} بدون لینک  ·  ❔ {fa(ls['unknown'])} نامشخص",
-                "",
-                "<b>تشخیص خودکار:</b>",
-                "۱. قبل از اولین ارسال، قوانین و ۴۰ پیام آخر گروه خوانده می‌شود (فقط خواندن).",
-                "۲. بعد از هر ارسالِ لینک‌دار، یک و نیم دقیقه بعد چک می‌شود پیام هنوز هست یا پاک شده؛ "
-                "اگر پاک شده باشد، آن گروه از آن به بعد نسخه بدون لینک می‌گیرد.",
-                "برای هر گروه هم می‌شود در صفحه خودش دستی «همیشه با لینک» یا «همیشه بدون لینک» گذاشت.",
             ]
         elif cat == "warm":
             warming = [p.label for p in self.mgr.online() if p.speed.warm_day is not None]
@@ -11238,6 +12954,7 @@ class Panel:
                 "<b>قانون‌ها:</b>",
                 f"• فقط گروهی که حداقل {fa(max(3, self.cfg.judge_after_days))} روز عضوش بوده‌ایم",
                 "• کم‌پیام بودن قبل از خروج از خود تلگرام هم چک می‌شود",
+                "• بعد از هفتهٔ اول عضویت، گروهی که از حداقل ۶ تبلیغِ بررسی‌شده در ۱۴ روز اخیر، نصف یا بیشترش پاک شده هم در صف خروج می‌رود",
                 "• گروه «📌 نگه‌دار» شده و گروهی که در ۳۰ روز اخیر سرنخ داده دست نمی‌خورد",
                 "• اول خبر می‌دهد و ۲۴ ساعت صبر می‌کند؛ حداکثر ۱۰ خروج در روز برای هر اکانت",
                 "",
@@ -11259,8 +12976,6 @@ class Panel:
             rows.append([_b(f"{label}:  {self.fmt(key)}", f"h:hint:{key}")])
             rows.append([_b(f"➖ {fa(step)}", f"h:setn:{key}:-1"), _b(f"➕ {fa(step)}", f"h:setn:{key}:1")])
         rows.append([_b("↺ بازگشت به پیش‌فرض", f"h:setrst:{cat}")])
-        if cat == "link":
-            rows.insert(-1, [_b("🔄 تشخیص دوباره همه گروه‌ها", "h:lreset")])
         if cat == "prune":
             rows.insert(-1, [_b("🧹 گروه‌های در صف خروج", "h:prune")])
         if cat == "free":
@@ -11280,8 +12995,14 @@ class Panel:
             rows.append([_b("🔙 تنظیمات", "h:set"), _b(*HOME_BTN)])
         return View("\n".join(lines), _kb(*rows))
 
+    @staticmethod
+    def _old_menu() -> View:
+        """The answer to a button of a settings section that no longer exists."""
+        return View(toast="این منو قدیمی است. دوباره /start را بزن.", alert=True)
+
     async def r_setcat(self, cq, args) -> View:
-        return await self.v_setcat(args[0] if args else "post")
+        cat = args[0] if args else "post"
+        return await self.v_setcat(cat) if cat in self.CATEGORIES else self._old_menu()
 
     async def v_conversion(self) -> View:
         counts = {row["destination"]: (row["referred"], row["joined"]) for row in await self.store.q(
@@ -11403,7 +13124,7 @@ class Panel:
         key = args[0] if args else ""
         direction = 1 if _arg(args, 1, 1) > 0 else -1
         if key not in Settings.FIELDS:
-            return View(toast="تنظیم نامعتبر", alert=True)
+            return self._old_menu()
         _, _, lo, hi, step = Settings.FIELDS[key]
         current = self.st.get(key)
         if key in self.HOURS:
@@ -11455,7 +13176,9 @@ class Panel:
         return view
 
     async def r_setrst(self, cq, args) -> View:
-        cat = args[0] if args and args[0] in self.CATEGORIES else "post"
+        cat = args[0] if args else ""
+        if cat not in self.CATEGORIES:  # never reset another section instead
+            return self._old_menu()
         await self.st.reset(self.CATEGORIES[cat][2])
         if cat == "ai":
             self.c.clear_ai_drafts()
@@ -11478,23 +13201,26 @@ class Panel:
         "join": ("📥 <b>افزودن گروه</b>",
                  "لینک گروه را بفرست. چند لینک هم در یک پیام می‌شود، "
                  "یا یک پست فوروارد کن که لینک دارد."),
+        "photo": ("📷 <b>افزودن عکس پروفایل</b>",
+                  "یک یا چند عکس را با هم بفرست؛ فقط <code>.jpg</code> و <code>.png</code> تا ۱۰ مگابایت.\n"
+                  "برای حفظ کیفیت، عکس را به‌صورت فایل بفرست."),
         "voice": ("🎤 <b>افزودن ویس</b>",
                   "یک ویس یا فایل صوتی بفرست."),
-        "text": ("📝 <b>افزودن متن جدید</b> — مرحله ۱ از ۲",
-                 "نسخه <b>با لینک</b> را بفرست (با آیدی یا لینک کانال/ربات).\n\nبعدش نسخه بدون لینک را می‌پرسم."),
-        "tnl": ("🚫 <b>نسخه بدون لینک</b> — مرحله ۲ از ۲",
-                "همین تبلیغ را <b>بدون هیچ لینک و آیدی @</b> بفرست؛ مثلاً به‌جای آیدی بنویس «پیوی پیام بدید».\n"
-                "این نسخه در گروه‌هایی فرستاده می‌شود که لینک را پاک می‌کنند."),
-        "tedl": ("✏️ <b>ویرایش نسخه با لینک</b>", "متن جدید را بفرست؛ جای نسخه فعلی را می‌گیرد."),
-        "tedn": ("✏️ <b>نسخه بدون لینک</b>", "متن جدید را <b>بدون لینک و آیدی @</b> بفرست؛ جای نسخه فعلی را می‌گیرد."),
+        "proxycfg": ("🔌 <b>افزودن کانفیگ پروکسی</b>",
+                     "چند لینک <code>vless://</code> (هر خط یکی) یا یک لینک اشتراک <code>https://</code> بفرست؛ "
+                     "خودش تشخیص می‌دهد. کانفیگ‌های تازه به فهرست زنده اضافه می‌شوند."),
+        "text": ("📝 <b>افزودن متن جدید</b>",
+                 "متن تبلیغ را <b>بدون لینک و آیدی @</b> بفرست؛ مثلاً به‌جای آیدی بنویس «پیوی پیام بدید»."),
+        "tedl": ("✏️ <b>ویرایش متن</b>",
+                 "متن جدید را <b>بدون لینک و آیدی @</b> بفرست؛ جای متن فعلی را می‌گیرد."),
         "tbio": ("👤 <b>آی‌دی بایو برای این تبلیغ</b>",
                  "آی‌دی یا لینک عمومی کانال را بفرست، مثلاً <code>@YourChannel</code>. برای پاک کردن آی‌دی، <code>-</code> بفرست."),
         "adfacts": ("🎯 <b>اطلاعات و هدف این تبلیغ</b>",
                     "نام سرویس یا کانال، مخاطب، قیمت یا شرایط واقعی و هدف پاسخ را در یک پیام بفرست. "
                     "می‌توانی چند خط بنویسی. برای پاک کردن، <code>-</code> بفرست."),
         "freetxt": ("🤖 <b>متن جواب خودکار به درخواست رایگان</b>",
-                    "متن را بفرست؛ مثلاً معرفی ربات کانفیگ رایگانت. هرجا <code>{name}</code> بنویسی اسم همان نفر جایش می‌نشیند.\n\n"
-                    "مثال: <code>سلام {name} جان 🌹 کانفیگ رایگان و تست‌شده رو از @YourFreeBot بگیر</code>"),
+                    "متن را <b>بدون لینک و آیدی @</b> بفرست. هرجا <code>{name}</code> بنویسی اسم همان نفر جایش می‌نشیند.\n\n"
+                    "مثال: <code>سلام {name} جان 🌹 کانفیگ رایگان و تست‌شده داریم؛ پیوی پیام بده</code>"),
         "leadapi": ("🔗 <b>آدرس API مدل</b>",
                     "آدرس OpenAI-compatible را بفرست، مثل <code>http://127.0.0.1:8080/v1</code>. "
                     "برای پاک کردن آدرس، <code>-</code> بفرست."),
@@ -11534,11 +13260,14 @@ class Panel:
                          "شمارهٔ اکانتی رو که الان در تلگرام گوشی فعاله با کد کشور بفرست. "
                          "برای اسکن، تصویر QR رو روی یک دستگاه دیگه باز کن."),
     }
-    BACK_OF = {
-        "text": "h:texts:0", "join": "h:queue", "source": "h:sources:0",
-        "coopgroup": "h:cgroups:0", "voice": "h:voices",
-    }
-    STEP_LABEL = {"tnl": "⏭ بعداً اضافه می‌کنم", "radar": "✔️ پایان"}
+    STEP_LABEL = {"radar": "✔️ پایان", "photo": "✔️ پایان"}
+
+    #: Prompts that take even an answer that looks like an API hash: it never reaches
+    #: customers, groups or the AI. "tedl" is the exception: an edited ad is published.
+    UNPUBLISHED_INPUTS = frozenset({
+        "accountapi", "acc_phone", "acc_qr_phone", "acc_email", "acc_email_code", "acc_code", "acc_pass",
+        "join", "source", "coopgroup", "leadapi", "leadmodel", "tedl",
+    })
 
     def waiting_for(self, chat_id: int, user_id: int) -> str | None:
         """The open prompt in this chat, if it has not run out."""
@@ -11564,6 +13293,24 @@ class Panel:
             return False
         return True
 
+    def _watch_login(self, key: tuple[int, int]) -> None:
+        """End the login of this prompt when its time is up, so that it does not keep a proxy."""
+        flow = self.mgr.logins.get(key[1])
+        if flow is not None and flow.expiry is None:
+            flow.expiry = asyncio.create_task(self._expire_login(key, flow))
+
+    async def _expire_login(self, key: tuple[int, int], flow: LoginFlow) -> None:
+        while self.mgr.logins.get(key[1]) is flow:
+            waiting = self._waiting.get(key)
+            is_login = waiting is not None and waiting[0].startswith("acc_")
+            left = waiting[1] - time.monotonic() if is_login else 0
+            if left > 0:
+                await asyncio.sleep(left)
+                continue
+            if is_login:
+                self._waiting.pop(key, None)
+            await self.mgr.login_cancel(key[1], expected=flow)
+
     async def r_input(self, cq, args) -> View:
         mode = ":".join(args)
         base, _, arg = mode.partition(":")
@@ -11578,12 +13325,14 @@ class Panel:
             row = await self.store.account(_arg([arg], 0))
             if row is None or row["removed_at"]:
                 return View(toast="این اکانت فعال نیست.", alert=True)
-        elif base in ("tedl", "tedn", "adfacts"):
+        elif base in ("tedl", "adfacts"):
             r = await self.store.text_by_id(_arg([arg], 0))
             if r is None:
                 return View(toast="این متن دیگر وجود ندارد.", alert=True)
-            field = {"tedl": "body", "tedn": "body_nolink", "adfacts": "ai_context"}[base]
-            now = r[field]
+            now = (ad_body(r) or r["body"]) if base == "tedl" else r["ai_context"]
+        elif base == "photo":
+            if await self._photo_owner([arg]) is None:
+                return View(toast="این اکانت دیگر وجود ندارد.", alert=True)
         elif base == "leadfacts":
             now = await self.c.lead_ai.business_context()
         elif base in ("aibusiness", "aibizterms", "aibiztone") and (business_id := _arg([arg], 0)):
@@ -11612,11 +13361,8 @@ class Panel:
     async def r_cancel(self, cq, args) -> View:
         self._waiting.pop((cq.message.chat.id, cq.from_user.id), None)
         mode, _, arg = ":".join(args).partition(":")
-        if mode in ("tnl", "tedl", "tedn", "tbio", "adfacts"):
-            view = await self.v_text(_arg([arg], 0), 0, "n" if mode in ("tnl", "tedn") else "l") or await self.v_texts(0)
-            if mode == "tnl":
-                view.toast = "⏭ بعداً از صفحه همین متن «➕ افزودن بدون لینک» را بزن"
-                return view
+        if mode in ("tedl", "tbio", "adfacts"):
+            view = await self.v_text(_arg([arg], 0), 0) or await self.v_texts(0)
         elif mode == "revans":
             view = await self.v_review(_arg([arg], 0))
         elif mode == "dmans":
@@ -11631,6 +13377,12 @@ class Panel:
             view = await self.v_sources(kind="cooperation")
         elif mode == "voice":
             view = self.v_voices()
+        elif mode == "photo":
+            view = await self.v_photos(_arg([arg], 0)) or await self.v_accounts()
+            view.toast = "✔️ تمام شد"
+            return view
+        elif mode == "proxycfg":
+            view = await self.v_proxy_cfg()
         elif mode == "accountapi":
             view = await self.v_account(_arg([arg], 0)) or await self.v_accounts()
         elif mode.startswith("acc_"):
@@ -11656,11 +13408,12 @@ class Panel:
         waiting = self._waiting.get(key, ("", 0.0, 0))
         full_mode, _, prompt_id = waiting
         mode, _, arg = full_mode.partition(":")
+        if mode == "photo":  # an album arrives as many messages at once
+            await self._take_photo(m, _arg([arg], 0), waiting)
+            return
         takers = {
             "text": lambda m, a: self._take_text(m),
-            "tnl": lambda m, a: self._take_text_version(m, a, "tnl"),
-            "tedl": lambda m, a: self._take_text_version(m, a, "tedl"),
-            "tedn": lambda m, a: self._take_text_version(m, a, "tedn"),
+            "tedl": self._take_text_version,
             "tbio": self._take_text_bio,
             "revans": self._take_review_answer,
             "dmans": self._take_dm_answer,
@@ -11669,6 +13422,7 @@ class Panel:
             "source": lambda m, a: self._take_sources(m),
             "coopgroup": lambda m, a: self._take_sources(m, kind="cooperation"),
             "voice": lambda m, a: self._take_voice(m),
+            "proxycfg": lambda m, a: self._take_proxy_cfg(m),
             "tpl": lambda m, a: self._take_template(m),
             "freetxt": lambda m, a: self._take_free_text(m),
             "leadapi": self._take_lead_ai_url,
@@ -11688,6 +13442,8 @@ class Panel:
         }
         if mode not in takers:
             return
+        if mode.startswith("acc_"):  # an answer being checked must not expire
+            waiting = self._waiting[key] = (full_mode, time.monotonic() + self.INPUT_TTL, prompt_id)
         done: bool | str
         try:
             view, done = await takers[mode](m, arg)
@@ -11713,6 +13469,8 @@ class Panel:
                                   reply_markup=_kb([_b(label, f"h:cancel:{done}")]))
             await drop_prompt()
             self._waiting[key] = (done, time.monotonic() + self.INPUT_TTL, sent.message_id)
+            if done.startswith("acc_"):
+                self._watch_login(key)
             return
         if done:
             if self._waiting.get(key) == waiting:
@@ -11726,38 +13484,33 @@ class Panel:
             self._fit(view, self.c.limited_perms(m.chat, m.from_user))
             await m.answer(view.text, parse_mode=ParseMode.HTML, reply_markup=view.kb)
 
-    async def _take_text(self, m: Message) -> tuple[View, bool | str]:
+    @staticmethod
+    def _link_refusal(body: str) -> View | None:
+        """What to answer when a text meant for groups has a link, or None."""
+        found = AD_LINK_RE.search(body)
+        if found is None:
+            return None
+        return View(f"⚠️ {TEXT_HAS_LINK}.\nاین قسمت: <code>{_esc(found.group(0)[:60])}</code>\nاصلاحش کن و دوباره بفرست.")
+
+    async def _take_text(self, m: Message) -> tuple[View, bool]:
         body = (m.text or m.caption or "").strip()
         if not body:
-            return View("⚠️ این پیام متن نداشت. نسخه با لینک را بفرست."), False
+            return View("⚠️ این پیام متن نداشت؛ دوباره بفرست."), False
+        if refusal := self._link_refusal(body):
+            return refusal, False
         tid = await self.store.add_text(body)
-        if not AD_LINK_RE.search(body):
-            view = await self.v_text(tid, 0, header=(
-                f"✅ <b>متن {self.store.number('text', tid)} ذخیره شد.</b>\nℹ️ لینک یا آیدی ندارد، پس همین متن در گروه‌های بدون لینک هم "
-                "فرستاده می‌شود و نسخه دوم لازم نیست.\n"))
-            return view, True
-        title, body_text = self.PROMPTS["tnl"]
-        return View(f"✅ <b>نسخه با لینکِ متن {self.store.number('text', tid)} ذخیره شد.</b>\n\n{title}\n{_SEP}\n{body_text}"), f"tnl:{tid}"
+        return await self.v_text(tid, 0, header=f"✅ <b>متن {self.store.number('text', tid)} ذخیره شد.</b>\n"), True
 
-    async def _take_text_version(self, m: Message, arg: str, mode: str) -> tuple[View, bool]:
+    async def _take_text_version(self, m: Message, arg: str) -> tuple[View, bool]:
         tid = _arg([arg], 0)
         body = (m.text or m.caption or "").strip()
         if not body:
             return View("⚠️ این پیام متن نداشت؛ دوباره بفرست."), False
-        if await self.store.text_by_id(tid) is None:
+        if refusal := self._link_refusal(body):
+            return refusal, False
+        if not await self.store.set_text(tid, body):
             return View("⚠️ این متن دیگر وجود ندارد.", _kb([_b("🔙 متن‌ها", "h:texts:0"), _b(*HOME_BTN)])), True
-        if mode in ("tnl", "tedn"):
-            found = AD_LINK_RE.search(body)
-            if found:
-                return View(f"⚠️ این متن هنوز لینک یا آیدی دارد: <code>{_esc(found.group(0)[:60])}</code>\n"
-                            "نسخه بدون لینک نباید هیچ لینک یا آیدی @ داشته باشد. اصلاحش کن و دوباره بفرست."), False
-            await self.store.set_text(tid, nolink=body)
-            header = (f"✅ <b>متن {self.store.number('text', tid)} کامل شد</b> (هر دو نسخه).\n" if mode == "tnl"
-                      else "✏️ <b>نسخه بدون لینک ذخیره شد.</b>\n")
-            return await self.v_text(tid, 0, "n", header=header), True
-        await self.store.set_text(tid, link=body)
-        note = "" if AD_LINK_RE.search(body) else "ℹ️ این نسخه لینک یا آیدی ندارد.\n"
-        return await self.v_text(tid, 0, "l", header="✏️ <b>نسخه با لینک ذخیره شد.</b>\n" + note), True
+        return await self.v_text(tid, 0, header="✏️ <b>متن ذخیره شد.</b>\n"), True
 
     async def _take_text_bio(self, m: Message, arg: str) -> tuple[View, bool]:
         text_id = _arg([arg], 0)
@@ -11886,7 +13639,10 @@ class Panel:
         if len(body) > 3000:
             return View("⚠️ خیلی طولانی است؛ حداکثر ۳۰۰۰ حرف."), False
         tid = await self.store.add_template(body)
-        return await self.v_templates(header=f"✅ <b>پاسخ {self.store.number('template', tid)} ذخیره شد.</b>\n"), True
+        header = f"✅ <b>پاسخ {self.store.number('template', tid)} ذخیره شد.</b>\n"
+        if AD_LINK_RE.search(body):
+            header += "⚠️ لینک یا آیدی @ دارد؛ فقط در پیوی قابل ارسال است، نه در گروه.\n"
+        return await self.v_templates(header=header), True
 
     async def _take_free_text(self, m: Message) -> tuple[View, bool]:
         body = (m.text or m.caption or "").strip()
@@ -11894,6 +13650,8 @@ class Panel:
             return View("⚠️ این پیام متن نداشت."), False
         if len(body) > 1000:
             return View("⚠️ خیلی طولانی است؛ حداکثر ۱۰۰۰ حرف."), False
+        if refusal := self._link_refusal(body):
+            return refusal, False
         await self.store.set("free_reply_text", body)
         view = await self.v_setcat("free")
         view.text = "✅ <b>متن جواب ذخیره شد.</b>\n" + view.text
@@ -11952,6 +13710,70 @@ class Panel:
             "error": ("🔴", "قطع"),
         }.get(row["status"], ("⚪️", "در حال اتصال"))
 
+    def _proxy_warning(self) -> list[str]:
+        return ["", f"⚠️ {PROXY_POOL_EMPTY}"] if self.cfg.proxy_enabled and not self.mgr.proxy_pool() else []
+
+    async def _proxy_section(self, account_id: int) -> tuple[list[str], list[list]]:
+        """Lines and buttons about the account's proxy."""
+        if not self.cfg.proxy_enabled:
+            return ["🌐 پروکسی: در تنظیمات سرور خاموش است"], []
+        row = await self.store.account_proxy(account_id)
+        poster = self.mgr.posters.get(account_id)
+        block = [f"   ⛔️ {poster.proxy_block}"] if poster is not None and poster.proxy_block else []
+        if row is None:
+            return (["🌐 <b>پروکسی:</b> ندارد؛ اتصال مستقیم", *block],
+                    [[_b("🔁 تخصیص پروکسی", f"h:aproxy:{account_id}:new")]])
+        info = await self.store.proxy_info(account_id)
+        state = {"ok": "🟢 سالم", "off": "⚪️ خاموش؛ اتصال مستقیم"}.get(
+            row["state"], "🟠 قطع؛ اتصال موقتاً مستقیم" if info["direct"] else "🟠 قطع")
+        if row["state"] == "ok" and row["fail_count"]:
+            state = f"🟡 {fa(row['fail_count'])} تست ناموفق پشت‌سرهم"
+        checked = max(row["last_ok"] or "", row["last_fail"] or "")
+        result = "✅" if (row["last_ok"] or "") > (row["last_fail"] or "") or (
+            checked == row["last_ok"] and not row["fail_count"]) else "❌"
+        lines = [
+            f"🌐 <b>پروکسی: {state}</b>",
+            f"   پورت: <code>{urlsplit(row['proxy_url']).port}</code>  ·  "
+            f"IP خروجی: <code>{_esc(info['ip'] or '—')}</code>",
+            f"   آخرین چک: {f'{result} {ago(checked)}' if checked else '—'}",
+            *block,
+        ]
+        toggle = (_b("⏻ خاموش کردن پروکسی", f"h:aproxy:{account_id}:off") if row["enabled"]
+                  else _b("▶️ روشن کردن پروکسی", f"h:aproxy:{account_id}:on"))
+        test = [_b("🧪 تست فوری پروکسی", f"h:aproxy:{account_id}:test")] if row["enabled"] else []
+        return lines, [[*test, _b("🔁 تخصیص مجدد", f"h:aproxy:{account_id}:new")], [toggle]]
+
+    async def r_acc_proxy(self, cq, args) -> View:
+        account_id, action = _arg(args, 0), args[1] if len(args) > 1 else ""
+        if action not in ("test", "new", "on", "off"):
+            return await self.r_account(cq, args)
+        if any(lock.locked() for locks in (self.mgr._account_changes, self.mgr._proxy_checks)
+               if (lock := locks.get(account_id))):
+            return View(toast="⏳ کار قبلی روی این اکانت هنوز تمام نشده.")
+        if action == "test":
+            works = await self.mgr.check_account_proxy(account_id, manual=True)
+            toast = {True: "✅ پروکسی به تلگرام وصل شد", False: "❌ پروکسی به تلگرام وصل نشد",
+                     None: "این اکانت پروکسی روشنی ندارد." if self.mgr.proxy_pool() else f"⚠️ {PROXY_POOL_EMPTY}"}[works]
+            alert = not works
+        else:
+            result = await self.mgr.change_account_proxy(account_id, action)
+            if result == "saved" and action != "off":
+                await self.mgr.check_account_proxy(account_id, manual=True)  # fills in the exit IP
+            done = {"new": "🔁 پروکسی تازه وصل شد", "on": "▶️ پروکسی روشن شد",
+                    "off": "⚪️ پروکسی خاموش شد؛ اکانت مستقیم وصل است و تبلیغ نمی‌فرستد"}[action]
+            toast = {
+                "saved": done,
+                "restored": "تغییر پروکسی ثبت نشد. اکانت با اتصال قبلی دوباره وصل شد.",
+                "offline": "تغییر پروکسی ثبت نشد و اتصال قبلی هم برقرار نشد. خودم دوباره تلاش می‌کنم.",
+                "busy": "یک پیام در حال ارسال است. چند لحظه بعد دوباره امتحان کن.",
+                "none_free": "پروکسی آزاد و سالمی نیست.",
+                "unavailable": "تغییر پروکسی انجام نشد. وضعیت نشست اکانت و فهرست پروکسی را بررسی کن.",
+            }[result]
+            alert = result != "saved" or action == "off"
+        view = await self.v_account(account_id) or await self.v_accounts()
+        view.toast, view.alert = toast, alert
+        return view
+
     async def v_accounts(self, header: str = "") -> View:
         rows = await self.store.accounts()
         ov = await self.store.account_overview()
@@ -11968,6 +13790,8 @@ class Panel:
         ]
         if not rows:
             lines += ["", "هنوز اکانتی نیست. با «➕ افزودن اکانت» شروع کن."]
+        lines += self._proxy_warning()
+        proxies = await self.store.account_proxies() if self.cfg.proxy_enabled else {}
         buttons = []
         for r in rows:
             icon, state = self._acc_state(r)
@@ -11980,11 +13804,14 @@ class Panel:
             if poster is not None and poster.online:
                 sp = poster.speed
                 speed = f"  ·  {'🌱' if sp.warm_day else '⚡️'}{fa(sp.pct)}٪" + ("⚠️" if sp.health >= 2 else "")
+            if r["id"] in proxies and proxies[r["id"]]["state"] == "degraded":
+                speed += "  ·  🌐⚠️"
             buttons.append([_b(
                 f"{icon} {_short(r['label'], 16)}  ·  {fa(o.get('groups', 0))}  ·  {fa(o.get('posts', 0))}{speed}",
                 f"h:acc:{r['id']}",
             )])
         kb = _kb(*buttons, [_b("➕ افزودن اکانت", "h:in:acc_phone"), _b("📷 ورود با QR", "h:in:acc_qr_phone")],
+                 [_b("📷 عکس‌های همگانی", "h:photos:0"), _b("🔌 کانفیگ‌های پروکسی", "h:proxycfg")],
                  [_b("🔄 بروزرسانی", "h:accs"), _b(*HOME_BTN)])
         return View("\n".join(lines), kb)
 
@@ -12012,6 +13839,12 @@ class Panel:
             f"👥 گروه‌ها: <b>{fa(o.get('groups', 0))}</b> از {fa(self.cfg.max_groups)}",
             f"📤 تبلیغ امروز: <b>{fa(o.get('posts', 0))}</b> از {self.fmt('posts_per_account')}",
         ]
+        spam = await self.mgr.spambot_info(account_id)
+        if spam:
+            said = {"free": "✅ بدون محدودیت", "limited": "⛔️ محدود", "error": "⚠️ بررسی انجام نشد"}.get(
+                spam["state"], "❔ جواب ناشناخته")
+            at = datetime.fromtimestamp(spam["at"], timezone.utc).isoformat(timespec="seconds")
+            lines.append(f"🤖 @SpamBot: <b>{said}</b> · {ago(at)}")
         if row["rest_until"] > time.time():
             ends_at = datetime.fromtimestamp(row["rest_until"], timezone.utc).isoformat(timespec="seconds")
             lines.append(f"😴 استراحت تا {_until(ends_at)} — به آستانهٔ محدودیت در گروه‌ها رسیده.")
@@ -12073,6 +13906,12 @@ class Panel:
         elif row["status"] != "needs_login":
             rows.append([_b("🔄 اتصال دوباره", f"h:arecon:{account_id}")])
         custom = _api_file(row["session"]).exists()
+        photo_lines, photo_rows = await self._photo_section(row)
+        lines += photo_lines
+        rows += photo_rows
+        proxy_lines, proxy_rows = await self._proxy_section(account_id)
+        lines += proxy_lines
+        rows += proxy_rows
         lines.append("🔑 API: " + ("اختصاصی" if custom else "مشترک"))
         rows.append([_b("🔑 تغییر API اختصاصی" if custom else "🔑 افزودن API اختصاصی", f"h:in:accountapi:{account_id}")])
         if custom:
@@ -12278,6 +14117,7 @@ class Panel:
                 )
                 if self.mgr.logins.get(admin_id) is flow:
                     self._waiting[(chat_id, admin_id)] = ("acc_pass", time.monotonic() + self.INPUT_TTL, sent.message_id)
+                    self._watch_login((chat_id, admin_id))
                 return
             view = await self._account_added(account_id)
         except asyncio.CancelledError:
@@ -12508,7 +14348,76 @@ def free_memory() -> None:
             pass
 
 
-async def maintenance_loop(store: Store) -> None:
+class MemoryGuard:
+    """How close the process is to its memory limit.
+
+    ok: everything runs. soft: ads, joins and pruning wait. hard: automatic
+    free answers and the dialog sync wait too. The panel and answers sent by
+    hand never look at this. Pressure starts at SOFT and ends below CALM;
+    hard starts at HARD and becomes soft below EASED, so that it does not flap.
+    """
+    CALM, SOFT, EASED, HARD = 0.75, 0.8, 0.9, 1.0
+    LABELS = {
+        "ok": "عادی",
+        "soft": "⚠️ تبلیغ، عضویت و پاک‌سازی متوقف تا زیر ۷۵٪",
+        "hard": "🔴 همهٔ کارهای خودکار سنگین متوقف تا زیر ۹۰٪",
+    }
+
+    def __init__(self, limit_mb: int) -> None:
+        self.limit_mb = limit_mb
+        self.level = "ok"
+
+    def update(self, used_mb: float) -> bool:
+        """Take one measurement; True when the level changed."""
+        if self.limit_mb <= 0:
+            return False
+        before, share = self.level, used_mb / self.limit_mb
+        if share >= self.HARD or (share >= self.EASED and before == "hard"):
+            self.level = "hard"
+        elif share >= self.SOFT or (share >= self.CALM and before != "ok"):
+            self.level = "soft"
+        else:
+            self.level = "ok"
+        return self.level != before
+
+    def status(self) -> str:
+        used = f"💾 رم: {fa(round(rss_mb()))}"
+        if self.limit_mb <= 0:
+            return f"{used} مگابایت"
+        return f"{used} از {fa(self.limit_mb)} مگابایت  ·  {self.LABELS[self.level]}"
+
+
+MEMORY_NOTICES = {
+    "ok": "✅ رم ربات {used} از {limit} مگابایت شد؛ همهٔ کارهای خودکار ادامه پیدا می‌کنند.",
+    "soft": "⚠️ رم ربات {used} از {limit} مگابایت است؛ تبلیغ، عضویت و پاک‌سازی موقتاً متوقف‌اند. "
+            "پنل و پاسخ‌ها کار می‌کنند.",
+    "hard": "🔴 رم ربات به {used} از {limit} مگابایت رسید؛ تبلیغ، عضویت، پاک‌سازی، جواب خودکار رایگان و "
+            "همگام‌سازی گروه‌ها موقتاً متوقف شد. پنل و پاسخ دستی کار می‌کنند.",
+}
+
+
+async def memory_loop(mgr: Accounts) -> None:
+    """Every 30 seconds: measure, and say so once whenever the level changes.
+    Under pressure free memory is given back once a minute, until the level is ok."""
+    guard, freed_at = mgr.memory, float("-inf")
+    while True:
+        try:
+            used, now = rss_mb(), time.monotonic()
+            changed = guard.update(used)
+            if guard.level == "ok":
+                freed_at = float("-inf")  # the next pressure starts with freeing at once
+            elif now - freed_at >= 60:
+                free_memory()
+                freed_at = now
+            if changed:
+                log.warning("memory level %s: %.0f of %s MB", guard.level, used, guard.limit_mb)
+                await mgr._say(MEMORY_NOTICES[guard.level].format(used=fa(round(used)), limit=fa(guard.limit_mb)))
+        except Exception:
+            log.exception("memory check failed")
+        await asyncio.sleep(30)
+
+
+async def maintenance_loop(store: Store, judge_after_days: int = 0) -> None:
     """Every 5 minutes: write buffered counters. Hourly: return free memory.
     Daily (first time ~15 minutes after start): delete old rows."""
     tick = 0
@@ -12520,7 +14429,7 @@ async def maintenance_loop(store: Store) -> None:
             if tick % 12 == 0:
                 free_memory()
             if tick % 288 == 3:
-                removed = await store.cleanup()
+                removed = await store.cleanup(judge_after_days)
                 free_memory()
                 log.info("daily clean-up: %s old rows removed, RSS %.0f MB", removed, rss_mb())
         except Exception:
@@ -12533,12 +14442,19 @@ async def maintenance_loop(store: Store) -> None:
 
 
 async def cmd_setup(cfg: Config) -> None:
-    client = TelegramClient(cfg.session, *account_api(cfg, cfg.session), entity_cache_limit=400)
+    store = Store(cfg.db_path, cfg.tz_offset)
+    mgr = Accounts(store, cfg, Settings(store, cfg))
+    row = next((r for r in await store.accounts() if r["session"] == cfg.session), None)
+    # A first login takes a free proxy as well; the account keeps it.
+    proxy = await mgr._saved_proxy(row["id"]) if row else await mgr._reserve_proxy() if cfg.proxy_enabled else None
+    client = TelegramClient(cfg.session, *account_api(cfg, cfg.session), entity_cache_limit=80,
+                            proxy=proxy.telethon() if proxy else None)
     await client.start()
     me = await client.get_me()
     print(f"وارد شدیم به عنوان {me.username or me.id}")
-    store = Store(cfg.db_path, cfg.tz_offset)
     await store.ensure_first_account(cfg.session)
+    if proxy is not None and await store.account_proxy(1) is None:
+        await store.assign_account_proxy(1, proxy.key)
     poster = Poster(client, store, cfg, account_id=1)
     n = await poster.sync_dialogs()
     print(f"{n} گروه ثبت شد.")
@@ -12562,7 +14478,7 @@ async def cmd_list_texts(cfg: Config) -> None:
     if not rows:
         print("هیچ متنی ثبت نشده. از پیوی ربات با /addtext اضافه کن.")
     for r in rows:
-        print(f"#{r['id']} ({r['times_sent']} بار)\n{r['body']}\n{'-'*50}")
+        print(f"#{r['id']} ({text_sends(r)} بار)\n{ad_body(r) or r['body']}\n{'-'*50}")
     store.close()
 
 
@@ -12648,40 +14564,60 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
     bot_client.add_event_handler(control.on_tg_message, events.NewMessage(incoming=True))
     bot_client.add_event_handler(control.on_tg_callback, events.CallbackQuery())
 
-    # Every account connects on its own. One with a broken session is
-    # reported in the panel instead of stopping the whole bot.
     await store.renumber_accounts()
-    await mgr.start_all()
-    await control.setup_commands()
+    booted = asyncio.Event()
 
-    texts = await store.texts()
-    accounts = await store.accounts()
-    state = "⏸ متوقف" if paused else "▶️ فعال"
-    await control.say(
-        f"Herald روشن شد.\n"
-        f"{len(mgr.online())} از {len(accounts)} اکانت وصل · "
-        f"{len(await store.active_groups())} گروه · {len(texts)} متن تبلیغ\n"
-        f"{state}"
-        + ("\n\n⚠️ هنوز متن تبلیغی ثبت نشده — از پنل اضافه کن." if not texts else ""),
-        reply_markup=_kb([_b("🛰 باز کردن پنل مدیریت", "h:home")]),
-    )
+    async def boot() -> None:
+        # Every account connects on its own. One with a broken session is
+        # reported in the panel instead of stopping the whole bot.
+        await mgr.start_all()
+        await control.setup_commands()
 
-    # Everything loaded so far lives until exit: take it out of the garbage
-    # collector's rounds, then give back what start-up used temporarily.
-    free_memory()
-    gc.freeze()
-    log.info("running, RSS %.0f MB", rss_mb())
+        texts = await store.texts()
+        accounts = await store.accounts()
+        state = "⏸ متوقف" if mgr.paused else "▶️ فعال"
+        await control.say(
+            f"Herald روشن شد.\n"
+            f"{len(mgr.online())} از {len(accounts)} اکانت وصل · "
+            f"{len(await store.active_groups())} گروه · {len(texts)} متن تبلیغ\n"
+            f"{state}"
+            + ("\n\n⚠️ هنوز متن تبلیغی ثبت نشده — از پنل اضافه کن." if not texts else ""),
+            reply_markup=_kb([_b("🛰 باز کردن پنل مدیریت", "h:home")]),
+        )
+
+        # Everything loaded so far lives until exit: take it out of the garbage
+        # collector's rounds, then give back what start-up used temporarily.
+        free_memory()
+        gc.freeze()
+        if mgr.memory.limit_mb > 0:  # 0 means the check is off
+            # Many accounts need more than the default just to run: leave room above that.
+            mgr.memory.limit_mb = max(mgr.memory.limit_mb, round(rss_mb() * 1.6))
+        log.info("running, RSS %.0f MB", rss_mb())
+        booted.set()
+
+    async def after_boot(service: Any) -> None:
+        await booted.wait()
+        await service()
+
+    # Accounts start minutes apart. What the first ones need meanwhile, and the
+    # watch over memory and the panel, must not wait for the last one.
     services = [
         asyncio.create_task(service) for service in (
+            boot(),
+            memory_loop(mgr),
             mgr.retry_pending_leads_loop(),
             control.ai_review_loop(),
-            mgr.join_loop(),  # user-submitted management links are approved join requests
-            mgr.source_scan_loop(),
-            mgr.speed_loop(),
-            maintenance_loop(store),
-            control.report_loop(),
             control.answers_topic_loop(),
+            maintenance_loop(store, cfg.judge_after_days),
             _watch_control_bot(bot_client),
+            after_boot(mgr.join_loop),  # user-submitted management links are approved join requests
+            after_boot(mgr.source_scan_loop),
+            after_boot(mgr.speed_loop),
+            after_boot(mgr.proxy_loop),
+            after_boot(mgr.source_loop),
+            after_boot(mgr.photo_loop),
+            after_boot(mgr.spambot_loop),
+            after_boot(control.report_loop),
         )
     ]
     if app_socket := os.getenv("HERALD_APP_SOCKET", "").strip():
@@ -12705,7 +14641,7 @@ def main() -> int:
 
     cfg = Config()
     logging.basicConfig(
-        level=getattr(logging, cfg.log_level, logging.INFO),
+        level=getattr(logging, cfg.log_level, logging.WARNING),
         format="%(asctime)s %(levelname)-7s %(name)s | %(message)s",
     )
     logging.getLogger("telethon").setLevel(logging.WARNING)  # its INFO lines are noise in the journal

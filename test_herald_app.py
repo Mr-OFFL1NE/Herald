@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import tempfile
@@ -211,8 +212,9 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
     async def test_private_message_is_answered(self):
         account = await self.store.add_account("a")
         client = AsyncMock()
+        client.get_input_entity.return_value = peer = herald.tl_types.InputPeerUser(77, 1)
         self.mgr.posters[account] = SimpleNamespace(online=True, client=client, label="اکانت ۱",
-                                                    reply_send_guard=lambda: None)
+                                                    reply_guard=lambda: None, sending=contextlib.nullcontext)
         await self.store.touch_dm(77, None, "رضا")
         await self.store.map_control_msg(900, 77, account)
         await self.store.ex("UPDATE dm_map SET chat_id=?,incoming='سلام',at=? WHERE control_msg_id=900",
@@ -221,7 +223,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("رضا", self.text(reply))
         await self.press("h:in:dmans:900")
         await self.type("بفرمایید")
-        client.send_message.assert_awaited_once_with(77, "بفرمایید")
+        client.send_message.assert_awaited_once_with(peer, "بفرمایید")
 
     async def test_limited_admin_cannot_open_the_inbox(self):
         token = await self.store.create_admin_invite()

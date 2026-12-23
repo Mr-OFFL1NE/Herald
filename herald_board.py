@@ -186,8 +186,8 @@ class Board:
         results = await store.text_results(span)
         texts = []
         for number, t in enumerate(await store.texts(), 1):
-            pair = [results.get((t["id"], link), {}) for link in (True, False)]
-            total = {k: sum(p.get(k, 0) for p in pair) for k in ("sent", "deleted", "kicked")}
+            result = results.get(t["id"], {})
+            total = {k: result.get(k, 0) for k in ("sent", "deleted", "kicked")}
             texts.append({"id": t["id"], "number": number, "body": t["body"] or "", "nolink": t["body_nolink"] or "",
                           "bio": t["bio_username"] or "", "context": t["ai_context"] or "", "created_at": t["created_at"],
                           "sent_total": (t["times_sent"] or 0) + (t["sent_nolink"] or 0), **total})
@@ -229,7 +229,7 @@ class Board:
                 "id": g["chat_id"], "title": g["title"] or str(g["chat_id"]), "username": g["username"] or "",
                 "account": self.mgr.label(g["account_id"] or 1), "members": g["members"] or 0,
                 "busy": busy.get(g["chat_id"]), "today": today.get(g["chat_id"], 0),
-                "limit": g["daily_limit"] or self.st.get("posts_per_group"), "custom": g["daily_limit"] is not None,
+                "limit": self.h.group_day_limit(g, self.st), "custom": g["daily_limit"] is not None,
                 "total": g["posts_total"] or 0, "last": g["last_post_at"], "links": links, "mode": mode,
                 "note": g["links_note"] or "", "watched": g["chat_id"] in watched, "keep": bool(g["keep"]),
                 "leaving_at": None if g["keep"] else g["prune_at"], "leaving_why": g["prune_reason"] or "",

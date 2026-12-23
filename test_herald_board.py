@@ -78,6 +78,9 @@ class BoardTests(test_herald_app.AppTests):
         self.assertEqual(ads["delivery"][-1], {"day": self.day(), "ok": 2, "failed": 1, "deleted": 1})
         group, = ads["groups"]
         self.assertEqual((group["muted"], group["muted_until"], group["today"]), (True, None, 2))
+        self.assertEqual(group["limit"], 1)  # no daily cap drawn yet
+        await self.store.ex("UPDATE groups SET daily_limit=4")
+        self.assertEqual((await self.board("ads"))["groups"][0]["limit"], 4)
 
     async def test_team_shows_accounts_and_admins(self):
         await self.store.add_account("a")

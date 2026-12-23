@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -217,6 +218,37 @@ class LimitedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"user{ADMIN}", self.edits(OTHER)[-1].args[0])
         self.assertEqual(await self.store.q("SELECT * FROM ai_reply_examples"), [])
 
+    async def test_answer_moved_to_the_other_destination_is_recorded_where_it_went(self):
+        async def moved(lead, text, mode, *, used_mode, **kwargs):
+            used_mode.append("p" if mode == "g" else "g")
+
+        self.mgr.send_reply = AsyncMock(side_effect=moved)
+        await self.join(ADMIN)
+        for number, (action, went) in enumerate((("send", "p"), ("private", "g")), 1):
+            with self.subTest(action):
+                row = await self.lead(number, 200 + number)
+                await self.press(ADMIN, f"ar:{action}:{row['id']}", await self.card(row["id"], ADMIN))
+                answer, = await self.store.q("SELECT * FROM admin_answers WHERE review_id=?", (row["id"],))
+                self.assertEqual((answer["ok"], answer["mode"]), (1, went))
+
+    async def test_closed_group_sends_the_admins_answer_in_private(self):
+        await self.join(ADMIN)
+        row = await self.lead()
+        with patch.object(self.control, "_approved_group_reply_mode", AsyncMock(return_value="p")):
+            await self.own_answer(ADMIN, row, "جواب سارا")
+        self.assertEqual(self.mgr.send_reply.await_args.args[1:3], ("جواب سارا", "p"))
+        answer, = await self.store.q("SELECT * FROM admin_answers")
+        self.assertEqual((answer["own"], answer["mode"]), (1, "p"))
+
+    async def test_both_destinations_closed_leaves_the_lead_open_for_the_admin(self):
+        self.mgr.send_reply.return_value = herald.PRIVATE_REPLY_PERMISSION_REQUIRED
+        await self.join(ADMIN)
+        row = await self.lead()
+        await self.press(ADMIN, f"ar:send:{row['id']}", await self.card(row["id"], ADMIN))
+        self.assertEqual((await self.review(row["id"]))["state"], "ready")
+        self.assertTrue(any(herald.PRIVATE_REPLY_PERMISSION_REQUIRED in t for t in self.sent_to(ADMIN)))
+        self.assertEqual(await self.store.q("SELECT * FROM admin_answers"), [])
+
     async def test_two_admins_pressing_together_send_one_reply(self):
         await self.join(ADMIN)
         await self.join(OTHER)
@@ -358,8 +390,10 @@ class LimitedAdminTests(unittest.IsolatedAsyncioTestCase):
     def online(self):
         client = AsyncMock()
         client.send_message.return_value = SimpleNamespace(id=900)
+        client.get_input_entity.side_effect = lambda user: herald.tl_types.InputPeerUser(user, 1)
         poster = SimpleNamespace(client=client, online=True, label="اکانت", enabled=True,
-                                 reply_send_guard=lambda: None, account_send_guard=lambda: None,
+                                 reply_guard=lambda: None, advertise_guard=lambda: None,
+                                 sending=contextlib.nullcontext,
                                  _account_send_error=AsyncMock(return_value=False))
         self.mgr.posters[1] = poster
         return poster
@@ -383,7 +417,8 @@ class LimitedAdminTests(unittest.IsolatedAsyncioTestCase):
         await self.incoming_dm(200, 50)
         mapped, = await self.store.q("SELECT control_msg_id FROM dm_map WHERE chat_id=?", (ADMIN,))
         await self.control.feed_message(self.message(ADMIN, "سلام، بستگی به حجم داره.", reply_to=mapped[0]))
-        poster.client.send_message.assert_awaited_once_with(200, "سلام، بستگی به حجم داره.")
+        poster.client.send_message.assert_awaited_once_with(
+            herald.tl_types.InputPeerUser(200, 1), "سلام، بستگی به حجم داره.")
         answer, = await self.store.q("SELECT * FROM admin_answers")
         self.assertEqual((answer["sender_id"], answer["mode"], answer["learning"]), (200, "dm", "pending"))
         self.assertTrue(any("سلام، بستگی به حجم داره." in t for t in self.sent_to(OWNER)))
@@ -393,6 +428,31 @@ class LimitedAdminTests(unittest.IsolatedAsyncioTestCase):
         await self.store.set_admin_perms(ADMIN, ["stats"])
         await self.control.feed_message(self.message(ADMIN, "دوباره", reply_to=mapped[0]))
         poster.client.send_message.assert_awaited_once()
+
+    async def test_dm_reply_to_a_person_not_found_is_told_and_recorded(self):
+        self.online()
+        await self.join(ADMIN, "dms")
+        await self.incoming_dm(200, 50)
+        mapped, = await self.store.q("SELECT control_msg_id FROM dm_map WHERE chat_id=?", (ADMIN,))
+        with patch.object(self.mgr, "_resolve_sender", AsyncMock(side_effect=LookupError())):
+            await self.control.feed_message(self.message(ADMIN, "سلام", reply_to=mapped[0]))
+        self.assertTrue(any(herald.DM_PEER_NOT_FOUND in t for t in self.sent_to(ADMIN)))
+        answer, = await self.store.q("SELECT * FROM admin_answers")
+        self.assertEqual(answer["ok"], 0)
+
+    async def test_limited_admin_cannot_open_photos_or_proxies(self):
+        perms = frozenset(herald.ADMIN_PERMS)
+        for route in ("photos:0", "photo:1", "proxy", "proxycfg", "in:photo:1", "in:proxycfg"):
+            with self.subTest(route):
+                self.assertFalse(herald.limited_allows(f"h:{route}", perms))
+
+    async def test_admin_log_keeps_the_chosen_admin_on_every_page(self):
+        for n in range(6):
+            await self.store.add_admin_answer(
+                review_id=None, admin_id=ADMIN, admin_name="سارا", account_id=1, kind="dm", sender_id=n, sender_name=None,
+                topic="manual", incoming="سلام", draft="", body="جواب", own=1, mode="dm", ok=1, error=None)
+        await self.press(OWNER, f"h:admlog:0:{ADMIN}", 1)
+        self.assertIn(f"h:admlog:1:{ADMIN}", self.buttons(self.edits(OWNER)[-1].kwargs["reply_markup"]))
 
     async def test_admin_cannot_reply_through_the_owners_message(self):
         poster = self.online()

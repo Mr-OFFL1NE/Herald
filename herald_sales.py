@@ -508,8 +508,8 @@ class SalesDesk:
             return f"@{handle}" if links else f"«{handle}»"
 
         buy = display(data["paid_bot"])
-        free = display(data["free_bot"]) if HANDLE.fullmatch(data.get("free_bot", "")) else "«جارویس»"
-        channel = display(data["channel"]) if HANDLE.fullmatch(data.get("channel", "")) else buy
+        free = display(data["free_bot"]) if HANDLE.fullmatch(data.get("free_bot") or "") else "«جارویس»"
+        channel = display(data["channel"]) if HANDLE.fullmatch(data.get("channel") or "") else buy
         volume = GIGABYTES.search(request)
         wants_unlimited = bool(VOLUME_NAME.search(request))
         matching = [p for p in plans if (volume and p.gb == int(volume[1])) or (wants_unlimited and p.gb == 0)]

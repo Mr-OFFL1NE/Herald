@@ -71,26 +71,25 @@ class StuckAccountTests(unittest.IsolatedAsyncioTestCase):
         start.assert_awaited_once()
 
     async def begin_slow_start(self):
-        syncing = asyncio.Event()
+        connecting = asyncio.Event()
 
-        async def dialogs():
-            syncing.set()
+        async def get_me():
+            connecting.set()
             await asyncio.Event().wait()
-            yield
 
-        self.client.iter_dialogs = dialogs
+        self.client.get_me = get_me
         start = asyncio.create_task(self.manager.start(self.row, client=self.client))
-        await asyncio.wait_for(syncing.wait(), 5)
+        await asyncio.wait_for(connecting.wait(), 5)
         return start
 
-    async def test_stop_interrupts_a_slow_dialog_sync(self):
+    async def test_stop_interrupts_a_slow_start(self):
         start = await self.begin_slow_start()
         stop = asyncio.create_task(self.manager.stop(self.account_id))
         done, _ = await asyncio.wait({stop}, timeout=1)
         if not done:
             start.cancel()
             await asyncio.gather(start, stop, return_exceptions=True)
-        self.assertTrue(done, "stop waited for the whole dialog sync")
+        self.assertTrue(done, "stop waited for the whole start")
         self.assertFalse(await asyncio.wait_for(start, 5))
         self.assertFalse(self.client.is_connected())
         self.assertNotIn(self.account_id, self.manager.posters)
