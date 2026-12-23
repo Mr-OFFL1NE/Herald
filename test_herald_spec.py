@@ -1,0 +1,578 @@
+"""Acceptance tests for the reply, mute, ad text, memory and small-fix rules."""
+import asyncio
+import contextlib
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, Mock, patch
+
+from telethon.errors import (
+    ChatWriteForbiddenError, FloodWaitError, UserIsBlockedError, UserPrivacyRestrictedError,
+)
+from telethon.tl import functions, types
+
+import herald as h
+import herald_sales
+
+ADMIN, BUYER, GROUP = 42, 55, -1001234
+API_HASH = "0123456789abcdef" * 2
+REAL_SLEEP = asyncio.sleep
+
+
+async def run_loop(loop, naps):
+    """Run an endless loop with instant sleeps and end it at the given sleep. Returns the requested delays."""
+    delays = []
+
+    async def nap(delay):
+        delays.append(delay)
+        if len(delays) >= naps:
+            raise asyncio.CancelledError
+        await REAL_SLEEP(0)
+
+    with patch.object(asyncio, "sleep", nap), contextlib.suppress(asyncio.CancelledError):
+        await loop
+    return delays
+
+
+class SpecCase(unittest.IsolatedAsyncioTestCase):
+    env = {}
+
+    async def asyncSetUp(self):
+        for patcher in (patch.dict(os.environ, self.env), patch.object(h.log, "disabled", True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.cfg = h.Config()
+        self.cfg.admin_ids, self.cfg.control_chat_id, self.cfg.paused = [ADMIN], ADMIN, False
+        self.store = h.Store(":memory:")
+        self.addCleanup(self.store.close)
+        self.st = h.Settings(self.store, self.cfg)
+        await self.st.load()
+        self.account_id = await self.store.add_account("spec-session", warm_start=None)
+        await self.store.upsert_group(GROUP, "Group", None, 5000, self.account_id)
+        await self.set_group(joined_at=self.ago(days=30))
+        self.client = AsyncMock()
+        self.client.send_message.return_value = NS(id=900)
+        self.client.get_input_entity.return_value = types.InputPeerUser(BUYER, 1)
+        self.mgr = h.Accounts(self.store, self.cfg, self.st)
+        self.poster = h.Poster(self.client, self.store, self.cfg, self.st, self.account_id)
+        self.poster.online = True
+        self.poster.memory = self.mgr.memory
+        self.poster._check_later = Mock()
+        self.mgr.posters[self.account_id] = self.poster
+        await self.poster.refresh()
+        self.bot = AsyncMock()
+        self.control = h.Control(self.bot, self.store, self.cfg, self.mgr)
+        self.panel = self.control.panel
+        self.mgr.notify = AsyncMock(return_value=True)  # Control sets its own
+        self.lead = {"group_id": GROUP, "msg_id": 7, "sender_id": BUYER, "sender_username": None,
+                     "sender_name": "Buyer", "account_id": self.account_id, "body": "کسی کانفیگ خوب داره؟"}
+
+    @staticmethod
+    def ago(**kw):
+        return (datetime.now(timezone.utc) - timedelta(**kw)).isoformat(timespec="seconds")
+
+    async def set_group(self, **fields):
+        columns = ",".join(f"{name}=?" for name in fields)
+        await self.store.ex(f"UPDATE groups SET {columns} WHERE chat_id=?", (*fields.values(), GROUP))
+
+    async def group(self):
+        return await self.store.group(GROUP)
+
+    async def ad(self, body="یک متن تبلیغ ساده"):
+        text_id = await self.store.add_text(body)
+        return next(t for t in await self.store.texts() if t["id"] == text_id)
+
+    def prompt(self, mode):
+        self.panel._waiting[(ADMIN, ADMIN)] = (mode, time.monotonic() + 60, 100)
+
+    async def send_to_bot(self, text, *, reply=None):
+        await self.control.feed_message(
+            h.Message(self.bot, 200, h.TgChat.of(ADMIN), h.TgUser(ADMIN), text=text, reply_to=reply))
+
+    def bot_said(self):
+        return "\n".join(str(call) for call in self.bot.send_message.await_args_list)
+
+
+class RestTests(SpecCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.poster.rest_until = time.time() + 3600
+
+    async def test_resting_account_answers_leads_but_does_not_advertise(self):
+        text = await self.ad()
+        self.assertFalse((await self.poster.post_once(await self.group(), text))[0])
+        self.client.send_message.assert_not_awaited()
+        for mode in ("g", "p"):
+            with self.subTest(mode):
+                self.assertIsNone(await self.mgr.send_reply(self.lead, "سلام", mode))
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.poster.rest_until = 0
+        self.assertEqual(await self.poster.post_once(await self.group(), text), (True, ""))
+
+    async def test_disabled_or_limited_account_does_not_answer(self):
+        self.poster.enabled = False
+        self.assertTrue(await self.mgr.send_reply(self.lead, "سلام", "g"))
+        self.poster.enabled, self.poster.limited_until = True, time.monotonic() + 60
+        self.assertTrue(await self.mgr.send_reply(self.lead, "سلام", "g"))
+        self.client.send_message.assert_not_awaited()
+
+    async def test_free_reply_gap_doubles_while_resting(self):
+        # Rest itself blocks free replies; open that guard to see the spacing alone.
+        self.poster._free_reply = AsyncMock()
+        gaps = []
+        for rest_until in (0, time.time() + 3600):
+            self.poster.rest_until, self.poster._free_next = rest_until, 0.0
+            with patch.object(self.poster, "advertise_guard", return_value=""), \
+                    patch.object(h.random, "uniform", return_value=0):
+                started = time.monotonic()
+                await self.poster._schedule_free_reply(GROUP, 1, "بیا پیوی", "a")
+            gaps.append(self.poster._free_next - started)
+        self.assertAlmostEqual(gaps[0], self.poster.FREE_GAP, delta=5)
+        self.assertAlmostEqual(gaps[1], 2 * self.poster.FREE_GAP, delta=5)
+
+    async def test_resting_account_sends_no_free_reply(self):
+        await self.poster._schedule_free_reply(GROUP, 1, "بیا پیوی", "a")
+        self.assertFalse(self.poster._checks)
+
+    async def test_joining_waits_for_the_end_of_the_rest(self):
+        link = "https://t.me/somegroup"
+        self.assertIsNone(await self.mgr.pick_join_account(link))
+        await self.store.queue_join(link)
+        self.client.reset_mock()
+        await self.poster._do_join(await self.store.next_join())
+        self.assertEqual(self.client.mock_calls, [])
+        self.assertIsNotNone(await self.store.next_join())
+        self.poster.rest_until = 0
+        self.assertIs(await self.mgr.pick_join_account(link), self.poster)
+
+
+class PrivateReplyTests(SpecCase):
+    def refuse(self, *, private=None, group=None):
+        async def send(peer, *args, **kwargs):
+            error = group if peer == GROUP else private
+            if error is not None:
+                raise error
+            return NS(id=901)
+        self.client.send_message.side_effect = send
+
+    def destinations(self):
+        return ["g" if call.args[0] == GROUP else "p" for call in self.client.send_message.await_args_list]
+
+    async def reply(self, mode):
+        used = []
+        return await self.mgr.send_reply(self.lead, "سلام", mode, used_mode=used), used
+
+    async def test_closed_private_chat_falls_back_to_the_group(self):
+        for error in (UserPrivacyRestrictedError(request=None), UserIsBlockedError(request=None)):
+            with self.subTest(type(error).__name__):
+                self.client.send_message.reset_mock()
+                self.refuse(private=error)
+                self.assertEqual(await self.reply("p"), (None, ["g"]))
+                self.assertEqual(self.destinations(), ["p", "g"])
+                self.assertEqual(self.client.send_message.await_args.kwargs["reply_to"], self.lead["msg_id"])
+
+    async def test_unknown_sender_falls_back_to_the_group(self):
+        self.client.get_input_entity.side_effect = ValueError
+        self.client.get_messages.return_value = None
+        self.assertEqual(await self.reply("p"), (None, ["g"]))
+
+    async def test_closed_group_falls_back_to_private(self):
+        self.refuse(group=ChatWriteForbiddenError(request=None))
+        self.assertEqual(await self.reply("g"), (None, ["p"]))
+        self.assertEqual(self.destinations(), ["g", "p"])
+
+    async def test_both_destinations_closed(self):
+        self.assertEqual(h.PRIVATE_REPLY_PERMISSION_REQUIRED,
+                         "تلگرام اجازهٔ پیوی به این کاربر را نداد و در گروه هم قابل نوشتن نبود.")
+        for mode in ("p", "g"):
+            with self.subTest(mode):
+                await self.set_group(muted_until=None, confirmed_mute_until=None)
+                self.client.send_message.reset_mock()
+                self.refuse(private=UserPrivacyRestrictedError(request=None), group=ChatWriteForbiddenError(request=None))
+                self.assertEqual(await self.reply(mode), (h.PRIVATE_REPLY_PERMISSION_REQUIRED, []))
+                self.assertEqual(sorted(self.destinations()), ["g", "p"])
+
+    async def test_muted_group_is_not_tried_after_private_is_refused(self):
+        self.refuse(private=UserPrivacyRestrictedError(request=None))
+        await self.set_group(muted_until=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(timespec="seconds"))
+        self.assertEqual(await self.reply("p"), (h.PRIVATE_REPLY_PERMISSION_REQUIRED, []))
+        self.assertEqual(self.destinations(), ["p"])
+
+    async def test_first_contact_goes_straight_to_private(self):
+        self.assertFalse(await self.store.has_incoming_dm(self.account_id, BUYER))
+        self.assertEqual(await self.reply("p"), (None, ["p"]))
+        self.assertEqual(self.destinations(), ["p"])
+
+    async def test_uncertain_or_account_wide_failure_has_no_fallback(self):
+        for error in (asyncio.TimeoutError(), FloodWaitError(request=None, capture=30)):
+            for mode in ("p", "g"):
+                with self.subTest(type(error).__name__, mode=mode):
+                    self.poster.limited_until = 0
+                    self.client.send_message.reset_mock()
+                    self.refuse(private=error, group=error)
+                    reason, used = await self.reply(mode)
+                    self.assertTrue(reason)
+                    self.assertEqual((used, self.destinations()), ([], [mode]))
+
+    async def test_incoming_dm_is_also_found_in_the_threads(self):
+        self.assertFalse(await self.store.has_incoming_dm(self.account_id, BUYER))
+        await self.store.touch_dm(BUYER, None, "Buyer")
+        self.assertTrue(await self.store.has_incoming_dm(self.account_id, BUYER))
+        self.assertFalse(await self.store.has_incoming_dm(self.account_id, BUYER + 1))
+
+    async def test_sender_is_resolved_by_username(self):
+        self.lead["sender_username"] = "buyer"
+        entities = {"buyer": types.InputPeerUser(BUYER, 2)}
+
+        async def entity(key):
+            if key not in entities:
+                raise ValueError("unknown")
+            return entities[key]
+
+        self.client.get_input_entity.side_effect = entity
+        self.assertEqual(await self.mgr._resolve_sender(self.client, self.lead), entities["buyer"])
+
+        # The username now belongs to someone else: take the sender from the group message.
+        entities["buyer"] = types.InputPeerUser(BUYER + 1, 3)
+        expected = types.InputPeerUser(BUYER, 4)
+        self.client.get_messages.return_value = NS(get_input_sender=AsyncMock(return_value=expected))
+        self.assertEqual(await self.mgr._resolve_sender(self.client, self.lead), expected)
+        self.client.get_messages.assert_awaited_once_with(GROUP, ids=self.lead["msg_id"])
+
+        # Last resort: ask Telegram for the username, and still check the id.
+        self.client.get_messages.return_value = None
+        self.client.return_value = NS(users=[types.User(id=BUYER, access_hash=5)])
+        peer = await self.mgr._resolve_sender(self.client, self.lead)
+        self.assertEqual((peer.user_id, peer.access_hash), (BUYER, 5))
+        self.assertIsInstance(self.client.await_args.args[0], functions.contacts.ResolveUsernameRequest)
+        self.client.return_value = NS(users=[types.User(id=BUYER + 1, access_hash=6)])
+        with self.assertRaises(LookupError):
+            await self.mgr._resolve_sender(self.client, self.lead)
+
+    async def test_flood_wait_while_resolving_is_not_hidden(self):
+        self.client.get_input_entity.side_effect = FloodWaitError(request=None, capture=30)
+        with self.assertRaises(FloodWaitError):
+            await self.mgr._resolve_sender(self.client, self.lead)
+
+
+class MuteExitTests(SpecCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.until = (datetime.now(timezone.utc) + timedelta(days=60)).replace(microsecond=0)
+        self.client.get_entity.return_value = types.Channel(
+            1234, "Group", types.ChatPhotoEmpty(), datetime.now(timezone.utc), megagroup=True,
+            banned_rights=types.ChatBannedRights(until_date=self.until, send_messages=True),
+        )
+        self.poster.leave = AsyncMock()
+
+    async def muted_for(self, **age):
+        until = self.until.isoformat(timespec="seconds")
+        await self.set_group(muted_until=until, confirmed_mute_until=until, confirmed_mute_kind="personal",
+                             confirmed_mute_started_at=self.ago(**age))
+
+    async def test_setting_decides_when_a_muted_group_is_left(self):
+        cases = ((None, 47, False), (None, 49, True), (1, 25, True), (5, 119, False), (5, 121, True),
+                 (14, 14 * 24 - 1, False), (14, 14 * 24 + 1, True))
+        for days, hours, leaves in cases:
+            with self.subTest(days=days, hours=hours):
+                await self.st.reset(["mute_exit_days"])
+                if days is not None:
+                    await self.st.set("mute_exit_days", days)
+                await self.muted_for(hours=hours)
+                due = await self.store.groups_for_mute_review(self.account_id, self.st.mute_exit_age())
+                self.assertEqual([g["chat_id"] for g in due], [GROUP] if leaves else [])
+                self.poster.leave.reset_mock()
+                await self.poster.review_muted_groups()
+                self.assertEqual(self.poster.leave.await_count, int(leaves))
+                if leaves:
+                    self.assertIn(f"{h.fa(days or 2)} روز", self.poster.leave.await_args.args[1])
+
+    async def test_newly_confirmed_mute_is_not_left_at_once(self):
+        # The start of the mute is not known until this review: it must not leave yet.
+        await self.st.set("mute_exit_days", 1)
+        await self.set_group(muted_until=self.until.isoformat(timespec="seconds"))
+        await self.poster.review_muted_groups()
+        self.poster.leave.assert_not_awaited()
+
+    async def test_damaged_value_means_two_days(self):
+        self.assertEqual(self.st.get("mute_exit_days"), 2)
+        for raw, days in (("0", 2), ("15", 2), ("-1", 2), ("abc", 2), ("", 2), ("1", 1), ("14", 14)):
+            with self.subTest(raw):
+                await self.store.set("set:mute_exit_days", raw)
+                await self.st.load()
+                self.assertEqual(self.st.mute_exit_age(), timedelta(days=days))
+
+
+class PlainAdTests(SpecCase):
+    LINKED = ("بیا @some_channel", "بیا t.me/some_channel", "سایت example.com")
+
+    async def test_ad_is_sent_as_written(self):
+        text = await self.ad("قیمت *ویژه* برای _امروز_")
+        self.assertEqual(await self.poster.post_once(await self.group(), text), (True, ""))
+        self.client.send_message.assert_awaited_once_with(GROUP, text["body"], link_preview=False, parse_mode=None)
+        row, = await self.store.q("SELECT ok, with_link FROM post_log")
+        self.assertEqual((row["ok"], row["with_link"]), (1, 0))
+
+    async def test_stored_text_with_a_link_is_never_sent(self):
+        for body in self.LINKED:
+            with self.subTest(body):
+                self.assertFalse((await self.poster.post_once(await self.group(), await self.ad(body)))[0])
+        self.client.send_message.assert_not_awaited()
+
+    async def test_panel_refuses_a_text_with_a_link(self):
+        kept = await self.ad("متن قبلی")
+        for mode in ("text", f"tedl:{kept['id']}", "freetxt"):
+            for body in self.LINKED:
+                with self.subTest(mode, body=body):
+                    self.bot.send_message.reset_mock()
+                    self.prompt(mode)
+                    await self.send_to_bot(body)
+                    self.assertIn("این متن لینک یا آیدی @ دارد؛ برای گروه باید بدون آن باشد", self.bot_said())
+        self.assertEqual([t["body"] for t in await self.store.texts()], ["متن قبلی"])
+        self.assertIsNone(await self.store.get("free_reply_text"))
+        self.prompt("text")
+        await self.send_to_bot("متن بدون لینک")
+        self.assertEqual([t["body"] for t in await self.store.texts()], ["متن قبلی", "متن بدون لینک"])
+
+    async def test_group_that_deletes_most_ads_is_left_after_the_first_week(self):
+        for posts, deleted, days, dead in ((6, 3, 8, True), (10, 9, 30, True), (6, 2, 8, False), (5, 5, 8, False),
+                                           (6, 6, 6, False), (0, 0, 8, False)):
+            with self.subTest(posts=posts, deleted=deleted, days=days):
+                await self.set_group(posts_total=posts, deleted_posts=deleted, joined_at=self.ago(days=days))
+                reason = await self.poster._dead_reason(await self.group(), 0, {}, set(), 3, confirm=False)
+                self.assertEqual(reason, "اکثر تبلیغ‌ها پاک می‌شود" if dead else None)
+
+    async def test_unknown_join_date_never_counts_as_past_the_first_week(self):
+        for joined_at in (None, "", "damaged"):
+            with self.subTest(joined_at):
+                await self.set_group(posts_total=10, deleted_posts=10, joined_at=joined_at)
+                self.assertIsNone(await self.poster._dead_reason(await self.group(), 0, {}, set(), 3, confirm=False))
+
+    async def test_link_feature_is_gone(self):
+        # Written in two parts, so that searching the repository for these names finds nothing.
+        names = ["_".join(parts) for parts in (
+            ("probe", "links"), ("group", "wants", "link"), ("has", "link"), ("LINK", "IN", "TEXT", "RE"),
+            ("NO", "LINK", "RULE", "RE"), ("LINK", "OK", "RULE", "RE"), ("link", "rule", "from", "text"),
+            ("set", "link", "status"), ("reset", "link", "detection"), ("link", "summary"), ("r", "glink"),
+            ("r", "link", "reset"), ("link", "probe"), ("ad", "links"), ("allow", "nolink"),
+        )]
+        source = Path(h.__file__).read_text(encoding="utf-8")
+        for name in names:
+            with self.subTest(name):
+                self.assertNotRegex(source, rf"\b{name}\b")
+        self.assertNotIn("link", self.panel.CATEGORIES)
+        self.assertNotIn("tnl", self.panel.PROMPTS)
+
+
+class MemoryGuardTests(unittest.TestCase):
+    def test_levels_and_slow_way_back(self):
+        guard = h.MemoryGuard(100)
+        for now, used, level, changed in (
+            (0, 69, "ok", False), (30, 79, "ok", False), (60, 80, "soft", True), (90, 75, "soft", False),
+            (120, 69, "soft", False), (419, 69, "soft", False),
+            (420, 69, "ok", True),                                # five minutes below 70%
+            (450, 100, "hard", True), (480, 85, "hard", False),
+            (510, 60, "hard", False), (700, 70, "hard", False),   # touching 70% starts the wait again
+            (730, 60, "hard", False), (1029, 60, "hard", False), (1030, 60, "ok", True),
+        ):
+            with self.subTest(now=now):
+                self.assertEqual((guard.update(used, now), guard.level), (changed, level))
+
+    def test_zero_turns_the_check_off(self):
+        guard = h.MemoryGuard(0)
+        self.assertFalse(guard.update(1e9, 0))
+        self.assertEqual(guard.level, "ok")
+
+
+class MemoryPressureTests(SpecCase):
+    env = {"MEMORY_LIMIT_MB": "1"}
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.text = await self.ad()
+        for patcher in (patch.object(h, "rss_mb", return_value=50.0),
+                        patch.object(h, "pick_group", AsyncMock(return_value=await self.group())),
+                        patch.object(self.st, "in_quiet_hours", return_value=False)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def measure(self, naps=1):
+        with patch.object(h, "free_memory") as freed:
+            await run_loop(h.memory_loop(self.mgr), naps)
+        return freed.call_count
+
+    async def test_posting_stops_and_answers_continue(self):
+        await self.measure()
+        self.assertEqual(self.mgr.memory.level, "hard")
+        await run_loop(self.poster.posting_loop(), 3)
+        self.client.send_message.assert_not_awaited()
+        for mode in ("g", "p"):
+            with self.subTest(mode):
+                self.assertIsNone(await self.mgr.send_reply(self.lead, "سلام", mode))
+        self.mgr.memory.level = "ok"
+        self.client.send_message.reset_mock()
+        await run_loop(self.poster.posting_loop(), 1)
+        self.client.send_message.assert_awaited_once()
+
+    async def test_panel_and_manual_messages_stay_open(self):
+        await self.measure()
+        view = await self.panel.v_home()
+        self.assertIn("رم ربات پر است", view.text)
+        self.assertIn("از ۱ مگابایت", view.text)
+        await self.store.touch_dm(BUYER, None, "Buyer")
+        await self.store.map_control_msg(99, BUYER, self.account_id)
+        await self.send_to_bot("در خدمتم", reply=99)
+        self.client.send_message.assert_awaited_once_with(types.InputPeerUser(BUYER, 1), "در خدمتم")
+        self.client.send_message.reset_mock()
+        await self.control.cmd_now(h.Message(self.bot, 201, h.TgChat.of(ADMIN), h.TgUser(ADMIN), text="/now"))
+        self.client.send_message.assert_awaited_once()
+
+    async def test_automatic_work_per_level(self):
+        await self.store.queue_join("https://t.me/somegroup")
+        self.poster._free_reply = AsyncMock()
+        # level: (joins, pruning, free replies, dialog sync)
+        for level, expected in (("ok", (1, 1, 1, 1)), ("soft", (0, 0, 1, 1)), ("hard", (0, 0, 0, 0))):
+            with self.subTest(level):
+                self.mgr.memory.level = level
+                self.poster._free_reply.reset_mock()
+                self.poster._watched = set()  # an account without groups syncs right away
+                with patch.object(self.poster, "_do_join", AsyncMock()) as join, \
+                        patch.object(self.poster, "_dead_reason", AsyncMock(return_value=None)) as judge, \
+                        patch.object(self.poster, "sync_dialogs", AsyncMock()) as sync:
+                    await run_loop(self.mgr.join_loop(), 1)
+                    await self.poster._prune_round()
+                    await self.poster._schedule_free_reply(GROUP, 1, "بیا پیوی", "a")
+                    await run_loop(self.poster.dialog_sync_loop(), 1)
+                done = (join.await_count, judge.await_count, self.poster._free_reply.call_count, sync.await_count)
+                self.assertEqual(done, expected)
+
+    async def test_one_notice_per_change(self):
+        self.assertEqual(await self.measure(naps=4), 1)
+        self.mgr.notify.assert_awaited_once()
+        self.assertIn("🔴", self.mgr.notify.await_args.args[0])
+
+    async def test_accounts_start_one_by_one(self):
+        for name in ("second", "third"):
+            await self.store.add_account(name)
+        accounts = len(await self.store.accounts())
+        self.mgr.start = AsyncMock(return_value=True)
+        delays = await run_loop(self.mgr.start_all(), 99)
+        self.assertEqual((self.mgr.start.await_count, len(delays)), (accounts, accounts - 1))
+        self.assertTrue(all(45 <= delay <= 90 for delay in delays))
+
+    async def test_dialog_sync_is_daily_and_only_sometimes_at_start(self):
+        for chance, at_start in ((0.29, 1), (0.31, 0)):
+            with self.subTest(chance), patch.object(h.random, "random", return_value=chance), \
+                    patch.object(self.poster, "sync_dialogs", AsyncMock()) as sync:
+                delay, = await run_loop(self.poster.dialog_sync_loop(), 1)
+                self.assertEqual(sync.await_count, at_start)
+                self.assertTrue(24 * 3600 <= delay <= 25.5 * 3600)
+
+    async def test_sync_keeps_a_group_joined_meanwhile(self):
+        async def dialogs():
+            await self.store.upsert_group(GROUP - 1, "New", None, 10, self.account_id)
+            for dialog in ():
+                yield dialog
+
+        self.client.iter_dialogs = dialogs
+        await self.poster.sync_dialogs()
+        self.assertEqual(self.poster._watched, {GROUP - 1})
+
+
+class SmallFixTests(SpecCase):
+    def test_private_group_links_are_found(self):
+        for text, links in (
+            ("t.me/c/1234567890", ["https://t.me/c/1234567890"]),
+            ("بیا http://t.me/c/123 اینجا", ["https://t.me/c/123"]),
+            ("https://t.me/c/123/456 t.me/c/123/4/5", []),  # messages, not groups
+            ("t.me/somegroup/1234 t.me/some_bot", []),
+            ("t.me/somegroup https://t.me/+AbCdEf", ["https://t.me/somegroup", "https://t.me/+AbCdEf"]),
+        ):
+            with self.subTest(text):
+                self.assertEqual(h.find_group_links(text), links)
+        self.assertEqual(h.telegram_join_input("https://t.me/c/123"), types.PeerChannel(123))
+
+    async def test_open_prompt_comes_before_the_credential_filter(self):
+        for mode in ("acc_phone", "acc_qr_phone", "acc_email", "acc_email_code", "acc_code", "acc_pass", "accountapi:1",
+                     "join", "source", "coopgroup", "leadapi", "leadmodel"):
+            with self.subTest(mode), patch.object(self.panel, "on_input", AsyncMock()) as on_input:
+                self.prompt(mode)
+                await self.send_to_bot(API_HASH)
+                on_input.assert_awaited_once()
+        self.bot.delete_message.assert_not_awaited()
+
+    async def test_published_prompts_still_refuse_credentials(self):
+        for mode in ("text", "tedl:1", "tpl", "freetxt", "adfacts", "leadfacts", "aibusiness"):
+            with self.subTest(mode), patch.object(self.panel, "on_input", AsyncMock()) as on_input:
+                self.bot.delete_message.reset_mock()
+                self.prompt(mode)
+                await self.send_to_bot(API_HASH)
+                on_input.assert_not_awaited()
+                self.bot.delete_message.assert_awaited_once_with(ADMIN, 200)
+                await self.send_to_bot("یک متن معمولی")
+                on_input.assert_awaited_once()
+
+    def test_env_numbers(self):
+        for raw, value in (("7", 7), (" 8 ", 8), ("-3", -3), ("", 5), ("  ", 5)):
+            with self.subTest(raw), patch.dict(os.environ, {"SPEC_NUMBER": raw}):
+                self.assertEqual(h._env_int("SPEC_NUMBER", 5), value)
+        self.assertEqual(h._env_int("SPEC_NUMBER_NOT_SET", 5), 5)
+        for name, raw in (("JOINS_PER_DAY", "3.5"), ("TG_API_ID", API_HASH), ("TZ_OFFSET_HOURS", "tehran")):
+            output = io.StringIO()
+            with self.subTest(name), patch.dict(os.environ, {name: raw}), contextlib.redirect_stdout(output):
+                with self.assertRaises(SystemExit) as stopped:
+                    h.Config()
+                self.assertEqual(stopped.exception.code, 1)
+                self.assertIn(name, output.getvalue())
+                self.assertNotIn(raw, output.getvalue())  # it may be a secret on the wrong line
+
+    async def test_loops_survive_an_unexpected_error(self):
+        broken = AsyncMock(side_effect=TypeError("bug"))
+        with patch.object(self.st, "in_quiet_hours", return_value=False), \
+                patch.object(self.poster, "ad_gap_remaining", broken):
+            self.assertEqual(await run_loop(self.poster.posting_loop(), 3), [60] * 3)
+        self.assertEqual(broken.await_count, 3)
+        with patch.object(self.store, "next_join", AsyncMock(side_effect=TypeError("bug"))) as next_join:
+            self.assertEqual(await run_loop(self.mgr.join_loop(), 3), [300] * 3)
+        self.assertEqual(next_join.await_count, 3)
+
+    async def test_loops_can_be_cancelled(self):
+        for name, owner, inner in (("posting_loop", self.poster, (self.poster, "ad_gap_remaining")),
+                                   ("join_loop", self.mgr, (self.store, "next_join"))):
+            entered = asyncio.Event()
+
+            async def wait_forever(*args):
+                entered.set()
+                await asyncio.Event().wait()
+
+            with self.subTest(name), patch.object(self.st, "in_quiet_hours", return_value=False), \
+                    patch.object(*inner, wait_forever):
+                task = asyncio.create_task(getattr(owner, name)())
+                await asyncio.wait_for(entered.wait(), 5)
+                task.cancel()
+                done, _ = await asyncio.wait({task}, timeout=5)
+                self.assertTrue(done)
+                self.assertTrue(task.cancelled())
+
+    def test_sales_catalog_with_missing_handles(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "catalog.json"
+            for value in (None, "", "bad handle"):
+                with self.subTest(value):
+                    path.write_text(json.dumps({
+                        "paid_bot": "Paid_bot", "free_bot": value, "channel": value, "plans": [],
+                        "checked_at": datetime.now(timezone.utc).isoformat(),
+                    }), encoding="utf-8")
+                    desk = herald_sales.SalesDesk(str(path))
+                    self.assertIsInstance(desk.offer("price", "direct", "قیمت چنده؟", links=True), herald_sales.Offer)
+                    self.assertEqual(desk.allowed_links("بیا @Paid_bot و @other_one").split(), ["بیا", "و", "@other_one"])
+
+
+if __name__ == "__main__":
+    unittest.main()

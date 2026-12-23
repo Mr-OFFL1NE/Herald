@@ -10,12 +10,16 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 FILES = ("herald.py", "herald_sales.py", "herald_sales_playbook.json", "herald_sales_sync.py",
          "requirements.txt", "herald_update.sh")
-# A bot file holding DOES_NOT_START passes the checks but fails as a service.
+# A bot file holding DOES_NOT_START passes the checks but fails as a service;
+# with CRASHES it is restarted by systemd. Like systemd, a manual restart zeroes the counter.
 SYSTEMCTL = """#!/bin/sh
+echo "$1" >> "$BOT/calls"
 case "$1" in
   is-active) if grep -q DOES_NOT_START "$BOT/herald.py"; then echo failed; else echo active; fi;;
-  show) echo 0;;
-  restart) echo restart >> "$BOT/restarts";;
+  show) cat "$BOT/counter" 2>/dev/null || echo 0;;
+  reset-failed) echo 0 > "$BOT/counter";;
+  restart) echo restart >> "$BOT/restarts"
+    if grep -q CRASHES "$BOT/herald.py"; then echo 1 > "$BOT/counter"; else echo 0 > "$BOT/counter"; fi;;
 esac
 """
 
@@ -84,6 +88,39 @@ class UpdateScriptTests(unittest.TestCase):
         (self.new / "herald.py").write_text("raise SystemExit(1)\n")
         self.assertNotEqual(self.run_script(self.new, str(self.bot)).returncode, 0)
         self.assertEqual((self.code(), self.backups(), (self.bot / "restarts").exists()), ("# old\n", [], False))
+
+    def test_restart_counter_is_read_before_the_restart(self):
+        (self.bot / "counter").write_text("3\n")  # crashes of the old version
+        result = self.run_script(self.new, str(self.bot))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.bot / "calls").read_text().split()
+        self.assertEqual([c for c in calls if c in ("show", "restart")], ["show", "restart", "show"])
+
+    def test_failed_install_and_rollback_restore_the_updater(self):
+        tool = self.bot / "herald_update.sh"
+        tool.write_text("# old updater\n")
+        good = (self.new / "herald.py").read_text()
+        (self.new / "herald.py").write_text(good + "# CRASHES\n")
+        self.assertNotEqual(self.run_script(self.new, str(self.bot)).returncode, 0)
+        self.assertEqual((self.code(), tool.read_text()), ("# old\n", "# old updater\n"))
+        shutil.rmtree(self.bot / "backups")  # the next backup may fall in the same second
+
+        (self.new / "herald.py").write_text(good)
+        result = self.run_script(self.new, str(self.bot))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(tool.read_text(), (HERE / "herald_update.sh").read_text())
+        result = self.run_script(self.bot, "--rollback")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.code(), tool.read_text()), ("# old\n", "# old updater\n"))
+
+    def test_verify_seconds_must_be_a_whole_number(self):
+        for value in ("abc", "-1", "1.5", "1 2", "a[0]"):
+            with self.subTest(value):
+                self.env["VERIFY_SECONDS"] = value
+                result = self.run_script(self.new, str(self.bot))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("VERIFY_SECONDS", result.stderr)
+        self.assertEqual((self.code(), self.backups(), (self.bot / "calls").exists()), ("# old\n", [], False))
 
 
 if __name__ == "__main__":
