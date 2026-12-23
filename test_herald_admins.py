@@ -347,6 +347,23 @@ class LimitedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["state"], "ready")
         self.assertIsNotNone(await self.card(row["id"], OTHER))
 
+    async def test_uncertain_answer_is_not_reported_as_undelivered(self):
+        await self.join(ADMIN, "leads")
+        await self.join(OTHER, "leads")
+        row = await self.lead()
+        self.mgr.send_reply.side_effect = TimeoutError
+        await self.own_answer(ADMIN, row, "سلام، راهنماییت می‌کنم.")
+        self.mgr.send_reply.assert_awaited_once()
+        self.assertEqual((await self.review(row["id"]))["state"], "uncertain")
+        self.assertIn(herald.SEND_UNCERTAIN, self.sent_to(ADMIN)[-1])
+        answer, = await self.store.q("SELECT * FROM admin_answers")
+        self.assertEqual((answer["ok"], answer["error"], answer["learning"]), (0, herald.SEND_UNCERTAIN, "none"))
+        closed = self.edits(OTHER)[-1].args[0]
+        self.assertIn("مشخص نیست", closed)
+        self.assertNotIn("نرسید", closed)
+        await self.press(OTHER, f"ar:send:{row['id']}", await self.card(row["id"], OTHER))
+        self.mgr.send_reply.assert_awaited_once()
+
     async def test_failed_delivery_is_shown_without_learning_buttons(self):
         await self.join(ADMIN)
         row = await self.lead()

@@ -203,6 +203,22 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reply["alert"])
         self.assertEqual((await self.review(review))["manual_body"], "جواب خودم")
 
+    async def test_refused_plain_send_can_be_retried_but_an_uncertain_one_cannot(self):
+        review = await self.lead()
+        await self.press(f"h:in:revans:{review}")
+        await self.type("جواب خودم")
+        self.mgr.send_reply.return_value = "اکانت وصل نیست."
+        reply = await self.press(f"h:revdo:plain:{review}:0")
+        self.assertTrue(reply["alert"])
+        row = await self.review(review)
+        self.assertEqual((row["state"], row["manual_body"]), ("ready", "جواب خودم"))
+        self.mgr.send_reply.side_effect = TimeoutError
+        reply = await self.press(f"h:revdo:plain:{review}:0")
+        self.assertIn(herald.SEND_UNCERTAIN, reply["toast"])
+        self.assertEqual((await self.review(review))["state"], "uncertain")
+        await self.press(f"h:revdo:plain:{review}:0")
+        self.assertEqual(self.mgr.send_reply.await_count, 2)
+
     async def test_not_a_lead_is_remembered(self):
         review = await self.lead()
         await self.press(f"h:revdo:notlead:{review}:0")

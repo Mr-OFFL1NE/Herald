@@ -552,26 +552,48 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
             answer=AsyncMock(),
         )
 
-    async def test_manual_answer_requires_confirmation_then_replays_exactly_for_matching_question(self):
+    async def manual_reply(self, row, body, message_id=410):
+        self.bot.send_message.return_value = SimpleNamespace(message_id=305)
+        await self.control.feed_callback(self.review_action(row, "manual"))
+        self.bot.send_message.reset_mock()
+        self.bot.edit_message_text.reset_mock()
+        await self.control.feed_message(
+            herald.Message(self.bot, message_id, herald.TgChat(10), SimpleNamespace(id=10, first_name="owner", last_name=""),
+                           body, reply_to=305))
+        saved, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (row["id"],))
+        return saved
+
+    def card(self):
+        call = self.bot.edit_message_text.await_args
+        markup = call.kwargs["reply_markup"]
+        return call.args[0], [b.callback_data for line in markup.inline_keyboard for b in line] if markup else []
+
+    async def test_manual_answer_is_sent_at_once_and_exact_text_can_be_saved_afterwards(self):
         question = "کانفیگ VPN می‌خوام"
         with self.mock_chat_completion('{"choice": 1}'):
             row = await self.group_review(question, 1)
-        original = row["draft"]
-        self.bot.send_message.return_value = SimpleNamespace(message_id=305)
-        await self.control.feed_callback(self.review_action(row, "manual"))
         body = "اگه کانفیگ می‌خوای یه سر به «Ravens_robot» بزن، همون‌جا بگیر."
-        message = herald.Message(self.bot, 410, herald.TgChat(10), SimpleNamespace(id=10), body, reply_to=305)
-        await self.control.feed_message(message)
-        await self.control.feed_callback(self.review_action(row, "sendexact", ":409"))
-        await self.control.feed_callback(self.review_action(row, "send"))
-        self.mgr.send_reply.assert_not_awaited()
-        await self.control.feed_callback(self.review_action(row, "sendexact", ":410"))
+        saved = await self.manual_reply(row, body)
         self.mgr.send_reply.assert_awaited_once()
         self.assertEqual(self.mgr.send_reply.await_args.args[1], body)
-        saved, = await self.store.q("SELECT state,draft,sent_body FROM ai_reply_reviews")
-        self.assertEqual(tuple(saved), ("sent", original, body))
+        self.assertEqual((saved["state"], saved["feedback"], saved["draft"], saved["sent_body"]),
+                         ("sent", "manual", row["draft"], body))
+        example, = await self.store.q("SELECT body,mode FROM ai_reply_examples")
+        self.assertEqual(tuple(example), (body, "tone"))
+        text, buttons = self.card()
+        self.assertIn(body, text)
+        self.assertIn("ارسال و ذخیره شد", text)
+        self.assertEqual(buttons, [f"ar:saveexact:{row['id']}"])
+        self.assertIn("ارسال و ذخیره شد", self.bot.send_message.await_args.args[1])
+
+        # Buttons of an old card cannot send again.
+        for action, suffix in (("sendtone", ":410"), ("sendexact", ":410"), ("manualback", ":410"), ("send", "")):
+            await self.control.feed_callback(self.review_action(row, action, suffix))
+        await self.control.feed_callback(self.review_action(row, "saveexact"))
+        self.mgr.send_reply.assert_awaited_once()
         example, = await self.store.q("SELECT body,mode FROM ai_reply_examples")
         self.assertEqual(tuple(example), (body, "exact"))
+        self.assertEqual(self.card()[1], [])
         self.assertIn(body, (await self.control.panel.v_ai_examples()).text)
         for i in range(10, 23):
             await self.store.ex("INSERT INTO ai_reply_examples VALUES(?,1,'lead','interest','سوال',?,'tone',?)",
@@ -608,6 +630,115 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
             f"aa:exact:{answer['id']}", owner, herald.Message(self.bot, row["admin_msg_id"], herald.TgChat(10))))
         learned = await self.group_review(question, 3)
         self.assertEqual((learned["model"], learned["draft"]), ("manual-template", body))
+
+    async def test_private_looking_manual_answer_is_sent_without_exact_save(self):
+        row = await self.group_review("کانفیگ VPN می‌خوام")
+        saved = await self.manual_reply(row, "کد سفارشت 123456 بود.")
+        self.assertEqual(saved["state"], "sent")
+        self.assertEqual(self.card()[1], [])
+        await self.control.feed_callback(self.review_action(row, "saveexact"))
+        example, = await self.store.q("SELECT mode FROM ai_reply_examples")
+        self.assertEqual(example["mode"], "tone")
+
+    async def test_failed_manual_answer_stays_open_for_retry_or_return(self):
+        body = "بگو چه حجمی می‌خوای تا راهنماییت کنم."
+        for index, action in enumerate(("sendtone", "sendexact", "manualback"), 1):
+            with self.subTest(action=action):
+                row = await self.group_review("کانفیگ VPN می‌خوام", index)
+                self.mgr.send_reply.reset_mock()
+                self.mgr.send_reply.return_value = "اکانتی که این پیام را دیده الان وصل نیست."
+                saved = await self.manual_reply(row, body, 410 + index)
+                self.mgr.send_reply.assert_awaited_once()
+                self.assertEqual((saved["state"], saved["manual_body"]), ("ready", body))
+                self.bot.send_message.assert_awaited_once()
+                self.assertIn("الان وصل نیست", self.bot.send_message.await_args.args[1])
+                text, buttons = self.card()
+                self.assertIn(body, text)
+                self.assertEqual(buttons, [f"ar:{name}:{row['id']}:{410 + index}"
+                                           for name in ("sendtone", "sendexact", "manualback")])
+                self.mgr.send_reply.return_value = None
+                await self.control.feed_callback(self.review_action(row, action, f":{410 + index}"))
+                saved, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (row["id"],))
+                if action == "manualback":
+                    self.mgr.send_reply.assert_awaited_once()
+                    self.assertEqual((saved["state"], saved["manual_body"]), ("ready", None))
+                    self.assertIn(row["draft"], self.card()[0])
+                else:
+                    self.assertEqual(self.mgr.send_reply.await_count, 2)
+                    self.assertEqual((saved["state"], saved["sent_body"]), ("sent", body))
+                    example, = await self.store.q("SELECT mode FROM ai_reply_examples WHERE review_id=?", (row["id"],))
+                    self.assertEqual(example["mode"], action.removeprefix("send"))
+
+    async def test_manual_answer_is_kept_when_sending_is_blocked_or_uncertain(self):
+        row = await self.group_review("کانفیگ VPN می‌خوام", 1)
+        with patch.object(self.control, "ai_review_enabled", return_value=False):
+            saved = await self.manual_reply(row, "در خدمتم، بپرس.")
+        self.mgr.send_reply.assert_not_awaited()
+        self.assertEqual(saved["state"], "ready")
+        self.assertIn("ارسال نشد", self.bot.send_message.await_args.args[1])
+        self.assertIn(f"ar:sendtone:{row['id']}:410", self.card()[1])
+
+        # The message may have gone out, so a one-tap retry could send it twice.
+        row = await self.group_review("کانفیگ VPN می‌خوام", 2)
+        self.mgr.send_reply.side_effect = TimeoutError
+        saved = await self.manual_reply(row, "در خدمتم، بپرس.", 411)
+        self.assertEqual(saved["state"], "uncertain")
+        self.assertIn("مشخص نیست", self.bot.send_message.await_args.args[1])
+        self.assertEqual(self.card()[1], [])
+        self.assertEqual(await self.store.q("SELECT * FROM ai_reply_examples"), [])
+
+    async def test_reply_that_arrived_before_a_lost_connection_is_not_sent_twice(self):
+        account = await self.store.add_account("reply-test")
+        await self.store.upsert_group(-1000, "test", None, 5000, account)
+        del self.mgr.send_reply  # use the real one
+        delivered = []
+
+        async def deliver_then_fail(peer, text, **kwargs):
+            delivered.append(text)
+            raise error
+
+        client = AsyncMock()
+        client.send_message.side_effect = deliver_then_fail
+        poster = herald.Poster(client, self.store, self.control.cfg, self.control.st, account_id=account)
+        poster.online = True
+        poster._write_block = AsyncMock(return_value=("unknown", None))
+        self.mgr.posters[account] = poster
+        await poster.refresh()
+        for index, error in enumerate((TimeoutError(), ConnectionError(), RPCError(None, "INTERNAL", 500)), 1):
+            with self.subTest(type(error).__name__):
+                delivered.clear()
+                row = await self.group_review("کانفیگ VPN می‌خوام", index)
+                self.assertEqual(row["account_id"], account)
+                saved = await self.manual_reply(row, "در خدمتم، بپرس.", 410 + index)
+                self.assertEqual(delivered, ["در خدمتم، بپرس."])
+                self.assertEqual(saved["state"], "uncertain")
+                self.assertIn("مشخص نیست", self.bot.send_message.await_args.args[1])
+                self.assertEqual(self.card()[1], [])
+                for action, suffix in (("sendtone", f":{410 + index}"), ("sendexact", f":{410 + index}"), ("send", "")):
+                    await self.control.feed_callback(self.review_action(row, action, suffix))
+                self.assertEqual(len(delivered), 1)
+
+    async def test_uncertain_cooperation_reply_is_raised(self):
+        poster = SimpleNamespace(online=True, client=AsyncMock(), reply_guard=lambda: "",
+                                 group_send_guard=AsyncMock(return_value=""), sending=nullcontext)
+        self.mgr.posters[1] = poster
+        poster.client.get_messages.return_value = SimpleNamespace(id=5, sender_id=7, reply_to=None)
+        poster.client.get_input_entity.return_value = types.InputPeerChannel(1000, 1)
+        poster.client.side_effect = ValueError("Request was unsuccessful 6 time(s)")
+        row = {"peer_id": -1000, "account_id": 1, "message_id": 5, "sender_id": 7, "topic_id": None}
+        with patch.object(self.store, "active_channel_source", AsyncMock(return_value=True)):
+            with self.assertRaises(ValueError):
+                await self.mgr.send_cooperation_reply(row, "سلام")
+
+    async def test_sent_confirmation_survives_a_failed_card_edit(self):
+        row = await self.group_review("کانفیگ VPN می‌خوام")
+        self.bot.edit_message_text.side_effect = RuntimeError("edit failed")
+        with self.assertLogs(herald.log, "WARNING") as logs:
+            saved = await self.manual_reply(row, "در خدمتم، بپرس.")
+        self.assertEqual(saved["state"], "sent")
+        self.assertIn("ارسال و ذخیره شد", self.bot.send_message.await_args.args[1])
+        self.assertIn("card", "\n".join(logs.output))
+        self.mgr.send_reply.assert_awaited_once()
 
     async def test_style_learning_uses_traits_without_copying_private_example(self):
         await self.store.ex(
