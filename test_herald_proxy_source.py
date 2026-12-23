@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import os
+import sqlite3
 import ssl
 import tempfile
 import time
@@ -329,3 +330,62 @@ class SourceLoopTests(ProxyCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JarvisAndRefillTests(ProxyCase):
+    def jarvis_db(self, rows):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "jarvis.db"
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE vpn_configs(protocol TEXT, config TEXT, speed_mbps REAL, "
+                        "is_working INTEGER, last_working TEXT, last_seen TEXT)")
+            con.executemany("INSERT INTO vpn_configs VALUES(?,?,?,?,?,?)", rows)
+            con.commit(); con.close()
+            return h.fetch_jarvis_configs(str(path))
+
+    def test_jarvis_vless_configs_sorted_by_speed(self):
+        links = self.jarvis_db([
+            ("vless", link("slow.example", "slow"), 2.0, 1, "2026-01-01", "2026-01-01"),
+            ("vmess", "vmess://x", 99.0, 1, "2026-01-01", "2026-01-01"),
+            ("vless", link("fast.example", "fast"), 15.0, 1, "2026-01-01", "2026-01-01"),
+            ("vless", link("dead.example", "dead"), 20.0, 0, "2026-01-01", "2026-01-01"),
+        ])
+        self.assertEqual(len(links), 2)
+        self.assertIn("fast.example", links[0])
+
+    async def test_source_round_uses_jarvis_when_subscription_is_empty(self):
+        self.pool(1001)
+        self.cfg.proxy_subscription_url = "https://sub.example/x"
+        self.cfg.proxy_source_interval = 60
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "jarvis.db"
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE vpn_configs(protocol TEXT, config TEXT, speed_mbps REAL, "
+                        "is_working INTEGER, last_working TEXT, last_seen TEXT)")
+            con.execute("INSERT INTO vpn_configs VALUES('vless',?,10.0,1,'2026-01-01','2026-01-01')",
+                        (link("jarvis.example", "j"),))
+            con.commit(); con.close()
+            self.cfg.proxy_jarvis_db = str(db)
+            with patch.object(h, "fetch_subscription", return_value=[]):
+                await self.mgr.source_round()
+        self.assertGreaterEqual(len(await self.store.live_proxy_configs()), 1)
+
+    async def test_replace_port_from_source_updates_outbound_and_keeps_account(self):
+        self.pool(1001)
+        await self.start()
+        await self.store.save_proxy_configs(h.parse_subscription(link("fresh.example", "fresh")))
+        await self.store.set_proxy_info(self.aid, ip="198.51.100.1")
+        cfg = self.cfg
+        cfg.proxy_apply_key = __file__  # any existing file
+        row = await self.row()
+        with patch.object(h, "apply_proxy_outbound", return_value=True) as applied, \
+             patch.object(h, "proxy_exit_ip", AsyncMock(return_value="198.51.100.2")):
+            self.assertTrue(await self.mgr._replace_port_from_source(self.aid, row, "198.51.100.1"))
+        applied.assert_called_once()
+        self.assertEqual(applied.call_args.args[0], 1001)
+        now = await self.row()
+        self.assertEqual((now["proxy_url"], now["state"]), (key(1001), "ok"))
+        self.assertEqual((await self.store.proxy_info(self.aid))["ip"], "198.51.100.2")
+        switches = await self.store.proxy_switches(self.aid)
+        self.assertEqual(switches[0]["reason"], "source-refill")
+        self.assertTrue(await self.store.port_config_urls())

@@ -60,6 +60,7 @@ import signal
 import sqlite3
 import ssl
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -667,6 +668,12 @@ class Config:
         self.proxy_pool_min = max(0, _env_int("PROXY_POOL_MIN", 5))
         self.proxy_ban_hours = max(1, _env_int("PROXY_BAN_HOURS", 24))
         self.proxy_direct_max = max(60, _env_int("PROXY_DIRECT_MAX", 3600))
+        # How the server updates one xray outbound on the proxy host (see docs/proxies.md).
+        self.proxy_apply_key = os.getenv("PROXY_APPLY_KEY", "/root/.ssh/herald-home-proxy")
+        self.proxy_apply_host = os.getenv("PROXY_APPLY_HOST", "mmlosi@127.0.0.1")
+        self.proxy_apply_port = _env_int("PROXY_APPLY_PORT", 2222)
+        # Second source of configs, only read when the subscription gives nothing.
+        self.proxy_jarvis_db = os.getenv("PROXY_JARVIS_DB", "/var/lib/jarvis/jarvis.db")
 
         # Limits on the ads of all accounts together (see docs/pacing.md); 0 turns one off.
         self.global_ad_gap = max(0, _env_int("GLOBAL_AD_GAP_SECONDS", 60))
@@ -1029,6 +1036,11 @@ CREATE TABLE IF NOT EXISTS proxy_configs (
 CREATE TABLE IF NOT EXISTS proxy_bans (
     proxy_url    TEXT PRIMARY KEY,
     banned_until REAL
+);
+CREATE TABLE IF NOT EXISTS proxy_port_configs (
+    port       INTEGER PRIMARY KEY,
+    config_url TEXT,
+    updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS proxy_switches (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2639,6 +2651,13 @@ class Store:
         """The latest switches first, of one account or of all."""
         return await self.q("SELECT * FROM proxy_switches WHERE ?1 IS NULL OR account_id=?1 ORDER BY id DESC LIMIT ?2",
                             (account_id, limit))
+
+    async def record_port_config(self, port: int, config_url: str) -> None:
+        await self.ex("INSERT OR REPLACE INTO proxy_port_configs(port,config_url,updated_at) VALUES(?,?,?)",
+                      (port, config_url, utcnow()))
+
+    async def port_config_urls(self) -> set[str]:
+        return {row["config_url"] for row in await self.q("SELECT config_url FROM proxy_port_configs")}
 
     async def account_overview(self) -> dict[int, dict[str, int]]:
         """Groups, posts today and joins today for every account."""
@@ -5252,6 +5271,47 @@ def fetch_subscription(url: str) -> list[dict[str, Any]]:
     return []
 
 
+def fetch_jarvis_configs(path: str, limit: int = 60) -> list[str]:
+    """Second source, only when the subscription is empty: working vless links from Jarvis' db."""
+    if not Path(path).is_file():
+        return []
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
+            rows = conn.execute(
+                "SELECT config FROM vpn_configs WHERE protocol='vless' AND config IS NOT NULL "
+                "AND COALESCE(is_working,1)!=0 ORDER BY COALESCE(speed_mbps,0) DESC, last_working DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [str(row[0]) for row in rows if row[0]]
+    except Exception as error:
+        log.warning("jarvis configs unreadable (%s)", type(error).__name__)
+        return []
+
+
+def apply_proxy_outbound(port: int, vless_url: str, cfg: "Config") -> bool:
+    """Ask the proxy host to put this config on its port. Blocks; call it in a thread."""
+    if not Path(cfg.proxy_apply_key).is_file():
+        log.warning("proxy apply key is missing")
+        return False
+    command = [
+        "ssh", "-p", str(cfg.proxy_apply_port), "-i", cfg.proxy_apply_key,
+        "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10", cfg.proxy_apply_host,
+    ]
+    try:
+        result = subprocess.run(
+            command, input=json.dumps({"port": port, "vless_url": vless_url}), text=True,
+            capture_output=True, timeout=45,
+        )
+    except Exception as error:
+        log.warning("proxy apply failed (%s)", type(error).__name__)
+        return False
+    if result.returncode:
+        log.warning("proxy apply rejected port %s (%s)", port, (result.stderr or "").strip()[:120])
+        return False
+    return True
+
+
 class Accounts:
     RECONNECT_DELAYS = (60, 300, 900, 1800)
     START_GAP = (45, 90)  # seconds between two accounts when the bot starts
@@ -6016,6 +6076,39 @@ class Accounts:
             await self.store.update_account_proxy(account_id, state="ok")
         await self._say(f"🟢 {await self._proxy_label(account_id)}: پروکسی دوباره وصل شد و تبلیغ ادامه پیدا می‌کند.")
 
+    async def _replace_port_from_source(self, account_id: int, row: sqlite3.Row, old_ip: str) -> bool:
+        """Put a fresh subscription config on the account's own port and restart xray there."""
+        try:
+            port = urlsplit(row["proxy_url"]).port
+        except ValueError:
+            return False
+        if not port:
+            return False
+        configs = await self.store.live_proxy_configs()
+        used = await self.store.port_config_urls()
+        tried = 0
+        for config in configs:
+            url = config["url"]
+            if url in used:
+                continue
+            tried += 1
+            if tried > 3:
+                break
+            if not await asyncio.to_thread(apply_proxy_outbound, port, url, self.cfg):
+                return False
+            await self.store.record_port_config(port, url)
+            entry = self.proxy_pool().get(row["proxy_url"])
+            new_ip = await proxy_exit_ip(entry) if entry is not None else ""
+            if new_ip and new_ip != old_ip and not await self._ip_used_elsewhere(account_id, new_ip):
+                await self.store.unban_proxy(row["proxy_url"])
+                await self.store.update_account_proxy(account_id, state="ok", fail_count=0, ok_count=0, last_ok=utcnow())
+                await self.store.set_proxy_info(account_id, ip=new_ip, direct=False, direct_since=0, failing_since=0)
+                await self.store.log_proxy_switch(account_id, row["proxy_url"], row["proxy_url"], "source-refill")
+                await self._say(f"🟠 {await self._proxy_label(account_id)}: کانفیگ خراب کنار گذاشته شد و پورت "
+                                f"{fa(port)} با کانفیگ تازه و IP خروجی {new_ip} جایگزین شد.")
+                return True
+        return False
+
     async def _failover_to_next_proxy(self, account_id: int, old_url: str, old_ip: str) -> bool:
         """Give the account the next free working proxy and keep it only when the exit IP changed."""
         for _ in range(3):
@@ -6052,10 +6145,14 @@ class Accounts:
         old_url, old_ip = row["proxy_url"], info.get("ip") or ""
         if not info["direct"]:
             await self.store.ban_proxy(old_url, time.time() + self.cfg.proxy_ban_hours * 3600)
-        switched = await self._failover_to_next_proxy(account_id, old_url, old_ip)
+        switched = await self._replace_port_from_source(account_id, row, old_ip)
+        if not switched:
+            switched = await self._failover_to_next_proxy(account_id, old_url, old_ip)
         if not switched and self.cfg.proxy_subscription_url:
             await self.source_round()
-            switched = await self._failover_to_next_proxy(account_id, old_url, old_ip)
+            switched = await self._replace_port_from_source(account_id, row, old_ip)
+            if not switched:
+                switched = await self._failover_to_next_proxy(account_id, old_url, old_ip)
         if not switched and not info["direct"]:
             if await self.change_account_proxy(account_id, "direct") == "saved":
                 await self.store.set_proxy_info(account_id, direct=True, direct_since=time.time())
@@ -6104,6 +6201,9 @@ class Accounts:
             return
         self._source_tried = now
         configs = await asyncio.to_thread(fetch_subscription, self.cfg.proxy_subscription_url)
+        if not configs and self.cfg.proxy_jarvis_db and Path(self.cfg.proxy_jarvis_db).is_file():
+            raw = await asyncio.to_thread(fetch_jarvis_configs, self.cfg.proxy_jarvis_db)
+            configs = parse_subscription("\n".join(raw)) if raw else []
         if not configs:  # a broken answer must not mark every config dead
             log.warning("proxy subscription gave no configs; the saved ones stay")
             return
