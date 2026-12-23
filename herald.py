@@ -1013,7 +1013,8 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("accounts", "send_blocked_until", "REAL DEFAULT 0"),
     ("accounts", "rest_until", "REAL NOT NULL DEFAULT 0"),
     ("account_events", "restriction_until", "TEXT"),
-    # the no-link columns date from when an ad had two versions; sent_nolink still counts every send
+    # from when an ad had two versions: body_nolink replaces a body with a link (see ad_body),
+    # sent_nolink still counts every send
     ("ad_texts", "body_nolink", "TEXT"),
     ("ad_texts", "sent_nolink", "INTEGER DEFAULT 0"),
     ("ad_texts", "bio_username", "TEXT"),
@@ -1726,14 +1727,24 @@ class Store:
         )
 
     async def text_results(self, days: int = 14) -> dict[int, dict[str, int]]:
-        """{text id: {sent, deleted, kicked}} over the last N days."""
+        """{text id: {sent, checked, deleted, kicked}} over the last N days.
+        Only a sample is looked up again, so deletions are a share of "checked"."""
         since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
         rows = await self.q(
-            "SELECT text_id, COUNT(*) sent, COALESCE(SUM(deleted),0) del, "
+            "SELECT text_id, COUNT(*) sent, COUNT(deleted) checked, COALESCE(SUM(deleted),0) del, "
             "COALESCE(SUM(kicked),0) kick FROM post_log WHERE ok=1 AND sent_at>=? GROUP BY text_id",
             (since,),
         )
-        return {r["text_id"]: {"sent": r["sent"], "deleted": r["del"], "kicked": r["kick"]} for r in rows}
+        return {r["text_id"]: {"sent": r["sent"], "checked": r["checked"], "deleted": r["del"], "kicked": r["kick"]}
+                for r in rows}
+
+    async def group_deletions(self, chat_id: int) -> tuple[int, int]:
+        """(posts that were looked up again, how many of them were deleted), as far back as post_log goes."""
+        row, = await self.q(
+            "SELECT COUNT(deleted) checked, COALESCE(SUM(deleted),0) del FROM post_log WHERE group_id=? AND ok=1",
+            (chat_id,),
+        )
+        return row["checked"], row["del"]
 
     def day_bounds(self, days_ago: int = 1) -> tuple[str, str, str]:
         """(local date, UTC start, UTC end) of the local day N days ago."""
@@ -1746,7 +1757,7 @@ class Store:
         day, a, b = self.day_bounds(days_ago)
         posts = await self.q(
             "SELECT COALESCE(p.account_id,g.account_id,1) acc, COUNT(*) n, "
-            "COALESCE(SUM(p.deleted),0) del, COALESCE(SUM(p.kicked),0) kick FROM post_log p "
+            "COUNT(p.deleted) checked, COALESCE(SUM(p.deleted),0) del, COALESCE(SUM(p.kicked),0) kick FROM post_log p "
             "LEFT JOIN groups g ON g.chat_id=p.group_id WHERE p.ok=1 AND p.sent_at>=? AND p.sent_at<? GROUP BY acc",
             (a, b),
         )
@@ -1759,10 +1770,11 @@ class Store:
         )
         per: dict[int, dict[str, int]] = {}
         def bucket(acc: int) -> dict[str, int]:
-            return per.setdefault(acc or 1, {"posts": 0, "deleted": 0, "kicks": 0, "joins": 0})
+            return per.setdefault(acc or 1, {"posts": 0, "checked": 0, "deleted": 0, "kicks": 0, "joins": 0})
         for r in posts:
             x = bucket(r["acc"])
             x["posts"] += r["n"]
+            x["checked"] += r["checked"]
             x["deleted"] += r["del"]
         for r in events:
             if r["kind"] in ("kick", "mute"):
@@ -2780,10 +2792,20 @@ def text_sends(t: Any) -> int:
     return (t["times_sent"] or 0) + (t["sent_nolink"] or 0)
 
 
+def ad_body(t: Any) -> str | None:
+    """What groups get for this ad. An old ad may have a link in its text and a
+    second version without one; that version is sent. None: nothing can be sent."""
+    return next((body for body in (t["body"], t["body_nolink"]) if body and not AD_LINK_RE.search(body)), None)
+
+
+def deleted_share(rate: float | None, checked: int) -> str:
+    return "پاک‌شدن بررسی نشده" if rate is None else f"{fa(rate, 1)}٪ پاک‌شده از {fa(checked)} بررسی‌شده"
+
+
 async def pick_text(store: Store) -> sqlite3.Row | None:
     """Least-used text wins, with randomness so the rotation is not a cycle.
-    An old text that still has a link is never sent."""
-    texts = [t for t in await store.texts() if not AD_LINK_RE.search(t["body"] or "")]
+    An old text without any version free of links is never sent."""
+    texts = [t for t in await store.texts() if ad_body(t)]
     if not texts:
         return None
     fewest = min(text_sends(t) for t in texts)
@@ -3747,7 +3769,8 @@ class Poster:
             return False, "سقف ارسال امروز این اکانت پر شده."
         if remaining := await self.ad_gap_remaining():
             return False, f"⏳ تا ارسال تبلیغ بعدی این اکانت {fa(remaining)} ثانیه مانده."
-        if not text["body"] or AD_LINK_RE.search(text["body"]):
+        body = ad_body(text)
+        if body is None:
             return False, "این متن خالی است یا لینک یا آیدی @ دارد. از «📝 متن‌ها» ویرایشش کن."
         pct = self.st.get("voice_pct")
         voice = pick_voice() if pct and not group["no_voice"] and random.randint(1, 100) <= pct else None
@@ -3767,7 +3790,7 @@ class Poster:
             if sent is None:
                 if error := await self.group_send_guard(chat_id, advertisement=True):
                     return False, error
-                sent = await self.client.send_message(chat_id, text["body"], link_preview=False, parse_mode=None)
+                sent = await self.client.send_message(chat_id, body, link_preview=False, parse_mode=None)
                 sent_text = True
             msg_id = getattr(sent, "id", None)
             await self.store.log_post(
@@ -4314,7 +4337,7 @@ class Poster:
 
     PRUNE_GRACE = timedelta(hours=24)  # warning before leaving
     PRUNE_PER_DAY = 10                  # at most this many low-activity leaves per account per day
-    ADS_DELETED_MIN_POSTS = 6           # judge deletions only after this many ads
+    ADS_DELETED_MIN_CHECKED = 6         # judge deletions only after this many ads were looked up again
     ADS_DELETED_SHARE = 0.5             # leave when this share of them was deleted
     ADS_DELETED_AFTER = timedelta(days=7)  # never in the first week of membership
     ADS_DELETED_REASON = "اکثر تبلیغ‌ها پاک می‌شود"
@@ -4355,10 +4378,10 @@ class Poster:
                 pass
         if g["members"] and g["members"] < self.st.get("min_members"):
             return f"فقط {fa(g['members'])} عضو"
-        posts = g["posts_total"] or 0
-        if (member_for is not None and member_for >= self.ADS_DELETED_AFTER and posts >= self.ADS_DELETED_MIN_POSTS
-                and (g["deleted_posts"] or 0) / posts >= self.ADS_DELETED_SHARE):
-            return self.ADS_DELETED_REASON
+        if member_for is not None and member_for >= self.ADS_DELETED_AFTER:
+            checked, deleted = await self.store.group_deletions(g["chat_id"])
+            if checked >= self.ADS_DELETED_MIN_CHECKED and deleted / checked >= self.ADS_DELETED_SHARE:
+                return self.ADS_DELETED_REASON
         if observed < days:
             return None  # we have not been watching long enough
         per_day = counts.get(g["chat_id"], 0) / observed
@@ -6505,7 +6528,8 @@ class Control:
     # -- morning report and backup -------------------------------------
 
     async def best_texts(self, min_sent: int = 20) -> tuple[list[tuple], list[tuple]]:
-        """([(rate, deleted rate, text id, numbers)] best first, [(text id, numbers)] with too little data)."""
+        """([(rate, deleted rate, text id, numbers)] best first, [(text id, numbers)] with too little data).
+        The deleted rate is None when none of the posts was looked up again."""
         live = {t["id"] for t in await self.store.texts()}
         ranked, thin = [], []
         for tid, r in (await self.store.text_results()).items():
@@ -6514,8 +6538,9 @@ class Control:
             if r["sent"] < min_sent:
                 thin.append((tid, r))
                 continue
-            ranked.append((100 * r["kicked"] / r["sent"], 100 * r["deleted"] / r["sent"], tid, r))
-        ranked.sort(key=lambda x: (x[0], x[1], -x[3]["sent"]))
+            deleted = 100 * r["deleted"] / r["checked"] if r["checked"] else None
+            ranked.append((100 * r["kicked"] / r["sent"], deleted, tid, r))
+        ranked.sort(key=lambda x: (x[0], x[1] is None, x[1] or 0, -x[3]["sent"]))
         return ranked, thin
 
     async def build_report(self, days_ago: int = 1) -> str:
@@ -6531,7 +6556,7 @@ class Control:
             _SEP,
             f"📤 ارسال: <b>{fa(tot('posts'))}</b>",
             f"➕ عضویت: {fa(tot('joins'))}   🚪 خروج: {fa(s.get('left_groups', 0))}",
-            f"🛑 اخراج/سکوت: {fa(tot('kicks'))}   🗑 پیام پاک‌شده: {fa(tot('deleted'))}",
+            f"🛑 اخراج/سکوت: {fa(tot('kicks'))}   🗑 پاک‌شده: {fa(tot('deleted'))} از {fa(tot('checked'))} بررسی‌شده",
             f"🔎 سرنخ: {fa(s.get('lead_reported', 0))} گزارش · {fa(s.get('lead_replies', 0))} پاسخ"
             + (f" · {fa(s.get('free_auto', 0))} جواب خودکار رایگان" if s.get("free_auto") else ""),
             f"✉️ پیام خصوصی: {fa(s.get('dm_in', 0))} دریافت · {fa(s.get('dm_out', 0))} پاسخ",
@@ -6562,11 +6587,11 @@ class Control:
         if ranked:
             rate, dele, tid, r = ranked[0]
             lines += ["", f"🏆 کم‌دردسرترین متن (۱۴ روز): #{fa(tid)} — "
-                          f"{fa(rate, 1)}٪ اخراج · {fa(dele, 1)}٪ پاک‌شده از {fa(r['sent'])} ارسال"]
+                          f"{fa(rate, 1)}٪ اخراج از {fa(r['sent'])} ارسال · {deleted_share(dele, r['checked'])}"]
         texts = await self.store.texts()
         if not texts:
             warnings.append("هیچ متن تبلیغی نیست")
-        elif linked := sum(bool(AD_LINK_RE.search(t["body"] or "")) for t in texts):
+        elif linked := sum(ad_body(t) is None for t in texts):
             warnings.append(f"{fa(linked)} متن لینک یا آیدی @ دارد و ارسال نمی‌شود")
         pending = await self.store.prune_list()
         if pending:
@@ -8402,7 +8427,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 
     ("texts", "📝 متن‌ها و ویس", """📝 <b>متن‌های تبلیغ</b>
 
-هر متن یک شماره دارد و در همهٔ گروه‌ها فرستاده می‌شود. متن نباید لینک، آدرس سایت یا آیدی @ داشته باشد؛ مثلاً بنویس «پیوی پیام بدید».
+هر متن یک شماره دارد و در همهٔ گروه‌ها فرستاده می‌شود. متن نباید لینک، آدرس سایت یا آیدی @ داشته باشد؛ مثلاً بنویس «پیوی پیام بدید». از متن‌های قدیمی که دو نسخه دارند، نسخهٔ بدون لینک فرستاده می‌شود.
 
 <b>افزودن:</b> «➕ افزودن متن جدید» ← متن را بفرست.
 <b>ویرایش:</b> روی متن بزن ← «✏️ ویرایش». متن فعلی نشان داده می‌شود؛ با یک ضربه کپی‌اش کن، اصلاحش کن و بفرست.
@@ -8426,7 +8451,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 
 <b>صفحه هر گروه:</b> سقف روزانه همان گروه (➖ ➕)، 🔎 پایش سرنخ، 📌 نگه‌دار و 🚪 خروج.
 
-<b>پاک شدن تبلیغ:</b> بعد از حدود نیمی از ارسال‌ها چک می‌شود که پیام پاک شد یا نه. بعد از هفتهٔ اول عضویت، گروهی که از حداقل ۶ تبلیغ نصف یا بیشترش پاک شده باشد در صف خروج می‌رود.
+<b>پاک شدن تبلیغ:</b> بعد از حدود نیمی از ارسال‌ها چک می‌شود که پیام پاک شد یا نه. بعد از هفتهٔ اول عضویت، گروهی که از حداقل ۶ تبلیغِ بررسی‌شده در ۱۴ روز اخیر، نصف یا بیشترش پاک شده باشد در صف خروج می‌رود.
 
 <b>وقتی اجازه نوشتن نداریم:</b>
 • محدودیت موقت: صبر می‌کند تا تمام شود
@@ -8914,7 +8939,7 @@ class Panel:
             lines.append("🌱 گرم‌کردن: " + "، ".join(f"{_esc(p.label)} روز {fa(p.speed.warm_day)}" for p in warming))
         if not texts:
             lines += ["", "⚠️ هنوز متن تبلیغی نیست — از «📝 متن‌ها» اضافه کن."]
-        elif linked := sum(bool(AD_LINK_RE.search(t["body"] or "")) for t in texts):
+        elif linked := sum(ad_body(t) is None for t in texts):
             lines += ["", f"⚠️ {fa(linked)} متن لینک یا آیدی @ دارد و ارسال نمی‌شود — از «📝 متن‌ها» ویرایشش کن."]
         if not groups:
             lines += ["", "⚠️ هنوز عضو هیچ گروهی نیستیم — از «📥 صف عضویت» لینک بده."]
@@ -9210,7 +9235,7 @@ class Panel:
         lines += ["📝 <b>متن‌های تبلیغ</b>", _SEP]
         if rows:
             lines.append(f"{fa(len(rows))} متن")
-            linked = [r for r in rows if AD_LINK_RE.search(r["body"] or "")]
+            linked = [r for r in rows if ad_body(r) is None]
             if linked:
                 lines += ["", "⚠️ لینک یا آیدی @ دارند و ارسال نمی‌شوند: "
                           + "، ".join(f"#{fa(r['id'])}" for r in linked[:10])]
@@ -9223,7 +9248,7 @@ class Panel:
         for r in rows[page * per:(page + 1) * per]:
             k = results.get(r["id"], {}).get("kicked", 0)
             kicked = f" · 🛑{fa(k)}" if k else ""
-            buttons.append([_b(f"#{fa(r['id'])}  {_short(r['body'], 22)}  ·  {fa(text_sends(r))}×{kicked}",
+            buttons.append([_b(f"#{fa(r['id'])}  {_short(ad_body(r) or r['body'], 22)}  ·  {fa(text_sends(r))}×{kicked}",
                                f"h:text:{r['id']}:{page}")])
         kb = _kb(
             *buttons,
@@ -9238,7 +9263,7 @@ class Panel:
         if not r or not r["sent"]:
             return "   <i>۱۴ روز اخیر: هنوز ارسالی نداشته</i>"
         rate = 100 * r["kicked"] / r["sent"]
-        return (f"   <i>۱۴ روز اخیر: {fa(r['sent'])} ارسال · 🗑 {fa(r['deleted'])} پاک‌شده · "
+        return (f"   <i>۱۴ روز اخیر: {fa(r['sent'])} ارسال · 🗑 {fa(r['deleted'])} پاک‌شده از {fa(r['checked'])} بررسی‌شده · "
                 f"🛑 {fa(r['kicked'])} اخراج/سکوت ({fa(rate, 1)}٪)</i>")
 
     async def v_text_rank(self) -> View:
@@ -9247,14 +9272,15 @@ class Panel:
             "🏆 <b>مقایسه متن‌ها</b>  <i>(۱۴ روز اخیر)</i>",
             _SEP,
             "هرچه درصد اخراج/سکوت و پاک‌شدن کمتر، متن کم‌دردسرتر. "
-            "فقط متن‌هایی با حداقل ۲۰ ارسال رتبه می‌گیرند.",
+            "فقط متن‌هایی با حداقل ۲۰ ارسال رتبه می‌گیرند. "
+            "پاک‌شدن حدود نیمی از ارسال‌ها بررسی می‌شود و درصدش از همان‌هاست.",
             "",
         ]
         medals = ["🥇", "🥈", "🥉"]
         buttons = []
         for i, (rate, dele, tid, r) in enumerate(ranked[:12]):
             badge = medals[i] if i < 3 else f"{fa(i + 1)}."
-            lines.append(f"{badge} #{fa(tid)} — 🛑 {fa(rate, 1)}٪ · 🗑 {fa(dele, 1)}٪ · {fa(r['sent'])} ارسال")
+            lines.append(f"{badge} #{fa(tid)} — 🛑 {fa(rate, 1)}٪ از {fa(r['sent'])} ارسال · 🗑 {deleted_share(dele, r['checked'])}")
             buttons.append([_b(f"{badge} متن #{fa(tid)}", f"h:text:{tid}:0")])
         if not ranked:
             lines.append("هنوز هیچ متنی ۲۰ ارسال نداشته؛ چند روز بعد دوباره ببین.")
@@ -9278,16 +9304,19 @@ class Panel:
         if r is None:
             return None
         results = await self.store.text_results()
+        sent_body = ad_body(r)
         lines = [header] if header else []
         lines += [
             f"📝 <b>متن #{fa(r['id'])}</b>   <i>ساخته‌شده {ago(r['created_at'])}</i>",
             "",
             f"📤 {fa(text_sends(r))} بار ارسال",
             self._numbers(results.get(text_id)),
-            f"<blockquote>{_esc(self._clip(r['body'] or ''))}</blockquote>",
+            f"<blockquote>{_esc(self._clip(sent_body or r['body'] or ''))}</blockquote>",
         ]
-        if AD_LINK_RE.search(r["body"] or ""):
+        if sent_body is None:
             lines.append("⚠️ این متن لینک یا آیدی @ دارد و ارسال نمی‌شود؛ ویرایشش کن.")
+        elif sent_body != r["body"]:
+            lines.append("<i>ℹ️ این متن قدیمی دو نسخه دارد؛ همین نسخهٔ بدون لینک ارسال می‌شود.</i>")
         bio = f"@{r['bio_username']}" if r["bio_username"] else "تنظیم نشده"
         lines += ["", f"👤 آی‌دی بایو: <code>{_esc(bio)}</code>"]
         lines.append(f"🎯 اطلاعات و هدف تبلیغ: {'ثبت شده' if r['ai_context'] else 'تنظیم نشده'}")
@@ -9312,7 +9341,7 @@ class Panel:
             return await self.r_text(cq, args)
         text = (
             f"🗑 <b>حذف متن #{fa(tid)}</b>\n\n"
-            f"<blockquote>{_esc(_short(r['body'], 300))}</blockquote>\n\n"
+            f"<blockquote>{_esc(_short(ad_body(r) or r['body'], 300))}</blockquote>\n\n"
             "مطمئنی؟"
         )
         kb = _kb([
@@ -9423,8 +9452,9 @@ class Panel:
             f"🕐 آخرین ارسال: {ago(g['last_post_at'])}",
             f"🔎 پایش سرنخ: {'روشن' if watched else 'خاموش'}",
         ]
-        if g["deleted_posts"]:
-            lines.append(f"🗑 پیام‌های پاک‌شده‌ی ما در این گروه: {fa(g['deleted_posts'])}")
+        checked, deleted = await self.store.group_deletions(chat_id)
+        if deleted:
+            lines.append(f"🗑 پیام‌های پاک‌شده‌ی ما در این گروه: {fa(deleted)} از {fa(checked)} بررسی‌شده <i>(۱۴ روز اخیر)</i>")
         if g["muted_until"] == PERMANENT_MUTE.isoformat(timespec="seconds"):
             lines.append("🔇 اجازه نوشتن نداریم؛ منتظر رفع محدودیت گروه هستیم.")
         elif g["muted_until"] and g["muted_until"] > utcnow():
@@ -9899,7 +9929,7 @@ class Panel:
                 "<b>قانون‌ها:</b>",
                 f"• فقط گروهی که حداقل {fa(max(3, self.cfg.judge_after_days))} روز عضوش بوده‌ایم",
                 "• کم‌پیام بودن قبل از خروج از خود تلگرام هم چک می‌شود",
-                "• بعد از هفتهٔ اول عضویت، گروهی که از حداقل ۶ تبلیغ نصف یا بیشترش پاک شده هم در صف خروج می‌رود",
+                "• بعد از هفتهٔ اول عضویت، گروهی که از حداقل ۶ تبلیغِ بررسی‌شده در ۱۴ روز اخیر، نصف یا بیشترش پاک شده هم در صف خروج می‌رود",
                 "• گروه «📌 نگه‌دار» شده و گروهی که در ۳۰ روز اخیر سرنخ داده دست نمی‌خورد",
                 "• اول خبر می‌دهد و ۲۴ ساعت صبر می‌کند؛ حداکثر ۱۰ خروج در روز برای هر اکانت",
                 "",
@@ -10230,7 +10260,7 @@ class Panel:
             r = await self.store.text_by_id(_arg([arg], 0))
             if r is None:
                 return View(toast="این متن دیگر وجود ندارد.", alert=True)
-            now = r["body" if base == "tedl" else "ai_context"]
+            now = (ad_body(r) or r["body"]) if base == "tedl" else r["ai_context"]
         elif base == "leadfacts":
             now = await self.c.lead_ai.business_context()
         elif base in ("aibusiness", "aibizterms", "aibiztone") and (business_id := _arg([arg], 0)):
@@ -11261,7 +11291,7 @@ async def cmd_list_texts(cfg: Config) -> None:
     if not rows:
         print("هیچ متنی ثبت نشده. از پیوی ربات با /addtext اضافه کن.")
     for r in rows:
-        print(f"#{r['id']} ({text_sends(r)} بار)\n{r['body']}\n{'-'*50}")
+        print(f"#{r['id']} ({text_sends(r)} بار)\n{ad_body(r) or r['body']}\n{'-'*50}")
     store.close()
 
 

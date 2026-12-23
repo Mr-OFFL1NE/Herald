@@ -340,18 +340,91 @@ class PlainAdTests(SpecCase):
         await self.send_to_bot("متن بدون لینک")
         self.assertEqual([t["body"] for t in await self.store.texts()], ["متن قبلی", "متن بدون لینک"])
 
+    async def two_versions(self, body, second):
+        text = await self.ad(body)
+        await self.store.ex("UPDATE ad_texts SET body_nolink=? WHERE id=?", (second, text["id"]))
+        return await self.store.text_by_id(text["id"])
+
+    async def test_old_ad_with_two_versions_is_sent_without_the_link(self):
+        await self.st.set("ad_gap_floor", 0)
+        for linked in self.LINKED:
+            with self.subTest(linked):
+                text = await self.two_versions(linked, "پیوی پیام بدید")
+                self.assertEqual((await h.pick_text(self.store))["id"], text["id"])
+                self.client.send_message.reset_mock()
+                self.assertEqual(await self.poster.post_once(await self.group(), text), (True, ""))
+                self.client.send_message.assert_awaited_once_with(
+                    GROUP, "پیوی پیام بدید", link_preview=False, parse_mode=None)
+                await self.store.del_text(text["id"])
+
+    async def test_first_version_wins_and_two_linked_versions_are_not_sent(self):
+        text = await self.two_versions("متن اصلی", "نسخهٔ دوم")
+        self.assertEqual(h.ad_body(text), "متن اصلی")
+        await self.store.del_text(text["id"])
+        for second in (None, "", "بیا @other_channel"):
+            with self.subTest(second):
+                text = await self.two_versions("بیا @some_channel", second)
+                self.assertIsNone(await h.pick_text(self.store))
+                self.assertFalse((await self.poster.post_once(await self.group(), text))[0])
+                self.assertIn("ارسال نمی‌شود", (await self.panel.v_text(text["id"], 0)).text)
+        self.client.send_message.assert_not_awaited()
+
+    async def test_panel_shows_the_version_that_is_sent(self):
+        text = await self.two_versions("بیا @some_channel", "پیوی پیام بدید")
+        cq = NS(message=NS(chat=NS(id=ADMIN), message_id=1), from_user=NS(id=ADMIN))
+        views = [await self.panel.v_text(text["id"], 0), await self.panel.r_tdel(cq, [str(text["id"])]),
+                 await self.panel.r_input(cq, ["tedl", str(text["id"])])]
+        for view in views:
+            self.assertIn("پیوی پیام بدید", view.text)
+            self.assertNotIn("some_channel", view.text)
+        self.assertIn("نسخهٔ بدون لینک", views[0].text)
+        listing = await self.panel.v_texts(0)
+        self.assertIn("پیوی پیام بدید", str([b.text for row in listing.kb.inline_keyboard for b in row]))
+        for shown in (listing.text, (await self.panel.v_home()).text, await self.control.build_report(0)):
+            self.assertNotIn("ارسال نمی‌شو", shown)
+        self.prompt(f"tedl:{text['id']}")
+        await self.send_to_bot("متن تازه")
+        self.assertEqual(h.ad_body(await self.store.text_by_id(text["id"])), "متن تازه")
+
+    async def log_ads(self, sent, checked, deleted, text_id=1):
+        await self.store.ex("DELETE FROM post_log")
+        for number in range(sent):
+            await self.store.log_post(GROUP, text_id, True, msg_id=number + 1, account_id=self.account_id)
+            if number < checked:
+                await self.store.post_checked(GROUP, number + 1, number < deleted)
+
+    async def test_deleted_share_counts_only_checked_posts(self):
+        text = await self.ad()
+        await self.log_ads(20, 10, 5, text["id"])
+        (_, deleted, _, numbers), = (await self.control.best_texts())[0]
+        self.assertEqual((deleted, numbers["checked"], numbers["deleted"]), (50, 10, 5))
+        report = await self.control.build_report(0)
+        self.assertIn("پاک‌شده: ۵ از ۱۰ بررسی‌شده", report)
+        for shown in (report, (await self.panel.v_text_rank()).text):
+            self.assertIn(h.deleted_share(50.0, 10), shown)
+        for view in (await self.panel.v_text(text["id"], 0), await self.panel.v_group(GROUP, 0)):
+            self.assertRegex(view.text, "۵ (پاک‌شده )?از ۱۰ بررسی‌شده")
+        await self.log_ads(20, 0, 0, text["id"])  # nothing known about deletions is not the same as none
+        self.assertIsNone((await self.control.best_texts())[0][0][1])
+        self.assertIn("بررسی نشده", (await self.panel.v_text_rank()).text)
+
     async def test_group_that_deletes_most_ads_is_left_after_the_first_week(self):
-        for posts, deleted, days, dead in ((6, 3, 8, True), (10, 9, 30, True), (6, 2, 8, False), (5, 5, 8, False),
-                                           (6, 6, 6, False), (0, 0, 8, False)):
-            with self.subTest(posts=posts, deleted=deleted, days=days):
-                await self.set_group(posts_total=posts, deleted_posts=deleted, joined_at=self.ago(days=days))
+        # (sent, checked, deleted, days of membership)
+        for sent, checked, deleted, days, dead in (
+            (6, 6, 3, 8, True), (20, 10, 9, 30, True), (20, 10, 5, 8, True), (12, 6, 3, 7, True),
+            (6, 6, 2, 8, False), (20, 10, 4, 8, False), (20, 5, 5, 8, False), (12, 12, 12, 6, False), (0, 0, 0, 8, False),
+        ):
+            with self.subTest(sent=sent, checked=checked, deleted=deleted, days=days):
+                await self.log_ads(sent, checked, deleted)
+                await self.set_group(joined_at=self.ago(days=days))
                 reason = await self.poster._dead_reason(await self.group(), 0, {}, set(), 3, confirm=False)
                 self.assertEqual(reason, "اکثر تبلیغ‌ها پاک می‌شود" if dead else None)
 
     async def test_unknown_join_date_never_counts_as_past_the_first_week(self):
+        await self.log_ads(10, 10, 10)
         for joined_at in (None, "", "damaged"):
             with self.subTest(joined_at):
-                await self.set_group(posts_total=10, deleted_posts=10, joined_at=joined_at)
+                await self.set_group(joined_at=joined_at)
                 self.assertIsNone(await self.poster._dead_reason(await self.group(), 0, {}, set(), 3, confirm=False))
 
     async def test_link_feature_is_gone(self):
