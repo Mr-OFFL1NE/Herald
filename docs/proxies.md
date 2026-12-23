@@ -19,6 +19,24 @@ sent to Telegram as a backup, so user names and passwords stay in the pool file.
 | `PROXY_FAIL_THRESHOLD` | `3` | failures in a row before ads stop |
 | `PROXY_DIRECT_AFTER` | `600` | seconds of failure, from the first one, before a direct connection |
 | `PROXY_RECOVER_THRESHOLD` | `2` | successes in a row before returning to the proxy |
+| `PROXY_SUBSCRIPTION_URL` | empty | subscription with VLESS configs; empty turns it off |
+| `PROXY_SOURCE_INTERVAL` | `21600` | seconds between two reads of the subscription |
+| `PROXY_POOL_MIN` | `5` | with fewer free proxies the subscription is read early |
+
+## Subscription
+
+Herald asks for the address with `format=json` first and then as it is. It
+accepts a JSON list and `vless://` lines, plain or in base64. The certificate of
+this one server is not checked. The address is a secret and is never logged.
+
+`proxy_configs` holds the configs; those missing from the latest answer get
+`dead=1`. An answer without configs changes nothing. After any request the next
+one waits at least 15 minutes, also while few proxies are free. Reading the
+subscription does not change `proxies.json`.
+
+The configs contain credentials, so the backup sent to Telegram leaves them out.
+
+A proxy in `proxy_bans` does not count as free until `banned_until`.
 
 ## When an account may advertise
 

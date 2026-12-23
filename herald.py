@@ -43,6 +43,7 @@ from __future__ import annotations
 from telethon.errors import PeerFloodError, RPCError
 import argparse
 import asyncio
+import base64
 import gc
 import hashlib
 import pathlib
@@ -57,10 +58,12 @@ import random
 import re
 import signal
 import sqlite3
+import ssl
 import stat
 import sys
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -68,8 +71,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, unquote, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 import herald_sales
 
@@ -658,6 +661,10 @@ class Config:
         self.proxy_fail_threshold = max(1, _env_int("PROXY_FAIL_THRESHOLD", 3))
         self.proxy_direct_after = _env_int("PROXY_DIRECT_AFTER", 600)
         self.proxy_recover_threshold = max(1, _env_int("PROXY_RECOVER_THRESHOLD", 2))
+        # The subscription with the VLESS configs; its address is a secret. Empty = none.
+        self.proxy_subscription_url = os.getenv("PROXY_SUBSCRIPTION_URL", "").strip()
+        self.proxy_source_interval = max(60, _env_int("PROXY_SOURCE_INTERVAL", 21600))
+        self.proxy_pool_min = max(0, _env_int("PROXY_POOL_MIN", 5))
 
         # Limits on the ads of all accounts together (see docs/pacing.md); 0 turns one off.
         self.global_ad_gap = max(0, _env_int("GLOBAL_AD_GAP_SECONDS", 60))
@@ -1001,6 +1008,33 @@ CREATE TABLE IF NOT EXISTS account_proxies (
     last_ok     TEXT,
     last_fail   TEXT,
     updated_at  TEXT
+);
+
+-- The configs of the subscription. url and config_json hold secrets: Store.snapshot leaves the rows out.
+CREATE TABLE IF NOT EXISTS proxy_configs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    url         TEXT UNIQUE,
+    host        TEXT,
+    port        INTEGER,
+    location    TEXT,
+    config_json TEXT,
+    added_at    TEXT,
+    last_seen   TEXT,
+    dead        INTEGER DEFAULT 0
+);
+
+-- proxy_url, old_proxy and new_proxy are written like account_proxies.proxy_url, without a password.
+CREATE TABLE IF NOT EXISTS proxy_bans (
+    proxy_url    TEXT PRIMARY KEY,
+    banned_until REAL
+);
+CREATE TABLE IF NOT EXISTS proxy_switches (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id  INTEGER,
+    at          TEXT,
+    old_proxy   TEXT,
+    new_proxy   TEXT,
+    reason      TEXT
 );
 """
 
@@ -1866,12 +1900,17 @@ class Store:
         return {"day": day, "stats": await self.stats(day), "accounts": per}
 
     def snapshot(self, path: str) -> None:
-        """Create and verify a database backup while SQLite is in use."""
+        """Create and verify a database backup while SQLite is in use. It holds no proxy configs:
+        it is sent to Telegram, and the subscription supplies them again."""
         dst = sqlite3.connect(path)
         try:
             with self._lock:
                 self._conn.backup(dst)
             dst.execute("PRAGMA journal_mode=DELETE")
+            removed = dst.execute("DELETE FROM proxy_configs").rowcount
+            dst.commit()
+            if removed:
+                dst.execute("VACUUM")  # a deleted row stays readable in the file until then
             if dst.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                 raise sqlite3.DatabaseError("Herald backup failed SQLite integrity_check")
         finally:
@@ -2542,6 +2581,49 @@ class Store:
 
     async def set_proxy_info(self, account_id: int, **fields: Any) -> None:
         await self.set(f"proxy_info:{account_id}", json.dumps(await self.proxy_info(account_id) | fields))
+
+    # -- proxy pool --------------------------------------------------------
+
+    async def save_proxy_configs(self, configs: list[dict[str, Any]]) -> int:
+        """Make these the live configs; the others are marked dead. Returns how many are new."""
+        now = utcnow()
+        with self._lock, self._conn:
+            known = {row["url"] for row in self._conn.execute("SELECT url FROM proxy_configs")}
+            rows = {vless_url(config): config for config in configs}
+            self._conn.execute("UPDATE proxy_configs SET dead=1")
+            self._conn.executemany(
+                "INSERT INTO proxy_configs(url,host,port,location,config_json,added_at,last_seen) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(url) DO UPDATE SET location=excluded.location, config_json=excluded.config_json, "
+                "last_seen=excluded.last_seen, dead=0",
+                [(url, c["host"], c["port"], c["location"], json.dumps(c, ensure_ascii=False), now, now)
+                 for url, c in rows.items()],
+            )
+        return len(rows.keys() - known)
+
+    async def live_proxy_configs(self) -> list[sqlite3.Row]:
+        return await self.q("SELECT * FROM proxy_configs WHERE dead=0 ORDER BY id")
+
+    async def ban_proxy(self, proxy_url: str, until: float) -> None:
+        """Keep this proxy (a ProxyEntry.key) out of use until this Unix time."""
+        await self.ex("INSERT OR REPLACE INTO proxy_bans(proxy_url,banned_until) VALUES(?,?)", (proxy_url, until))
+
+    async def unban_proxy(self, proxy_url: str) -> None:
+        await self.ex("DELETE FROM proxy_bans WHERE proxy_url=?", (proxy_url,))
+
+    async def proxy_bans(self) -> dict[str, float]:
+        """The bans still in force: proxy -> Unix time of the end."""
+        return {row["proxy_url"]: row["banned_until"] for row in await self.q(
+            "SELECT * FROM proxy_bans WHERE banned_until>?", (time.time(),))}
+
+    async def log_proxy_switch(self, account_id: int, old_proxy: str | None, new_proxy: str | None, reason: str) -> None:
+        """The proxies are ProxyEntry.key values; None is a direct connection."""
+        await self.ex("INSERT INTO proxy_switches(account_id,at,old_proxy,new_proxy,reason) VALUES(?,?,?,?,?)",
+                      (account_id, utcnow(), old_proxy, new_proxy, reason))
+
+    async def proxy_switches(self, account_id: int | None = None, limit: int = 50) -> list[sqlite3.Row]:
+        """The latest switches first, of one account or of all."""
+        return await self.q("SELECT * FROM proxy_switches WHERE ?1 IS NULL OR account_id=?1 ORDER BY id DESC LIMIT ?2",
+                            (account_id, limit))
 
     async def account_overview(self) -> dict[int, dict[str, int]]:
         """Groups, posts today and joins today for every account."""
@@ -5039,6 +5121,110 @@ def mask_phone(phone: str | None) -> str:
     return f"+{digits[:4]}…{digits[-2:]}"
 
 
+PROXY_SOURCE_TICK = 60  # seconds between two looks at whether the subscription is due
+PROXY_SOURCE_RETRY = 900  # least seconds between two requests, also while the pool is small or requests fail
+PROXY_SOURCE_TIMEOUT = 20
+PROXY_SOURCE_MAX_BYTES = 4 << 20
+
+# Field of a config -> its names in a link or a JSON object, and its default.
+VLESS_FIELDS: dict[str, tuple[tuple[str, ...], str]] = {
+    "type": (("type", "network"), "tcp"), "security": (("security",), "none"),
+    "encryption": (("encryption",), "none"), "flow": (("flow",), ""), "sni": (("sni", "serverName"), ""),
+    "alpn": (("alpn",), ""), "fp": (("fp", "fingerprint"), ""), "pbk": (("pbk", "publicKey"), ""),
+    "sid": (("sid", "shortId"), ""), "spx": (("spx", "spiderX"), ""), "path": (("path",), ""),
+    "hostHeader": (("hostHeader",), ""), "serviceName": (("serviceName",), ""), "mode": (("mode",), ""),
+    "headerType": (("headerType",), ""),
+}
+
+
+def _vless_config(user: Any, host: Any, port: Any, params: dict[str, Any], location: Any) -> dict[str, Any]:
+    """A checked config; ValueError when the server cannot be used."""
+    host = host.strip("[]") if isinstance(host, str) else ""
+    if not re.fullmatch(r"[\w.:-]+", host) or isinstance(port, bool) or not 0 < int(port) < 65536:
+        raise ValueError
+    config: dict[str, Any] = {"uuid": str(uuid.UUID(user)), "host": host.lower(), "port": int(port)}
+    for name, (aliases, default) in VLESS_FIELDS.items():
+        value = next((params[a] for a in aliases if params.get(a) not in (None, "")), default)
+        config[name] = ",".join(map(str, value)) if isinstance(value, list) else str(value)
+    config["location"] = str(location or "").strip()
+    return config
+
+
+def _parse_vless(item: Any) -> dict[str, Any]:
+    """One entry of a subscription: a vless:// link, or an object with a link or with the fields themselves."""
+    if isinstance(item, dict):
+        label = next((item[k] for k in ("location", "label", "name", "remark", "remarks") if item.get(k)), "")
+        if item.get("url"):
+            config = _parse_vless(item["url"])
+            return config | {"location": config["location"] or str(label).strip()}
+        return _vless_config(item.get("uuid") or item.get("id"), item.get("host") or item.get("address"),
+                             item.get("port"), item, label)
+    url = urlsplit(item.strip())
+    if url.scheme != "vless":
+        raise ValueError
+    params: dict[str, Any] = {k: v[0] for k, v in parse_qs(url.query).items()}
+    params["hostHeader"] = params.get("host", "")  # in a link, "host" is the HTTP header
+    return _vless_config(unquote(url.username or ""), url.hostname, url.port, params, unquote(url.fragment))
+
+
+def vless_url(config: dict[str, Any]) -> str:
+    """The link of a config without its label: the same server gives the same link."""
+    host = f"[{config['host']}]" if ":" in config["host"] else config["host"]
+    query = urlencode({"host" if name == "hostHeader" else name: config[name] for name in VLESS_FIELDS if config[name]})
+    return f"vless://{config['uuid']}@{host}:{config['port']}?{query}"
+
+
+def parse_subscription(text: str) -> list[dict[str, Any]]:
+    """The VLESS configs of a JSON list, of links on separate lines, or of such lines in base64.
+    Unusable entries are only counted in the log: they may hold secrets."""
+    try:
+        items = json.loads(text)
+    except (ValueError, RecursionError):
+        if "vless://" not in text:
+            try:
+                raw = "".join(text.split()).rstrip("=").replace("-", "+").replace("_", "/")
+                text = base64.b64decode(raw + "=" * (-len(raw) % 4), validate=True).decode("utf-8", "replace")
+            except ValueError:
+                return []
+        # Lines of other protocols are normal in a subscription.
+        items = [line for line in text.splitlines() if line.strip().startswith("vless://")]
+    if not isinstance(items, list):
+        return []
+    configs: dict[str, dict[str, Any]] = {}
+    skipped = 0
+    for item in items:
+        try:
+            config = _parse_vless(item)
+        except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+            skipped += 1
+        else:
+            configs.setdefault(vless_url(config), config)
+    if skipped:
+        log.info("proxy subscription: %s invalid entries ignored", skipped)
+    return list(configs.values())
+
+
+def fetch_subscription(url: str) -> list[dict[str, Any]]:
+    """The configs behind this address, or an empty list. It blocks, so call it in a thread.
+
+    The panel has a self-signed certificate, so only these requests skip the certificate check.
+    The address is a secret: errors are logged by type."""
+    url = url.partition("#")[0]
+    if not url.lower().startswith(("http://", "https://")):
+        return []
+    for address in (f"{url}{'&' if '?' in url else '?'}format=json", url):
+        try:
+            with urlopen(address, timeout=PROXY_SOURCE_TIMEOUT, context=ssl._create_unverified_context()) as response:
+                text = response.read(PROXY_SOURCE_MAX_BYTES).decode("utf-8", "replace")
+            configs = parse_subscription(text)
+        except Exception as error:
+            log.warning("proxy subscription request failed (%s)", type(error).__name__)
+            continue
+        if configs:
+            return configs
+    return []
+
+
 class Accounts:
     RECONNECT_DELAYS = (60, 300, 900, 1800)
     START_GAP = (45, 90)  # seconds between two accounts when the bot starts
@@ -5073,6 +5259,7 @@ class Accounts:
         self._proxy_reserved: set[str] = set()  # being tried; not in the database yet
         self._proxy_checks: dict[int, asyncio.Lock] = {}
         self._pool_problem = ""
+        self._source_tried = self._source_done = float("-inf")  # monotonic: last request, last one with configs
 
     def _account_client(self, session: str, pair: tuple[int, str] | None = None, proxy: ProxyEntry | None = None,
                         fingerprint: dict[str, str] | None = None):
@@ -5588,6 +5775,7 @@ class Accounts:
 
     async def _free_proxies(self) -> list[ProxyEntry]:
         used = {row["proxy_url"] for row in (await self.store.account_proxies()).values()} | self._proxy_reserved
+        used |= (await self.store.proxy_bans()).keys()
         return [entry for key, entry in self.proxy_pool().items() if key not in used]
 
     async def _reserve_proxy(self) -> ProxyEntry | None:
@@ -5827,6 +6015,31 @@ class Accounts:
             except Exception as error:
                 log.error("proxy round failed (%s)", type(error).__name__)
             await asyncio.sleep(self.cfg.proxy_health_interval)
+
+    async def source_round(self) -> None:
+        """Read the subscription again when its time has come or few proxies are free."""
+        now = time.monotonic()
+        interval = self.cfg.proxy_source_interval
+        if now - self._source_tried < min(PROXY_SOURCE_RETRY, interval):
+            return
+        if now - self._source_done < interval and len(await self._free_proxies()) >= self.cfg.proxy_pool_min:
+            return
+        self._source_tried = now
+        configs = await asyncio.to_thread(fetch_subscription, self.cfg.proxy_subscription_url)
+        if not configs:  # a broken answer must not mark every config dead
+            log.warning("proxy subscription gave no configs; the saved ones stay")
+            return
+        added = await self.store.save_proxy_configs(configs)
+        self._source_done = now
+        log.info("proxy subscription: %s configs, %s new", len(configs), added)
+
+    async def source_loop(self) -> None:
+        while self.cfg.proxy_enabled and self.cfg.proxy_subscription_url:
+            try:
+                await self.source_round()
+            except Exception as error:
+                log.error("proxy subscription round failed (%s)", type(error).__name__)
+            await asyncio.sleep(PROXY_SOURCE_TICK)
 
     async def remove(self, account_id: int) -> int:
         """Log the account out of Telegram and stop managing its groups."""
@@ -12714,6 +12927,7 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
             after_boot(mgr.source_scan_loop),
             after_boot(mgr.speed_loop),
             after_boot(mgr.proxy_loop),
+            after_boot(mgr.source_loop),
             after_boot(mgr.photo_loop),
             after_boot(mgr.spambot_loop),
             after_boot(control.report_loop),
