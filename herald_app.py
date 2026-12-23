@@ -56,6 +56,10 @@ class Screen:
             self._messages.pop(min(self._messages))
         return message_id
 
+    def changed(self) -> bool:
+        """Did the current action show anything, or was it only a toast?"""
+        return any(m["turn"] == self._turn for m in self._messages.values())
+
     def remove(self, message_id: int) -> None:
         self._messages.pop(message_id, None)
 
@@ -105,8 +109,15 @@ class AppDoor:
                 answers.append((text, alert))
 
         self.screen.begin()
+        panel, key = self.control.panel, (CHAT_ID, self.owner.id)
+        prompt = panel._waiting.get(key)
         message = self.types.Message(self.control.bot, message_id, self.types.TgChat(CHAT_ID))
         await self.control.feed_callback(self.types.CallbackQuery(data, self.owner, message, answer=answer))
+        if prompt is not None and panel._waiting.get(key) is prompt and self.screen.changed():
+            # Moved on to another screen: what is typed next must not land in the old question.
+            panel._waiting.pop(key, None)
+            if prompt[0].startswith("acc_"):
+                await self.control.mgr.login_cancel(self.owner.id)
         toast, alert = answers[-1] if answers else ("", False)
         return {**self.state(), "toast": toast, "alert": alert}
 

@@ -104,6 +104,14 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("#۱", self.text(reply))
         self.assertEqual(len(await self.store.texts()), 1)
 
+    async def test_leaving_a_question_closes_it(self):
+        for mode in ("text", "acc_phone", "source"):
+            with self.subTest(mode=mode):
+                self.assertEqual((await self.press(f"h:in:{mode}"))["input"]["mode"], mode)
+                self.assertIsNone((await self.press("h:home"))["input"])
+        await self.press("h:in:text")
+        self.assertIsNotNone((await self.press("h:in:acc_phone"))["input"])
+
     async def test_input_without_a_prompt_is_refused(self):
         reply = await self.type("سلام")
         self.assertTrue(reply["alert"])
