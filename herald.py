@@ -355,13 +355,6 @@ SELL_SHARE_RE = _rx(
 )
 CONTACT_COMMAND_RE = _rx(r"(?:پیام|سفارش)\s+(?:بده|بدین|بدید|بدن|بفرست|بفرستین|بفرستید)\b")
 MESSAGE_URL_RE = _rx(r"(?:[a-z][a-z0-9+.-]*://|(?<!\w)(?:t\.me|telegram\.me)/)\S+")
-PRIVATE_REPLY_REQUEST_RE = _rx(
-    r"^(?:لطفا\s+)?(?:(?:قیمت(?:ش)?|لینک(?:ش)?|مشخصات|جزئیات)(?:\s+(?:رو|را))?\s+)?"
-    r"(?:تو\s+|در\s+)?(?:پی\s?وی|خصوصی|دایرکت)\s+"
-    r"(?:بیا(?:ین|یید)?|(?:پیام\s+)?بده|(?:پیام\s+)?بد(?:ین|ید|هید)|(?:برام\s+)?بفرست(?:ین|ید)?)"
-    r"(?:\s+لطفا)?[.!? ]*$",
-    r"^(?:please\s+)?(?:dm|pm|message)\s+me(?:\s+please)?[.!? ]*$",
-)
 REPLY_REQUEST_RE = _rx(r"^(?:قیمت(?:ش|تون)?|هزینه|چند|چنده|موجود(?:ه)?|لینک(?:ش)?|تست|دارید|دارین|price|how much)[ ?!.]*$")
 
 LEAD_TOPIC_CATEGORIES = {
@@ -2203,7 +2196,8 @@ class Store:
 
     async def has_incoming_dm(self, account_id: int, user_id: int) -> bool:
         rows = await self.q(
-            "SELECT 1 FROM dm_map WHERE account_id=? AND user_id=? LIMIT 1", (account_id, user_id),
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM dm_map WHERE account_id=? AND user_id=?) "
+            "OR EXISTS (SELECT 1 FROM dm_threads WHERE user_id=?)", (account_id, user_id, user_id),
         )
         return bool(rows)
 
@@ -2896,7 +2890,12 @@ VOICE_BLOCKED = {"ChatSendVoicesForbiddenError", "ChatSendMediaForbiddenError", 
 PERMANENT_MUTE = datetime.max.replace(tzinfo=timezone.utc)
 ACCOUNT_REPLY_PAUSED = "ارسال پاسخ از این اکانت متوقف است."
 ACCOUNT_LIMITED = "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
-PRIVATE_REPLY_PERMISSION_REQUIRED = "برای پاسخ در پیوی، کاربر باید خودش درخواست بدهد یا قبلاً به همین اکانت پیام داده باشد."
+PRIVATE_REPLY_PERMISSION_REQUIRED = "تلگرام اجازهٔ پیوی به این کاربر را نداد و در گروه هم قابل نوشتن نبود."
+DM_PEER_NOT_FOUND = "تلگرام این کاربر را پیدا نکرد. باید خودش دوباره پیام بدهد."
+# Definite refusals after which a lead reply goes to the other destination.
+PRIVATE_CLOSED = {"UserPrivacyRestrictedError", "UserBlockedError", "UserIsBlockedError", "LookupError"}
+GROUP_CLOSED = {"ChatWriteForbiddenError", "ChatAdminRequiredError", "UserBannedInChannelError",
+                "ChatRestrictedError", "ChatSendPlainForbiddenError"}
 
 
 def mute_hold_until(until: datetime) -> datetime:
@@ -5491,71 +5490,115 @@ class Accounts:
 
     @staticmethod
     async def _resolve_sender(client: Any, lead: Any) -> Any:
-        sender_id = lead["sender_id"]
+        """The input peer of the person behind a lead, or LookupError."""
+        sender_id, username = lead["sender_id"], lead["sender_username"]
         if not sender_id or sender_id <= 0:
             raise LookupError("sender is not a private user")
-        for key in (sender_id, lead["sender_username"]):
-            if not key:
-                continue
+
+        async def from_message() -> Any:
+            # The group message can provide the access hash for the same user.
+            msg = await client.get_messages(lead["group_id"], ids=lead["msg_id"])
+            return await msg.get_input_sender() if msg is not None else None
+
+        async def from_username() -> Any:
+            # Ask Telegram again: the session may remember an old owner of the username.
+            found = await client(functions.contacts.ResolveUsernameRequest(username))
+            user = next((u for u in found.users if u.id == sender_id), None)
+            return tg_utils.get_input_peer(user) if user is not None else None
+
+        attempts = [lambda: client.get_input_entity(sender_id)]
+        if username:
+            attempts.append(lambda: client.get_input_entity(username))
+        if lead["group_id"]:
+            attempts.append(from_message)
+        if username:
+            attempts.append(from_username)
+        for attempt in attempts:
             try:
-                peer = await client.get_input_entity(key)
-                if tg_utils.get_peer_id(peer) == sender_id:
+                peer = await attempt()
+                if peer is not None and tg_utils.get_peer_id(peer) == sender_id:
                     return peer
-            except (FloodWaitError, PeerFloodError, UserBannedInChannelError):
-                raise
+            except (FloodWaitError, PeerFloodError, UserBannedInChannelError, OSError, asyncio.TimeoutError):
+                raise  # a limit or a lost connection does not mean the user is unknown
             except Exception as exc:
                 if getattr(exc, "message", "") == "FROZEN_METHOD_INVALID":
                     raise
-        # The group message can provide the access hash for the same user.
-        msg = await client.get_messages(lead["group_id"], ids=lead["msg_id"])
-        if msg is not None and getattr(msg, "sender_id", None) == sender_id:
-            peer = await msg.get_input_sender()
-            if peer is not None and tg_utils.get_peer_id(peer) == sender_id:
-                return peer
         raise LookupError("sender not found")
 
+    async def _try_reply(self, poster: Poster, lead: Any, text: str, mode: str, *,
+                         plain: bool) -> tuple[Any, str, bool]:
+        """One attempt at one destination: the sent message or None, the reason
+        it failed, and whether that destination is definitely closed."""
+        client, gid = poster.client, lead["group_id"]
+        format_args = {"parse_mode": None} if plain or mode != "p" else {}
+        try:
+            if mode == "p":
+                if error := poster.reply_guard():
+                    return None, error, False
+                peer = await self._resolve_sender(client, lead)
+                if error := poster.reply_guard():
+                    return None, error, False
+                sent = await client.send_message(peer, text, link_preview=False, **format_args)
+                # if they answer, the conversation shows up in the DM bridge
+                await self.store.touch_dm(lead["sender_id"], lead["sender_username"], lead["sender_name"])
+                await self.store.bump_stat("dm_out")
+            else:
+                if error := await poster.group_send_guard(gid):
+                    return None, error, await self._group_mute_confirmed(poster.account_id, gid)
+                sent = await client.send_message(gid, text, reply_to=lead["msg_id"], link_preview=False, **format_args)
+            return sent, "", False
+        except Exception as e:  # noqa: BLE001
+            log.warning("lead reply failed: %s", type(e).__name__, exc_info=True)
+            if await poster._account_send_error(e):
+                return None, poster.reply_guard() or reply_error_text(e), False
+            if mode == "p":
+                return None, reply_error_text(e), type(e).__name__ in PRIVATE_CLOSED
+            error = await poster.group_send_error(gid, e) or reply_error_text(e)
+            return None, error, type(e).__name__ in GROUP_CLOSED
+
+    async def _group_mute_confirmed(self, account_id: int, chat_id: int) -> bool:
+        """Telegram already refused this account here, so there is no need to ask again."""
+        group = await self.store.group(chat_id)
+        if group is None or group["account_id"] != account_id:
+            return False
+        if group["left_at"]:
+            return group["left_reason"] == MUTE_EXIT_REASON
+        return bool(group["confirmed_mute_until"] and group["confirmed_mute_until"] > utcnow())
+
     async def send_reply(self, lead: Any, text: str, mode: str, *, plain: bool = False,
-                         delivery_ids: list[int] | None = None) -> str | None:
+                         delivery_ids: list[int] | None = None, used_mode: list[str] | None = None) -> str | None:
         """Send text to a lead: mode 'g' = reply in the group, 'p' = private
-        message. Returns None on success, otherwise a reason the team can read."""
-        if mode != "p" and AD_LINK_RE.search(text):
+        message. If Telegram definitely refuses that destination, the other one
+        is tried once. Returns None on success, otherwise a reason the team can
+        read. used_mode receives the destination that was really used."""
+        mode = "p" if mode == "p" else "g"
+        has_link = bool(AD_LINK_RE.search(text))
+        if mode == "g" and has_link:
             return "جواب گروه باید بدون لینک و @آیدی باشه."
         poster = self.poster(lead["account_id"])
         if poster is None or not poster.online:
             return "اکانتی که این پیام را دیده الان وصل نیست."
         if error := poster.reply_guard():
             return error
-        client = poster.client
-        format_args = {"parse_mode": None} if plain or mode != "p" else {}
-        try:
-            if mode == "p":
-                requested = PRIVATE_REPLY_REQUEST_RE.fullmatch(normalize_lead_text(lead["body"] or ""))
-                if not requested and not await self.store.has_incoming_dm(poster.account_id, lead["sender_id"]):
-                    return PRIVATE_REPLY_PERMISSION_REQUIRED
-                peer = await self._resolve_sender(client, lead)
-                if error := poster.reply_guard():
-                    return error
-                sent = await client.send_message(peer, text, link_preview=False, **format_args)
-                # if they answer, the conversation shows up in the DM bridge
-                await self.store.touch_dm(lead["sender_id"], lead["sender_username"], lead["sender_name"])
-                await self.store.bump_stat("dm_out")
-            else:
-                if error := (await poster.group_send_guard(lead["group_id"]) or poster.reply_guard()):
-                    return error
-                sent = await client.send_message(
-                    lead["group_id"], text, reply_to=lead["msg_id"], link_preview=False, **format_args,
-                )
-            if delivery_ids is not None:
-                delivery_ids.append(sent.id)
-            await self.store.bump_stat("lead_replies")
-            return None
-        except Exception as e:  # noqa: BLE001
-            log.warning("lead reply failed: %s", type(e).__name__, exc_info=True)
-            if await poster._account_send_error(e):
-                return poster.reply_guard() or reply_error_text(e)
-            if mode != "p" and (error := await poster.group_send_error(lead["group_id"], e)):
+        sent, error, closed = await self._try_reply(poster, lead, text, mode, plain=plain)
+        if sent is None:
+            if not closed:
                 return error
-            return reply_error_text(e)
+            mode = "g" if mode == "p" else "p"
+            if mode == "g":
+                if await poster.group_send_guard(lead["group_id"]):
+                    return poster.reply_guard() or PRIVATE_REPLY_PERMISSION_REQUIRED
+                if has_link:
+                    return "پیوی این کاربر بسته است و جواب گروه باید بدون لینک و @آیدی باشه."
+            sent, error, closed = await self._try_reply(poster, lead, text, mode, plain=plain)
+            if sent is None:
+                return poster.reply_guard() or (PRIVATE_REPLY_PERMISSION_REQUIRED if closed else error)
+        if delivery_ids is not None:
+            delivery_ids.append(sent.id)
+        if used_mode is not None:
+            used_mode.append(mode)
+        await self.store.bump_stat("lead_replies")
+        return None
 
     async def send_cooperation_reply(self, row: Any, text: str) -> str | None:
         chat_id, account_id = row["peer_id"], row["account_id"]
@@ -6765,9 +6808,18 @@ class Control:
             return
         self._dm_delivering.add(thread)
         try:
-            await poster.client.send_message(user_id, m.text or "")
+            known, = await self.store.q("SELECT username FROM dm_threads WHERE user_id=?", (user_id,))
+            peer = await self.mgr._resolve_sender(
+                poster.client, {"sender_id": user_id, "sender_username": known["username"], "group_id": None},
+            )
+            if error := poster.reply_guard():
+                await m.reply(error)
+                return
+            await poster.client.send_message(peer, m.text or "")
             await self.store.bump_stat("dm_out")
             await m.reply("✅ فرستاده شد")
+        except LookupError:
+            await m.reply(f"❌ {DM_PEER_NOT_FOUND}")
         except Exception as e:  # noqa: BLE001
             if await poster._account_send_error(e):
                 await m.reply(poster.reply_guard() or reply_error_text(e))
@@ -7031,7 +7083,8 @@ class Control:
         account = await self.store.account(lead["account_id"] or 1)
         via = f" از «{_esc(account['label'])}»" if account else ""
         where = "ریپلای روی پیامش در گروه" if mode == "g" else "پیام خصوصی"
-        hint = f"💬 <b>پاسخ{via}</b> — به‌صورت {where}"
+        hint = (f"💬 <b>پاسخ{via}</b> — به‌صورت {where}\n"
+                "<i>هر دو مقصد خودکار امتحان می‌شوند؛ اگر این یکی بسته باشد، پاسخ به آن یکی می‌رود.</i>")
         if not templates:
             hint += "\n<i>هنوز پاسخ آماده‌ای نیست؛ از پنل ربات › 🔎 سرنخ‌ها › 💬 پاسخ‌های آماده اضافه کن.</i>"
         if lead["ad_text_id"]:
@@ -7097,7 +7150,7 @@ class Control:
 
     async def _deliver(self, lead: Any, body: str, mode: str, actor: Any,
                        template_id: int | None, *, plain: bool = False,
-                       delivery_ids: list[int] | None = None) -> str | None:
+                       delivery_ids: list[int] | None = None, used_mode: list[str] | None = None) -> str | None:
         if self._lead_is_seller(lead):
             return "این پیام آگهی فروشه و از لیدها کنار گذاشته شده."
         gid, mid = lead["group_id"], lead["msg_id"]
@@ -7110,12 +7163,12 @@ class Control:
         text = body if plain else body.replace("{name}", first)
         self._lead_delivering.add(key)
         try:
-            if delivery_ids is None:
-                error = await self.mgr.send_reply(lead, text, mode, plain=plain)
-            else:
-                error = await self.mgr.send_reply(lead, text, mode, plain=plain, delivery_ids=delivery_ids)
+            used_mode = [] if used_mode is None else used_mode
+            error = await self.mgr.send_reply(
+                lead, text, mode, plain=plain, delivery_ids=delivery_ids, used_mode=used_mode,
+            )
             await self.store.log_reply(
-                gid, mid, actor_id=actor.id, actor_name=self._actor(actor), mode=mode,
+                gid, mid, actor_id=actor.id, actor_name=self._actor(actor), mode=used_mode[-1] if used_mode else mode,
                 template_id=template_id, body=text, ok=error is None, error=error,
             )
             return error
@@ -7502,14 +7555,20 @@ class Control:
             return "اکانت این گفتگو آنلاین نیست."
         self._dm_delivering.add(thread)
         try:
-            latest = await poster.client.get_messages(row["peer_id"], limit=1)
+            try:
+                peer = await self.mgr._resolve_sender(poster.client, {
+                    "sender_id": row["peer_id"], "sender_username": row["sender_username"], "group_id": None,
+                })
+            except LookupError:
+                return DM_PEER_NOT_FOUND
+            latest = await poster.client.get_messages(peer, limit=1)
             if (not latest or latest[0].id != row["message_id"] or latest[0].out
                     or (latest[0].message or "")[:1500] != row["incoming"]):
                 return "گفتگو تغییر کرده. آخرین پیام را بررسی کن."
             if error := poster.reply_guard():
                 return error
             sent = await poster.client.send_message(
-                row["peer_id"], row["draft"], reply_to=row["message_id"], parse_mode=None, link_preview=False,
+                peer, row["draft"], reply_to=row["message_id"], parse_mode=None, link_preview=False,
             )
             if delivery_ids is not None:
                 delivery_ids.append(sent.id)
@@ -7668,16 +7727,10 @@ class Control:
         if account is not None and not account["enabled"]:
             await cq.answer(ACCOUNT_REPLY_PAUSED, show_alert=True)
             return
-        if row["kind"] == "lead" and not private and (
+        group_closed = row["kind"] == "lead" and not private and (
             await self._approved_group_reply_mode(row["account_id"], row["peer_id"], verify=True) == "p"
-        ):
-            await cq.answer("ارسال در این گروه محدود است.", show_alert=True)
-            if not manual:
-                await self.show_ai_review_result(
-                    cq, row, "برای پاسخ در پیوی، فرستنده باید درخواست داده باشه یا قبلاً به همین اکانت پیام داده باشه.",
-                    self.ai_review_buttons(row, sendable=True), answer=False,
-                )
-            return
+        )
+        private = private or group_closed
         changed = await self.store.ex(
             "UPDATE ai_reply_reviews SET state='sending',reviewer_id=? WHERE id=? AND state='ready' "
             "AND manual_input_id IS ? "
@@ -7693,7 +7746,8 @@ class Control:
             await cq.answer("این پیشنهاد قبلاً بررسی شده یا گفت‌وگو بسته است.", show_alert=True)
             return
         await cq.answer("در حال ارسال…")
-        delivery_ids = [] if row["sales_topic"] and not private else None
+        delivery_ids = [] if row["sales_topic"] else None
+        used_mode: list[str] = []
         uncertain = False
         mode = "p" if private else "g"
         try:
@@ -7717,7 +7771,7 @@ class Control:
                 error = await self._ai_reply_unavailable(lead) if lead is not None else "لید دیگر موجود نیست."
                 if not error:
                     error = await self._deliver(lead, sent_body, mode, cq.from_user, None, plain=True,
-                                                delivery_ids=delivery_ids)
+                                                delivery_ids=delivery_ids, used_mode=used_mode)
         except Exception as exc:
             log.warning("approved draft delivery failed: %s", type(exc).__name__)
             error = "نتیجهٔ ارسال مشخص نیست. قبل از ارسال دوباره، گفتگو را بررسی کن."
@@ -7729,13 +7783,19 @@ class Control:
             if reopened.rowcount:
                 await self.bot.send_message(self.cfg.control_chat_id, f"⚠️ {error}", reply_to=row["admin_msg_id"])
                 return
+        sent_mode = used_mode[-1] if used_mode else mode
+        # Follow-ups are matched by message id inside the group, so a private id must not be stored.
+        outgoing = delivery_ids[0] if delivery_ids and sent_mode == "g" else None
         await self.store.finish_ai_review(
-            row, "uncertain" if uncertain else "failed" if error else "sent", delivery_ids[0] if delivery_ids else None,
-            sent_body, manual,
+            row, "uncertain" if uncertain else "failed" if error else "sent", outgoing, sent_body, manual,
         )
         status = "✅ جواب تو ارسال و ذخیره شد." if manual else "✅ تأیید، ارسال و ثبت شد."
-        if mode == "p":
+        if sent_mode == "p":
             status = "✅ پاسخ تأییدشده در پیوی فرستنده ارسال شد."
+            if group_closed or mode == "g":
+                status = "✅ ارسال در گروه محدود بود؛ پاسخ تأییدشده در پیوی فرستنده ارسال شد."
+        elif mode == "p":
+            status = "✅ پیوی این کاربر بسته بود؛ پاسخ تأییدشده در گروه ارسال شد."
         await self.show_ai_review_result(cq, dict(row, draft=sent_body), f"⚠️ {error}" if error else status, answer=False)
 
     async def show_ai_review_result(self, cq: CallbackQuery, row: Any, status: str,
@@ -7899,10 +7959,10 @@ class Control:
             if self._ai_drafts.get(key) is not draft:
                 await cq.answer("این پیش‌نویس قبلاً بررسی شده.", show_alert=True)
                 return
-            if mode != draft.mode:
+            if mode == "g" and draft.mode == "p":
                 draft.mode = mode
                 gid, mid = draft.lead_id
-                destination = "پیوی" if mode == "p" else "گروه"
+                destination = "گروه"
                 await cq.answer("محل ارسال تغییر کرده. دوباره تأیید کن.", show_alert=True)
                 await self.bot.edit_message_text(
                     f"<blockquote>{_esc(draft.body)}</blockquote>\nمحل ارسال فعلی {destination}",
@@ -7918,15 +7978,17 @@ class Control:
             return
         self._ai_sending.add(draft.lead_id)
         revision = self._ai_settings_revision
+        used_mode: list[str] = []
         try:
             await cq.answer("در حال ارسال…")
             if self.st.get("lead_ai") and revision == self._ai_settings_revision:
-                error = await self._deliver(lead, draft.body, mode, cq.from_user, None, plain=True)
+                error = await self._deliver(lead, draft.body, mode, cq.from_user, None, plain=True,
+                                            used_mode=used_mode)
             else:
                 error = "تنظیمات هوش مصنوعی عوض شد. دوباره پیشنهاد بگیر."
         finally:
             self._ai_sending.discard(draft.lead_id)
-        destination = "پیوی" if mode == "p" else "گروه"
+        destination = "پیوی" if (used_mode[-1] if used_mode else mode) == "p" else "گروه"
         status = f"❌ ارسال نشد: {error}" if error else f"✅ پاسخ در {destination} فرستاده شد."
         await self.bot.edit_message_text(f"{status}\n\n{draft.body}", *key)
         if not error:
@@ -7976,14 +8038,15 @@ class Control:
                 if template is None:
                     await cq.answer("این پاسخ آماده دیگر وجود ندارد.", show_alert=True)
                     return
-                error = await self._deliver(lead, template["body"], mode, cq.from_user, template["id"])
+                used_mode: list[str] = []
+                error = await self._deliver(lead, template["body"], mode, cq.from_user, template["id"], used_mode=used_mode)
                 if error:
                     kb, hint = await self._reply_menu(lead, mode)
                     await self._redraw_lead(chat_id, report_id, gid, mid, kb=kb, extra=f"{hint}\n❌ {_esc(error)}")
                     await cq.answer(f"❌ {error}", show_alert=True)
                 else:
                     await self._redraw_lead(chat_id, report_id, gid, mid)
-                    await cq.answer("✅ فرستاده شد" + (" (پیوی)" if mode == "p" else " (ریپلای در گروه)"))
+                    await cq.answer("✅ فرستاده شد" + (" (پیوی)" if (used_mode or [mode])[-1] == "p" else " (ریپلای در گروه)"))
             else:
                 await cq.answer()
         except Exception:
@@ -8026,11 +8089,12 @@ class Control:
         lead = await self.store.lead(gid, mid)
         if lead is None:
             return
-        error = await self._deliver(lead, body, mode, m.from_user, None)
+        used_mode: list[str] = []
+        error = await self._deliver(lead, body, mode, m.from_user, None, used_mode=used_mode)
         if error:
             await m.reply(f"❌ نرسید: {error}")
             return
-        await m.reply("✅ فرستاده شد" + (" (پیوی)" if mode == "p" else " (ریپلای در گروه)"))
+        await m.reply("✅ فرستاده شد" + (" (پیوی)" if (used_mode or [mode])[-1] == "p" else " (ریپلای در گروه)"))
         await self._redraw_lead(m.chat.id, key[1], gid, mid)
 
     async def cmd_addtext(self, m: Message) -> None:

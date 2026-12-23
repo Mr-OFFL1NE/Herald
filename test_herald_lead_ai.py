@@ -6,6 +6,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from telethon.tl import types
+
 import herald
 
 
@@ -209,7 +211,7 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         args, kwargs = self.mgr.send_reply.await_args
         self.assertEqual((args[0]["group_id"], args[0]["msg_id"]), (self.group_id, self.lead_msg_id))
         self.assertEqual(args[1:], (self.reply, "g"))
-        self.assertEqual(kwargs, {"plain": True})
+        self.assertEqual(kwargs, {"plain": True, "delivery_ids": None, "used_mode": []})
         self.assertEqual(len(await self.store.lead_replies(self.group_id, self.lead_msg_id)), 1)
 
     async def test_model_errors_and_redirects_never_send_a_lead_reply(self):
@@ -467,7 +469,9 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
     async def test_new_private_message_invalidates_an_older_draft(self):
         await self.enable_auto_review()
         sender = SimpleNamespace(id=123, username="customer")
-        client = SimpleNamespace(get_messages=AsyncMock(return_value=[]), send_message=AsyncMock())
+        peer = types.InputPeerUser(123, 1)
+        client = SimpleNamespace(get_input_entity=AsyncMock(return_value=peer),
+                                 get_messages=AsyncMock(return_value=[]), send_message=AsyncMock())
         self.mgr.posters[2] = SimpleNamespace(online=True, client=client, reply_guard=lambda: '')
         await self.store.record_ai_dm(2, 20, sender, "مشتری", "سلام", queue_ai=True)
         first = await self.queued_review()
@@ -479,7 +483,7 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         await self.control.make_queued_ai_review(second)
         client.get_messages.return_value = [SimpleNamespace(id=21, out=False, message="قیمت چقدره؟")]
         await self.control.feed_callback(self.review_callback("send", second["id"]))
-        client.send_message.assert_awaited_once_with(123, self.reply, reply_to=21, parse_mode=None, link_preview=False)
+        client.send_message.assert_awaited_once_with(peer, self.reply, reply_to=21, parse_mode=None, link_preview=False)
         states = await self.store.q("SELECT state FROM ai_reply_reviews ORDER BY id")
         self.assertEqual([r["state"] for r in states], ["obsolete", "sent"])
 
