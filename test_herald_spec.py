@@ -13,7 +13,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
 from telethon.errors import (
-    ChatWriteForbiddenError, FloodWaitError, UserIsBlockedError, UserPrivacyRestrictedError,
+    ChatWriteForbiddenError, FloodWaitError, RPCError, UserIsBlockedError, UserPrivacyRestrictedError,
 )
 from telethon.tl import functions, types
 
@@ -224,16 +224,88 @@ class PrivateReplyTests(SpecCase):
         self.assertEqual(await self.reply("p"), (None, ["p"]))
         self.assertEqual(self.destinations(), ["p"])
 
-    async def test_uncertain_or_account_wide_failure_has_no_fallback(self):
-        for error in (asyncio.TimeoutError(), FloodWaitError(request=None, capture=30)):
+    async def test_account_wide_failure_has_no_fallback(self):
+        for mode in ("p", "g"):
+            with self.subTest(mode=mode):
+                self.poster.limited_until = 0
+                self.client.send_message.reset_mock()
+                error = FloodWaitError(request=None, capture=30)
+                self.refuse(private=error, group=error)
+                reason, used = await self.reply(mode)
+                self.assertTrue(reason)
+                self.assertEqual((used, self.destinations()), ([], [mode]))
+
+    async def test_uncertain_send_is_raised_without_fallback(self):
+        # Telethon reports repeated server errors as a plain ValueError.
+        for error in (asyncio.TimeoutError(), ConnectionError(), OSError(), RPCError(None, "INTERNAL", 500),
+                      RPCError(None, "Timeout", -503), ValueError("Request was unsuccessful 6 time(s)")):
             for mode in ("p", "g"):
-                with self.subTest(type(error).__name__, mode=mode):
-                    self.poster.limited_until = 0
+                with self.subTest(repr(error), mode=mode):
                     self.client.send_message.reset_mock()
                     self.refuse(private=error, group=error)
-                    reason, used = await self.reply(mode)
-                    self.assertTrue(reason)
-                    self.assertEqual((used, self.destinations()), ([], [mode]))
+                    with self.assertRaises(type(error)) as raised:
+                        await self.reply(mode)
+                    self.assertIs(raised.exception, error)
+                    self.assertEqual(self.destinations(), [mode])
+
+    async def test_connection_error_before_sending_is_an_ordinary_failure(self):
+        self.client.get_input_entity.side_effect = ConnectionError("offline")
+        self.assertEqual(await self.reply("p"), ("offline", []))
+        self.client.send_message.assert_not_awaited()
+
+    async def test_bookkeeping_error_after_sending_is_not_an_ordinary_failure(self):
+        with patch.object(self.store, "touch_dm", AsyncMock(side_effect=RuntimeError)):
+            with self.assertRaises(RuntimeError):
+                await self.reply("p")
+        self.assertEqual(self.destinations(), ["p"])
+
+    async def queued_lead(self):
+        await self.store.queue_lead_v2(
+            group_id=GROUP, msg_id=7, account_id=self.account_id, sender_id=BUYER, sender_name="Buyer",
+            sender_username=None, group_title="Group", msg_link="https://t.me/example/7",
+            body=self.lead["body"], category="purchase", score=90,
+        )
+        await self.store.update_lead(GROUP, 7, report_msg_id=70)
+
+    def lead_button(self, data, message_id=70):
+        return NS(data=data, from_user=h.TgUser(ADMIN), answer=AsyncMock(),
+                  message=NS(chat=h.TgChat.of(ADMIN), message_id=message_id, reply=AsyncMock()))
+
+    async def assert_uncertain_is_logged(self):
+        rows = await self.store.q("SELECT ok,error FROM lead_replies")
+        self.assertEqual([tuple(row) for row in rows], [(0, h.SEND_UNCERTAIN)])
+        self.assertEqual(self.control._lead_delivering, set())
+
+    async def test_uncertain_custom_reply_is_reported(self):
+        await self.queued_lead()
+        self.refuse(group=ConnectionError("secret detail"))
+        self.control._custom[(ADMIN, 70, ADMIN)] = (GROUP, 7, "g", time.monotonic() + 60)
+        await self.send_to_bot("سلام", reply=70)
+        self.assertIn(f"⚠️ {h.SEND_UNCERTAIN}", self.bot_said())
+        self.assertNotIn("نرسید", self.bot_said())
+        self.assertNotIn("secret detail", self.bot_said())
+        await self.assert_uncertain_is_logged()
+
+    async def test_uncertain_template_reply_is_reported(self):
+        await self.queued_lead()
+        self.refuse(group=asyncio.TimeoutError())
+        template_id = await self.store.add_template("سلام")
+        cq = self.lead_button(f"ld:s:{GROUP}:7:{template_id}:g")
+        await self.control.on_lead_action(cq)
+        cq.answer.assert_awaited_once_with(f"⚠️ {h.SEND_UNCERTAIN}", show_alert=True)
+        await self.assert_uncertain_is_logged()
+
+    async def test_uncertain_ai_draft_is_reported(self):
+        await self.queued_lead()
+        await self.st.set("lead_ai", 1)
+        self.refuse(group=asyncio.TimeoutError())
+        self.bot.send_message.return_value = NS(message_id=71)
+        self.control._ai_drafts[(ADMIN, 71)] = h.LeadAIDraft(
+            lead_id=(GROUP, 7), report_id=70, owner_id=ADMIN, body="سلام", expires=time.monotonic() + 60)
+        await self.control.on_lead_action(self.lead_button(f"ld:ais:{GROUP}:7", 71))
+        text = self.bot.edit_message_text.await_args.args[0]
+        self.assertTrue(text.startswith(f"⚠️ {h.SEND_UNCERTAIN}"), text)
+        await self.assert_uncertain_is_logged()
 
     async def test_incoming_dm_is_also_found_in_the_threads(self):
         self.assertFalse(await self.store.has_incoming_dm(self.account_id, BUYER))

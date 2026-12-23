@@ -2856,6 +2856,7 @@ GROUP_WRITE_CLOSED = "دسترسی ارسال در این گروه بسته اس
 ACCOUNT_LIMITED = "ارسال این اکانت به‌خاطر محدودیت تلگرام موقتاً متوقف است."
 PRIVATE_REPLY_PERMISSION_REQUIRED = "تلگرام اجازهٔ پیوی به این کاربر را نداد و در گروه هم قابل نوشتن نبود."
 DM_PEER_NOT_FOUND = "تلگرام این کاربر را پیدا نکرد. باید خودش دوباره پیام بدهد."
+SEND_UNCERTAIN = "نتیجهٔ ارسال مشخص نیست. قبل از ارسال دوباره، گفتگو را بررسی کن."
 # Definite refusals after which a lead reply goes to the other destination.
 PRIVATE_CLOSED = {"UserPrivacyRestrictedError", "UserBlockedError", "UserIsBlockedError", "LookupError"}
 GROUP_CLOSED = {"ChatWriteForbiddenError", "ChatAdminRequiredError", "UserBannedInChannelError",
@@ -3033,6 +3034,20 @@ def reply_error_text(e: Exception) -> str:
     if seconds:
         return f"محدودیت تلگرام؛ {seconds} ثانیه دیگر امتحان کن."
     return str(e)[:150] or name
+
+
+def send_outcome_unknown(e: Exception) -> bool:
+    """The message may have reached Telegram although the send call failed."""
+    if isinstance(e, RPCError):
+        return abs(e.code or 0) >= 500
+    # After its own retries on server errors, Telethon raises this plain ValueError.
+    return (isinstance(e, (OSError, asyncio.TimeoutError))
+            or (isinstance(e, ValueError) and str(e).startswith("Request was unsuccessful")))
+
+
+def delivery_error_text(error: str, prefix: str) -> str:
+    """An unknown outcome must not be shown as "not sent"."""
+    return f"⚠️ {error}" if error == SEND_UNCERTAIN else f"{prefix}{error}"
 
 
 def render_lead(row: Any, replies: Any = (), account: str | None = None, extra: str = "", tz: float = 3.5) -> str:
@@ -5497,9 +5512,11 @@ class Accounts:
     async def _try_reply(self, poster: Poster, lead: Any, text: str, mode: str, *,
                          plain: bool) -> tuple[Any, str, bool]:
         """One attempt at one destination: the sent message or None, the reason
-        it failed, and whether that destination is definitely closed."""
+        it failed, and whether that destination is definitely closed. Raises when
+        the message may have been sent, so that no caller offers a plain retry."""
         client, gid = poster.client, lead["group_id"]
         format_args = {"parse_mode": None} if plain or mode != "p" else {}
+        sending = False
         try:
             if mode == "p":
                 if error := poster.reply_guard():
@@ -5507,23 +5524,28 @@ class Accounts:
                 peer = await self._resolve_sender(client, lead)
                 if error := poster.reply_guard():
                     return None, error, False
+                sending = True
                 sent = await client.send_message(peer, text, link_preview=False, **format_args)
-                # if they answer, the conversation shows up in the DM bridge
-                await self.store.touch_dm(lead["sender_id"], lead["sender_username"], lead["sender_name"])
-                await self.store.bump_stat("dm_out")
             else:
                 if error := await poster.group_send_guard(gid):
                     return None, error, await self._group_mute_confirmed(poster.account_id, gid)
+                sending = True
                 sent = await client.send_message(gid, text, reply_to=lead["msg_id"], link_preview=False, **format_args)
-            return sent, "", False
         except Exception as e:  # noqa: BLE001
             log.warning("lead reply failed: %s", type(e).__name__, exc_info=True)
+            if sending and send_outcome_unknown(e):
+                raise
             if await poster._account_send_error(e):
                 return None, poster.reply_guard() or reply_error_text(e), False
             if mode == "p":
                 return None, reply_error_text(e), type(e).__name__ in PRIVATE_CLOSED
             error = await poster.group_send_error(gid, e) or reply_error_text(e)
             return None, error, type(e).__name__ in GROUP_CLOSED
+        if mode == "p":
+            # if they answer, the conversation shows up in the DM bridge
+            await self.store.touch_dm(lead["sender_id"], lead["sender_username"], lead["sender_name"])
+            await self.store.bump_stat("dm_out")
+        return sent, "", False
 
     async def _group_mute_confirmed(self, account_id: int, chat_id: int) -> bool:
         """Telegram already refused this account here, so there is no need to ask again."""
@@ -5539,7 +5561,8 @@ class Accounts:
         """Send text to a lead: mode 'g' = reply in the group, 'p' = private
         message. If Telegram definitely refuses that destination, the other one
         is tried once. Returns None on success, otherwise a reason the team can
-        read. used_mode receives the destination that was really used."""
+        read. used_mode receives the destination that was really used. Raises
+        when the message may have been sent but the outcome is unknown."""
         mode = "p" if mode == "p" else "g"
         linked = bool(AD_LINK_RE.search(text))
         if mode == "g" and linked:
@@ -5598,7 +5621,7 @@ class Accounts:
             await client(functions.messages.SendMessageRequest(peer=peer, message=text, reply_to=reply_to, no_webpage=True))
             return None
         except (RPCError, ValueError) as e:
-            if isinstance(e, RPCError) and (e.code or 0) >= 500:
+            if send_outcome_unknown(e):
                 raise
             if await poster._account_send_error(e):
                 return poster.reply_guard() or reply_error_text(e)
@@ -7141,9 +7164,16 @@ class Control:
         self._lead_delivering.add(key)
         try:
             used_mode = [] if used_mode is None else used_mode
-            error = await self.mgr.send_reply(
-                lead, text, mode, plain=plain, delivery_ids=delivery_ids, used_mode=used_mode,
-            )
+            try:
+                error = await self.mgr.send_reply(
+                    lead, text, mode, plain=plain, delivery_ids=delivery_ids, used_mode=used_mode,
+                )
+            except Exception:
+                await self.store.log_reply(
+                    gid, mid, actor_id=actor.id, actor_name=self._actor(actor), mode=mode,
+                    template_id=template_id, body=text, ok=False, error=SEND_UNCERTAIN,
+                )
+                raise
             await self.store.log_reply(
                 gid, mid, actor_id=actor.id, actor_name=self._actor(actor), mode=used_mode[-1] if used_mode else mode,
                 template_id=template_id, body=text, ok=error is None, error=error,
@@ -7151,6 +7181,14 @@ class Control:
             return error
         finally:
             self._lead_delivering.discard(key)
+
+    async def _deliver_or_warn(self, *args: Any, **kwargs: Any) -> str | None:
+        """_deliver for callers without a review state: an unknown outcome is returned as a warning."""
+        try:
+            return await self._deliver(*args, **kwargs)
+        except Exception as exc:
+            log.warning("lead reply outcome is unknown: %s", type(exc).__name__)
+            return SEND_UNCERTAIN
 
     @staticmethod
     def _lead_is_seller(lead: Any) -> bool:
@@ -7785,7 +7823,7 @@ class Control:
                                                 delivery_ids=delivery_ids, used_mode=used_mode)
         except Exception as exc:
             log.warning("approved draft delivery failed: %s", type(exc).__name__)
-            error = "نتیجهٔ ارسال مشخص نیست. قبل از ارسال دوباره، گفتگو را بررسی کن."
+            error = SEND_UNCERTAIN
             uncertain = True
         # Nothing went out: private is closed and the group is not open to us either.
         both_closed = error == PRIVATE_REPLY_PERMISSION_REQUIRED or (
@@ -7818,7 +7856,11 @@ class Control:
         if manual == "tone" and not error and self.reusable_ai_example(sent_body):
             buttons.append([_b("📌 ذخیره عین متن برای آموزش", f"ar:saveexact:{row['id']}")])
             hint = "\nفقط اگه متن عمومیه و اطلاعات شخصی نداره، عین متن رو ذخیره کن."
-        await self.show_ai_review_result(cq, dict(row, draft=sent_body), status + hint, buttons, answer=False)
+        try:
+            await self.show_ai_review_result(cq, dict(row, draft=sent_body), status + hint, buttons, answer=False)
+        except Exception as exc:
+            # The outcome is already stored; the caller still has to report it.
+            log.warning("review card %s was not updated: %s", row["id"], type(exc).__name__)
         return status
 
     async def show_ai_review_result(self, cq: CallbackQuery, row: Any, status: str,
@@ -8005,14 +8047,14 @@ class Control:
         try:
             await cq.answer("در حال ارسال…")
             if self.st.get("lead_ai") and revision == self._ai_settings_revision:
-                error = await self._deliver(lead, draft.body, mode, cq.from_user, None, plain=True,
-                                            used_mode=used_mode)
+                error = await self._deliver_or_warn(lead, draft.body, mode, cq.from_user, None, plain=True,
+                                                    used_mode=used_mode)
             else:
                 error = "تنظیمات هوش مصنوعی عوض شد. دوباره پیشنهاد بگیر."
         finally:
             self._ai_sending.discard(draft.lead_id)
         destination = "پیوی" if (used_mode[-1] if used_mode else mode) == "p" else "گروه"
-        status = f"❌ ارسال نشد: {error}" if error else f"✅ پاسخ در {destination} فرستاده شد."
+        status = delivery_error_text(error, "❌ ارسال نشد: ") if error else f"✅ پاسخ در {destination} فرستاده شد."
         await self.bot.edit_message_text(f"{status}\n\n{draft.body}", *key)
         if not error:
             await self._redraw_lead(key[0], draft.report_id, *draft.lead_id)
@@ -8062,11 +8104,13 @@ class Control:
                     await cq.answer("این پاسخ آماده دیگر وجود ندارد.", show_alert=True)
                     return
                 used_mode: list[str] = []
-                error = await self._deliver(lead, template["body"], mode, cq.from_user, template["id"], used_mode=used_mode)
+                error = await self._deliver_or_warn(
+                    lead, template["body"], mode, cq.from_user, template["id"], used_mode=used_mode)
                 if error:
+                    notice = delivery_error_text(error, "❌ ")
                     kb, hint = await self._reply_menu(lead, mode)
-                    await self._redraw_lead(chat_id, report_id, gid, mid, kb=kb, extra=f"{hint}\n❌ {_esc(error)}")
-                    await cq.answer(f"❌ {error}", show_alert=True)
+                    await self._redraw_lead(chat_id, report_id, gid, mid, kb=kb, extra=f"{hint}\n{_esc(notice)}")
+                    await cq.answer(notice, show_alert=True)
                 else:
                     await self._redraw_lead(chat_id, report_id, gid, mid)
                     await cq.answer("✅ فرستاده شد" + (" (پیوی)" if (used_mode or [mode])[-1] == "p" else " (ریپلای در گروه)"))
@@ -8113,9 +8157,9 @@ class Control:
         if lead is None:
             return
         used_mode: list[str] = []
-        error = await self._deliver(lead, body, mode, m.from_user, None, used_mode=used_mode)
+        error = await self._deliver_or_warn(lead, body, mode, m.from_user, None, used_mode=used_mode)
         if error:
-            await m.reply(f"❌ نرسید: {error}")
+            await m.reply(delivery_error_text(error, "❌ نرسید: "))
             return
         await m.reply("✅ فرستاده شد" + (" (پیوی)" if (used_mode or [mode])[-1] == "p" else " (ریپلای در گروه)"))
         await self._redraw_lead(m.chat.id, key[1], gid, mid)
