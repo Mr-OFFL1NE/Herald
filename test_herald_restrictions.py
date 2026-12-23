@@ -91,16 +91,14 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         self.client.send_message.side_effect = SlowModeWaitError(request=None, capture=60)
         self.assertFalse((await self.poster.post_once(self.stale_group, self.text))[0])
         self.assertTrue(await self.poster.group_send_guard(self.chat_id))
-        self.assertFalse(self.poster.account_send_guard())
+        self.assertFalse(self.poster.advertise_guard())
         self.assertEqual((await self.store.account_health_inputs(self.account_id))[1], {})
 
     async def test_crashed_posting_worker_disconnects_and_reconnects(self):
         self.client.run_until_disconnected = AsyncMock(side_effect=asyncio.Event().wait)
         self.client.is_connected.return_value = True
         self.client.disconnect = AsyncMock(side_effect=lambda: setattr(self.client.is_connected, "return_value", False))
-        await self.settings.set("quiet_start", 0)
-        await self.settings.set("quiet_end", 0)
-        self.poster.ad_gap_remaining = AsyncMock(side_effect=TypeError("unexpected scheduling error"))
+        self.poster.posting_loop = AsyncMock(side_effect=TypeError("unexpected scheduling error"))
         self.manager.RECONNECT_DELAYS = (0,)
 
         async def restart(row, *, quiet):
@@ -164,39 +162,31 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         self.client.disconnect = AsyncMock(side_effect=lambda: setattr(self.client.is_connected, "return_value", False))
         self.assertTrue(await self.manager.start(row, client=self.client))
         restarted = self.manager.poster(self.account_id)
-        self.assertTrue(restarted.account_send_guard())
+        self.assertTrue(restarted.advertise_guard())
         self.assertFalse((await restarted.post_once(self.stale_group, self.text))[0])
         self.assertEqual(self.client.send_message.await_count, 1)
         await self.manager.stop(self.account_id)
 
-    async def test_global_switch_overrides_group_links_and_skips_unsafe_alternatives(self):
+    async def test_ads_are_sent_as_plain_text_and_texts_with_links_are_refused(self):
         await self.settings.set("ad_gap_floor", 0)
-        await self.store.set_link_mode(self.chat_id, "on")
         text_id = self.text["id"]
-        await self.store.set_text(text_id, link="VPN https://t.me/YourChannel", nolink="Free VPN")
-        await self.settings.set("ad_links", 0)
+        await self.store.set_text(text_id, "Free VPN")
         text = await self.store.text_by_id(text_id)
-        self.assertTrue((await self.poster.post_once(self.stale_group, text, with_link=True))[0])
+        self.assertTrue((await self.poster.post_once(self.stale_group, text))[0])
         self.client.send_message.assert_awaited_once_with(
             self.chat_id, "Free VPN", link_preview=False, parse_mode=None,
         )
 
-        await self.store.set_text(text_id, nolink="Visit example.de")
-        text = await self.store.text_by_id(text_id)
-        self.assertIsNone(herald.nolink_body(text))
-        self.assertFalse((await self.poster.post_once(self.stale_group, text, with_link=True))[0])
+        for body in ("Visit example.de", "VPN https://t.me/YourChannel"):
+            await self.store.set_text(text_id, body)
+            text = await self.store.text_by_id(text_id)
+            self.assertIsNone(await herald.pick_text(self.store))
+            self.assertFalse((await self.poster.post_once(self.stale_group, text))[0])
         self.assertEqual(self.client.send_message.await_count, 1)
-
-        await self.settings.set("ad_links", 1)
-        self.assertTrue((await self.poster.post_once(self.stale_group, text, with_link=True))[0])
-        self.client.send_message.assert_awaited_with(
-            self.chat_id, "VPN https://t.me/YourChannel", link_preview=False,
-        )
 
     async def test_bio_follows_each_successfully_sent_text_and_can_be_disabled(self):
         await self.settings.set("ad_gap_floor", 0)
         await self.settings.set("ad_bio", 1)
-        await self.settings.set("ad_links", 0)
         second_id = await self.store.add_text("Second ad")
         await self.store.set_text_bio(self.text["id"], "FreeVpnChannel")
         await self.store.set_text_bio(second_id, "OtherChannel")
@@ -384,13 +374,13 @@ class ChannelSourceTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.scan_channel_sources()
         self.assertEqual(self.client.iter_messages.call_count, 2)
 
-    async def test_live_edit_adds_a_link_without_advancing_the_history_cursor(self):
+    async def test_live_post_adds_a_link_without_advancing_the_history_cursor(self):
         source = await self.add_source()
         await self.store.activate_channel_source(source, self.channel_id, "Source", self.account_id)
         post = types.Message(
             99, types.PeerChannel(self.channel.id), message="https://t.me/NewGroup", post=True,
         )
-        await self.poster.on_raw(types.UpdateEditChannelMessage(post, pts=1, pts_count=1))
+        await self.poster.on_raw(types.UpdateNewChannelMessage(post, pts=1, pts_count=1))
         self.assertEqual((await self.store.next_join())["link"], "https://t.me/newgroup")
         active, = await self.store.channel_sources()
         self.assertEqual(active["last_post_id"], 0)

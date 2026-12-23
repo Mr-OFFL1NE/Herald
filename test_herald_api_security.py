@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from telethon.errors import ApiIdInvalidError
-from telethon.tl.types import User
+from telethon.tl.types import InputPeerUser, User
 
 import herald as h
 from test_herald_lifecycle import ControlledClient
@@ -35,6 +35,7 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         await st.load()
         self.mgr = h.Accounts(self.store, cfg, st)
         self.client = AsyncMock()
+        self.client.get_input_entity.return_value = InputPeerUser(123, 1)
         poster = h.Poster(self.client, self.store, cfg, st, 1)
         poster.online = True
         self.mgr.posters[1] = poster
@@ -142,7 +143,7 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ordinary_reply_and_numeric_ad_are_unchanged(self):
         await self.dispatch("برای ۳۰ روز ۲۰ گیگ می‌خوای؟", reply=99)
-        self.client.send_message.assert_awaited_once_with(123, "برای ۳۰ روز ۲۰ گیگ می‌خوای؟")
+        self.client.send_message.assert_awaited_once_with(InputPeerUser(123, 1), "برای ۳۰ روز ۲۰ گیگ می‌خوای؟")
         self.prompt("text")
         ad = "30 GB for 30 days costs 150000 toman. Order code 123456."
         await self.dispatch(ad)

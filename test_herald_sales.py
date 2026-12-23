@@ -131,7 +131,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.store.vpn_ok.add(-1000)
         poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
 
-        async def send(lead, body, mode, *, plain, delivery_ids):
+        async def send(lead, body, mode, *, plain, delivery_ids, used_mode):
             delivery_ids.append(1000 + lead["msg_id"])
 
         self.mgr.send_reply.side_effect = send
@@ -156,7 +156,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.store.vpn_ok.add(-1000)
         poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
 
-        async def send(lead, body, mode, *, plain, delivery_ids):
+        async def send(lead, body, mode, *, plain, delivery_ids, used_mode):
             delivery_ids.append(1000 + lead["msg_id"])
 
         self.mgr.send_reply.side_effect = send
@@ -623,7 +623,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.store.vpn_ok.add(-1000)
         poster = herald.Poster(AsyncMock(), self.store, self.control.cfg, self.control.st, account_id=1)
 
-        async def send(lead, body, mode, *, plain, delivery_ids):
+        async def send(lead, body, mode, *, plain, delivery_ids, used_mode):
             self.assertEqual((lead["group_id"], lead["sender_id"], mode, plain), (-1000, 201, "g", True))
             delivery_ids.append(1000 + lead["msg_id"])
 
@@ -663,8 +663,9 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dm_continues_the_same_sale_but_ignores_greetings_and_new_unrelated_topics(self):
         sender = SimpleNamespace(id=321, username="test")
-        client = SimpleNamespace(get_messages=AsyncMock(return_value=[]), send_message=AsyncMock(return_value=SimpleNamespace(id=90)))
-        self.mgr.posters[2] = SimpleNamespace(online=True, client=client, account_send_guard=lambda: None, reply_send_guard=lambda: '')
+        client = SimpleNamespace(get_input_entity=AsyncMock(return_value=types.InputPeerUser(321, 1)),
+                                 get_messages=AsyncMock(return_value=[]), send_message=AsyncMock(return_value=SimpleNamespace(id=90)))
+        self.mgr.posters[2] = SimpleNamespace(online=True, client=client, reply_guard=lambda: '')
         for message_id, text, expected in (
             (1, "سلام خوبی؟", "obsolete"), (2, "فیلترشکن دارین؟", "ready"),
             (3, "قیمت سیب‌زمینی چنده؟", "obsolete"), (4, "قیمت ۳۰ گیگ ماهانه چقدره؟", "ready"),

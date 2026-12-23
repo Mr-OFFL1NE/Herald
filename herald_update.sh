@@ -26,6 +26,9 @@ info() { printf '  • %s\n' "$*"; }
 warn() { printf '  ! %s\n' "$*"; }
 die()  { printf '\n  ✗ %s\n\n' "$*" >&2; exit 1; }
 
+[[ "$VERIFY_SECONDS" =~ ^[0-9]+$ ]] || die "VERIFY_SECONDS باید عدد صحیح باشد (ثانیه). مثال: VERIFY_SECONDS=30"
+VERIFY_SECONDS=$((10#$VERIFY_SECONDS))  # 08 is eight, not a broken octal number
+
 MODE=install
 if [[ "${1:-}" == --rollback ]]; then MODE=rollback; shift; fi
 DIR="${1:-$PWD}"
@@ -64,14 +67,18 @@ START_TS=""
 restart_and_verify() {
     local before after state i
     START_TS="$(date '+%Y-%m-%d %H:%M:%S')"
-    $SUDO systemctl restart "$SERVICE" || return 1
+    # A manual restart may zero the counter. Zero it first, so that old crashes
+    # do not make a healthy version look broken.
+    $SUDO systemctl reset-failed "$SERVICE" 2>/dev/null || true
     before="$($SUDO systemctl show -p NRestarts --value "$SERVICE" || true)"
+    $SUDO systemctl restart "$SERVICE" || return 1
     info "ربات ری‌استارت شد؛ $VERIFY_SECONDS ثانیه زیر نظرش دارم..."
     for ((i = 0; i < VERIFY_SECONDS; i++)); do
         sleep 1
         state="$($SUDO systemctl is-active "$SERVICE" || true)"
         [[ "$state" != failed && "$state" != inactive ]] || return 1
     done
+    state="$($SUDO systemctl is-active "$SERVICE" || true)"
     after="$($SUDO systemctl show -p NRestarts --value "$SERVICE" || true)"
     [[ "$state" == active && "$after" == "$before" ]]  # a changed counter means it crashed
 }
@@ -92,7 +99,7 @@ if [[ "$MODE" == rollback ]]; then
         if [[ -f "$folder/herald.py" ]] && ! same_code "$folder"; then target="${folder%/}"; fi
     done
     [[ -n "$target" ]] || die "نسخهٔ قبلی در $DIR/backups پیدا نشد. چیزی عوض نشد."
-    put_files "$target" "${CODE[@]}" || die "کپی فایل‌ها کامل نشد؛ دستور را دوباره اجرا کن."
+    put_files "$target" "${CODE[@]}" "$TOOL" || die "کپی فایل‌ها کامل نشد؛ دستور را دوباره اجرا کن."
     ok "کد به نسخهٔ $(basename "$target") برگشت"
     if [[ $HAVE_SYSTEMD -eq 0 ]]; then
         warn "سرویس پیدا نشد؛ ربات را خودت ری‌استارت کن."
@@ -186,7 +193,7 @@ ok "نسخهٔ جدید روی کپی دیتابیس درست کار کرد"
 
 # 3. install, watch, and go back by itself if the bot does not stay up
 if ! put_files "$STAGE" "${CODE[@]}" "$TOOL"; then
-    put_files "$BK" "${CODE[@]}" || true
+    put_files "$BK" "${CODE[@]}" "$TOOL" || true
     die "کپی فایل‌ها کامل نشد؛ نسخهٔ قبلی برگردانده شد."
 fi
 ok "فایل‌ها نصب شد"
@@ -195,7 +202,7 @@ if [[ $HAVE_SYSTEMD -eq 0 ]]; then
 elif ! restart_and_verify; then
     show_log
     warn "ربات با نسخهٔ جدید بالا نیامد؛ برگشت خودکار..."
-    put_files "$BK" "${CODE[@]}" || die "برگرداندن فایل‌ها کامل نشد. بکاپ: $BK"
+    put_files "$BK" "${CODE[@]}" "$TOOL" || die "برگرداندن فایل‌ها کامل نشد. بکاپ: $BK"
     if restart_and_verify; then die "نسخهٔ قبلی برگشت و ربات روشن است. نسخهٔ جدید نصب نشد."; fi
     show_log
     die "ربات با نسخهٔ قبلی هم بالا نیامد. لاگ بالا را ببین. بکاپ: $BK"
