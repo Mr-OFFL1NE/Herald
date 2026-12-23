@@ -474,6 +474,16 @@ class MemoryPressureTests(SpecCase):
                 self.assertEqual(sync.await_count, at_start)
                 self.assertTrue(24 * 3600 <= delay <= 25.5 * 3600)
 
+    async def test_failed_dialog_sync_is_tried_again_soon(self):
+        self.poster._watched = set()
+        for error, expected in ((OSError(), 900), (FloodWaitError(request=None, capture=60), 900),
+                                (FloodWaitError(request=None, capture=4000), 4005)):
+            with self.subTest(error=error), \
+                    patch.object(self.poster, "sync_dialogs", AsyncMock(side_effect=[error, 0])) as sync:
+                retry, usual = await run_loop(self.poster.dialog_sync_loop(), 2)
+                self.assertEqual((sync.await_count, retry), (2, expected))
+                self.assertTrue(24 * 3600 <= usual <= 25.5 * 3600)
+
     async def test_sync_keeps_a_group_joined_meanwhile(self):
         async def dialogs():
             await self.store.upsert_group(GROUP - 1, "New", None, 10, self.account_id)
@@ -531,6 +541,45 @@ class SmallFixTests(SpecCase):
                 self.assertEqual(stopped.exception.code, 1)
                 self.assertIn(name, output.getvalue())
                 self.assertNotIn(raw, output.getvalue())  # it may be a secret on the wrong line
+
+    def test_env_numbers_of_the_settings(self):
+        for name, key in (("WARMUP_DAYS", "warmup_days"), ("LEAD_COOLDOWN_HOURS", "lead_cooldown_h")):
+            with self.subTest(name), patch.dict(os.environ, {name: "9"}):
+                self.assertEqual(self.st.defaults()[key], 9)
+            output = io.StringIO()
+            with self.subTest(name), patch.dict(os.environ, {name: "abc"}), contextlib.redirect_stdout(output):
+                with self.assertRaises(SystemExit):
+                    self.st.defaults()
+                self.assertIn(name, output.getvalue())
+
+    async def test_activity_is_kept_as_long_as_pruning_needs_it(self):
+        def day(age):
+            return (datetime.now(timezone.utc) + timedelta(hours=self.store.tz_offset, days=-age)).strftime("%Y-%m-%d")
+
+        for judge_after, kept in ((30, [10, 20, 29]), (3, [10])):
+            with self.subTest(judge_after):
+                await self.store.ex("DELETE FROM activity")
+                for age in (10, 20, 29, 40):
+                    await self.store.ex("INSERT INTO activity(group_id,day,hour,n) VALUES(?,?,0,1)", (GROUP, day(age)))
+                with patch.object(h, "free_memory"):  # the daily clean-up is in the third round
+                    await run_loop(h.maintenance_loop(self.store, judge_after), 4)
+                rows = await self.store.q("SELECT day FROM activity ORDER BY day DESC")
+                self.assertEqual([row["day"] for row in rows], [day(age) for age in kept])
+
+    async def test_buttons_of_a_removed_settings_section(self):
+        await self.st.set("gap_min", 20)
+        removed = "_".join(("link", "probe"))
+        for data in ("h:setc:link", "h:setrst:link", "h:setrst", f"h:setn:{removed}:1", f"h:hint:{removed}"):
+            with self.subTest(data):
+                answer = AsyncMock()
+                message = h.Message(self.bot, 200, h.TgChat.of(ADMIN), h.TgUser(ADMIN), text="")
+                await self.panel.on_callback(h.CallbackQuery(data, h.TgUser(ADMIN), message, answer))
+                answer.assert_awaited_once_with("این منو قدیمی است. دوباره /start را بزن.", True)
+        self.bot.edit_message_text.assert_not_awaited()
+        self.assertEqual(self.st.get("gap_min"), 20)  # no other section was reset
+        for cat in self.panel.CATEGORIES:
+            with self.subTest(cat):
+                self.assertTrue((await self.panel.r_setcat(None, [cat])).text)
 
     async def test_loops_survive_an_unexpected_error(self):
         broken = AsyncMock(side_effect=TypeError("bug"))

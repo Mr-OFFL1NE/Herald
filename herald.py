@@ -1817,8 +1817,11 @@ class Store:
             [(g, d, h, n) for (g, d, h), n in rows.items()],
         )
 
-    async def cleanup(self) -> int:
-        """Old rows nobody reads any more. Keeps the file (and its page cache) small."""
+    ACTIVITY_DAYS = 14
+
+    async def cleanup(self, judge_after_days: int = 0) -> int:
+        """Old rows nobody reads any more. Keeps the file (and its page cache) small.
+        Activity is kept at least as long as pruning needs to judge a group."""
         now = datetime.now(timezone.utc)
 
         def ago(days: int) -> str:
@@ -1829,7 +1832,7 @@ class Store:
 
         jobs = [
             ("DELETE FROM post_log WHERE sent_at<?", ago(14)),
-            ("DELETE FROM activity WHERE day<?", local_day(14)),
+            ("DELETE FROM activity WHERE day<?", local_day(max(self.ACTIVITY_DAYS, judge_after_days))),
             ("DELETE FROM account_events WHERE at<?", ago(7)),
             # candidate messages that were never reported or rated
             ("DELETE FROM vpn_lead_candidates WHERE created_at<? AND NOT EXISTS (SELECT 1 FROM vpn_lead_feedback f "
@@ -2600,7 +2603,7 @@ class Settings:
             "min_members": self.cfg.min_members,
             "auto_leave": 1 if self.cfg.auto_leave else 0,
             "mute_exit_days": MUTE_EXIT_AGE.days,
-            "warmup_days": int(os.getenv("WARMUP_DAYS", "14")),
+            "warmup_days": _env_int("WARMUP_DAYS", 14),
             "warmup_start": 20,
             "auto_brake": 1,
             "kick_limit": 5,
@@ -2612,7 +2615,7 @@ class Settings:
             "report_on": 1,
             "report_hour": 9,
             "backup_days": 1,
-            "lead_cooldown_h": int(os.getenv("LEAD_COOLDOWN_HOURS", "6")),
+            "lead_cooldown_h": _env_int("LEAD_COOLDOWN_HOURS", 6),
             "lead_free": 1,
             "lead_proxy": 1,
             "lead_reply_pv": 0,  # 0 = reply in the group (default), 1 = private message
@@ -3188,6 +3191,7 @@ class Poster:
 
     DIALOG_SYNC_EVERY = 24 * 3600
     DIALOG_SYNC_JITTER = 90 * 60
+    DIALOG_SYNC_RETRY = 15 * 60  # after a failure; longer when Telegram asks for it
     DIALOG_SYNC_AT_START = 0.3  # chance; live updates cover the rest
 
     async def dialog_sync_loop(self) -> None:
@@ -3195,18 +3199,23 @@ class Poster:
         without any registered group (just added) is read right away."""
         due = not self._watched or random.random() < self.DIALOG_SYNC_AT_START
         while True:
+            delay = self.DIALOG_SYNC_EVERY + random.uniform(0, self.DIALOG_SYNC_JITTER)
             if due:
                 while self.memory.level == "hard":
                     await asyncio.sleep(60)
                 try:
                     await self.sync_dialogs()
+                except FloodWaitError as e:
+                    delay = max(self.DIALOG_SYNC_RETRY, e.seconds + 5)
+                    log.warning("dialog sync of account %s has to wait %s seconds", self.account_id, e.seconds)
                 except Exception:
+                    delay = self.DIALOG_SYNC_RETRY
                     if self.api_sensitive:
                         log.warning("dialog sync failed for account %s", self.account_id)
                     else:
                         log.exception("dialog sync failed for account %s", self.account_id)
             due = True
-            await asyncio.sleep(self.DIALOG_SYNC_EVERY + random.uniform(0, self.DIALOG_SYNC_JITTER))
+            await asyncio.sleep(delay)
 
     async def refresh(self) -> None:
         rows = await self.store.active_groups(self.account_id)
@@ -8932,6 +8941,8 @@ class Panel:
 
     async def r_hint(self, cq, args) -> View:
         key = args[0] if args else ""
+        if key not in self.HINTS and key not in Settings.FIELDS:
+            return self._old_menu()
         return View(toast=self.HINTS.get(key, ""), alert=bool(self.HINTS.get(key)))
 
     async def r_toggle(self, cq, args) -> View:
@@ -9803,7 +9814,7 @@ class Panel:
         return await self.v_settings()
 
     async def v_setcat(self, cat: str) -> View:
-        emoji, title, keys = self.CATEGORIES.get(cat, self.CATEGORIES["post"])
+        emoji, title, keys = self.CATEGORIES[cat]
         st = self.st
         lines = [f"{emoji} <b>تنظیمات › {title}</b>", _SEP]
         for key in keys:
@@ -9929,8 +9940,14 @@ class Panel:
             rows.append([_b("🔙 تنظیمات", "h:set"), _b(*HOME_BTN)])
         return View("\n".join(lines), _kb(*rows))
 
+    @staticmethod
+    def _old_menu() -> View:
+        """The answer to a button of a settings section that no longer exists."""
+        return View(toast="این منو قدیمی است. دوباره /start را بزن.", alert=True)
+
     async def r_setcat(self, cq, args) -> View:
-        return await self.v_setcat(args[0] if args else "post")
+        cat = args[0] if args else "post"
+        return await self.v_setcat(cat) if cat in self.CATEGORIES else self._old_menu()
 
     async def v_conversion(self) -> View:
         counts = {row["destination"]: (row["referred"], row["joined"]) for row in await self.store.q(
@@ -10050,7 +10067,7 @@ class Panel:
         key = args[0] if args else ""
         direction = 1 if _arg(args, 1, 1) > 0 else -1
         if key not in Settings.FIELDS:
-            return View(toast="تنظیم نامعتبر", alert=True)
+            return self._old_menu()
         label, _, lo, hi, step = Settings.FIELDS[key]
         current = self.st.get(key)
         if key in ("quiet_start", "quiet_end", "report_hour"):
@@ -10090,7 +10107,9 @@ class Panel:
         return view
 
     async def r_setrst(self, cq, args) -> View:
-        cat = args[0] if args and args[0] in self.CATEGORIES else "post"
+        cat = args[0] if args else ""
+        if cat not in self.CATEGORIES:  # never reset another section instead
+            return self._old_menu()
         await self.st.reset(self.CATEGORIES[cat][2])
         if cat == "ai":
             self.c.clear_ai_drafts()
@@ -11188,7 +11207,7 @@ async def memory_loop(mgr: Accounts) -> None:
         await asyncio.sleep(30)
 
 
-async def maintenance_loop(store: Store) -> None:
+async def maintenance_loop(store: Store, judge_after_days: int = 0) -> None:
     """Every 5 minutes: write buffered counters. Hourly: return free memory.
     Daily (first time ~15 minutes after start): delete old rows."""
     tick = 0
@@ -11200,7 +11219,7 @@ async def maintenance_loop(store: Store) -> None:
             if tick % 12 == 0:
                 free_memory()
             if tick % 288 == 3:
-                removed = await store.cleanup()
+                removed = await store.cleanup(judge_after_days)
                 free_memory()
                 log.info("daily clean-up: %s old rows removed, RSS %.0f MB", removed, rss_mb())
         except Exception:
@@ -11358,7 +11377,7 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
             memory_loop(mgr),
             mgr.retry_pending_leads_loop(),
             control.ai_review_loop(),
-            maintenance_loop(store),
+            maintenance_loop(store, cfg.judge_after_days),
             _watch_control_bot(bot_client),
             after_boot(mgr.join_loop),  # user-submitted management links are approved join requests
             after_boot(mgr.source_scan_loop),
