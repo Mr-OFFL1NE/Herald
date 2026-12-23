@@ -285,6 +285,7 @@ class SourceLoopTests(ProxyCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.cfg.proxy_subscription_url = SUB
+        self.cfg.proxy_jarvis_db = ""  # a second source existing on the host must not leak into these tests
         self.clock = 1000.0
         self.answer = [link("a.example")]
         source = patch.object(h, "fetch_subscription", side_effect=self.fetch)
