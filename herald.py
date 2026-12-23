@@ -8411,7 +8411,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 <b>وضعیت:</b>
 🟢 در حال ارسال · ⏸ متوقف · 🌙 ساعت سکوت (تبلیغ نمی‌شود) · 💾 توقف موقت (رم ربات پر است)
 
-<b>💾 رم:</b> وقتی رم به سقف نزدیک شود، تبلیغ، عضویت و پاک‌سازی خودکار می‌ایستند و وقتی رم ۵ دقیقه پایین بماند خودکار ادامه پیدا می‌کنند. پنل و جواب دستی همیشه کار می‌کنند.
+<b>💾 رم:</b> وقتی رم به ۸۰٪ سقف برسد، تبلیغ، عضویت و پاک‌سازی خودکار می‌ایستند و ربات حافظه آزاد می‌کند. همین که رم زیر ۷۵٪ برود، خودکار ادامه پیدا می‌کنند. پنل و جواب دستی همیشه کار می‌کنند.
 
 <b>ریتم هر اکانت</b>: هر چند دقیقه یک ارسال. اکانت تازه یا اکانتی که زیاد اخراج شده کندتر است.
 
@@ -11171,36 +11171,30 @@ class MemoryGuard:
 
     ok: everything runs. soft: ads, joins and pruning wait. hard: automatic
     free answers and the dialog sync wait too. The panel and answers sent by
-    hand never look at this. Only a while below the calm mark leads back to ok.
+    hand never look at this. Pressure starts at SOFT and ends below CALM.
     """
-    CALM, SOFT, HARD = 0.7, 0.8, 1.0
-    CALM_SECONDS = 300
-    ORDER = ("ok", "soft", "hard")
+    CALM, SOFT, HARD = 0.75, 0.8, 1.0
     LABELS = {
         "ok": "عادی",
-        "soft": "⚠️ تبلیغ، عضویت و پاک‌سازی متوقف",
-        "hard": "🔴 همهٔ کارهای خودکار سنگین متوقف",
+        "soft": "⚠️ تبلیغ، عضویت و پاک‌سازی متوقف تا زیر ۷۵٪",
+        "hard": "🔴 همهٔ کارهای خودکار سنگین متوقف تا زیر ۱۰۰٪",
     }
 
     def __init__(self, limit_mb: int) -> None:
         self.limit_mb = limit_mb
         self.level = "ok"
-        self._calm_since: float | None = None
 
-    def update(self, used_mb: float, now: float) -> bool:
+    def update(self, used_mb: float) -> bool:
         """Take one measurement; True when the level changed."""
         if self.limit_mb <= 0:
             return False
         before, share = self.level, used_mb / self.limit_mb
-        if share >= self.CALM:
-            self._calm_since = None
-            reached = "hard" if share >= self.HARD else "soft" if share >= self.SOFT else "ok"
-            self.level = max(self.level, reached, key=self.ORDER.index)
-        elif self.level != "ok":
-            if self._calm_since is None:
-                self._calm_since = now
-            if now - self._calm_since >= self.CALM_SECONDS:
-                self.level, self._calm_since = "ok", None
+        if share >= self.HARD:
+            self.level = "hard"
+        elif share >= self.SOFT or (share >= self.CALM and before != "ok"):
+            self.level = "soft"
+        else:
+            self.level = "ok"
         return self.level != before
 
     def status(self) -> str:
@@ -11212,7 +11206,7 @@ class MemoryGuard:
 
 MEMORY_NOTICES = {
     "ok": "✅ رم ربات {used} از {limit} مگابایت شد؛ همهٔ کارهای خودکار ادامه پیدا می‌کنند.",
-    "soft": "⚠️ رم ربات به {used} از {limit} مگابایت رسید؛ تبلیغ، عضویت و پاک‌سازی موقتاً متوقف شد. "
+    "soft": "⚠️ رم ربات {used} از {limit} مگابایت است؛ تبلیغ، عضویت و پاک‌سازی موقتاً متوقف‌اند. "
             "پنل و پاسخ‌ها کار می‌کنند.",
     "hard": "🔴 رم ربات به {used} از {limit} مگابایت رسید؛ تبلیغ، عضویت، پاک‌سازی، جواب خودکار رایگان و "
             "همگام‌سازی گروه‌ها موقتاً متوقف شد. پنل و پاسخ دستی کار می‌کنند.",
@@ -11220,13 +11214,16 @@ MEMORY_NOTICES = {
 
 
 async def memory_loop(mgr: Accounts) -> None:
-    """Every 30 seconds: measure, and say so once whenever the level changes."""
+    """Every 30 seconds: measure, and say so once whenever the level changes.
+    Under pressure free memory is given back once a minute, until the level is ok."""
     guard, freed_at = mgr.memory, float("-inf")
     while True:
         try:
             used, now = rss_mb(), time.monotonic()
-            changed = guard.update(used, now)
-            if guard.level == "hard" and now - freed_at >= 60:
+            changed = guard.update(used)
+            if guard.level == "ok":
+                freed_at = float("-inf")  # the next pressure starts with freeing at once
+            elif now - freed_at >= 60:
                 free_memory()
                 freed_at = now
             if changed:

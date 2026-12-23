@@ -444,22 +444,20 @@ class PlainAdTests(SpecCase):
 
 
 class MemoryGuardTests(unittest.TestCase):
-    def test_levels_and_slow_way_back(self):
+    def test_levels_and_way_back_below_75_percent(self):
         guard = h.MemoryGuard(100)
-        for now, used, level, changed in (
-            (0, 69, "ok", False), (30, 79, "ok", False), (60, 80, "soft", True), (90, 75, "soft", False),
-            (120, 69, "soft", False), (419, 69, "soft", False),
-            (420, 69, "ok", True),                                # five minutes below 70%
-            (450, 100, "hard", True), (480, 85, "hard", False),
-            (510, 60, "hard", False), (700, 70, "hard", False),   # touching 70% starts the wait again
-            (730, 60, "hard", False), (1029, 60, "hard", False), (1030, 60, "ok", True),
-        ):
-            with self.subTest(now=now):
-                self.assertEqual((guard.update(used, now), guard.level), (changed, level))
+        for step, (used, level, changed) in enumerate((
+            (79.9, "ok", False), (80, "soft", True), (75, "soft", False), (74.9, "ok", True),
+            (79.9, "ok", False),                                  # 75 to 80% alone is no pressure
+            (100, "hard", True), (99.9, "soft", True), (100, "hard", True), (80, "soft", True), (75, "soft", False),
+            (120, "hard", True), (76, "soft", True), (130, "hard", True), (74.9, "ok", True),
+        )):
+            with self.subTest(step=step, used=used):
+                self.assertEqual((guard.update(used), guard.level), (changed, level))
 
     def test_zero_turns_the_check_off(self):
         guard = h.MemoryGuard(0)
-        self.assertFalse(guard.update(1e9, 0))
+        self.assertFalse(guard.update(1e9))
         self.assertEqual(guard.level, "ok")
 
 
@@ -529,6 +527,32 @@ class MemoryPressureTests(SpecCase):
         self.assertEqual(await self.measure(naps=4), 1)
         self.mgr.notify.assert_awaited_once()
         self.assertIn("🔴", self.mgr.notify.await_args.args[0])
+
+    async def test_memory_is_freed_only_under_pressure(self):
+        self.mgr.memory.limit_mb = 100
+        # one measurement every 30 seconds: (used, freed)
+        steps = ((79, 0), (80, 1), (85, 0), (76, 1), (74, 0), (79, 0), (82, 1), (74, 0), (100, 1), (90, 0), (90, 1), (74, 0), (60, 0))
+        freed, seen = [], []
+
+        def measure():
+            seen.append(len(freed))
+            return steps[len(seen) - 1][0]
+
+        clock = NS(monotonic=Mock(side_effect=range(0, 30 * len(steps), 30)))
+        with patch.object(h, "rss_mb", side_effect=measure), patch.object(h, "time", clock), \
+                patch.object(h, "free_memory", side_effect=lambda: freed.append(1)):
+            await run_loop(h.memory_loop(self.mgr), len(steps))
+        seen.append(len(freed))
+        self.assertEqual([after - before for before, after in zip(seen, seen[1:])], [count for _, count in steps])
+
+    async def test_home_follows_the_level(self):
+        self.mgr.memory.limit_mb = 100
+        for used, paused in ((85, True), (76, True), (74, False)):
+            self.mgr.memory.update(used)
+            with self.subTest(used), patch.object(h, "rss_mb", return_value=used):
+                text = (await self.panel.v_home()).text
+                self.assertEqual("رم ربات پر است" in text, paused)
+                self.assertIn("تا زیر ۷۵٪" if paused else "عادی", text)
 
     async def test_accounts_start_one_by_one(self):
         for name in ("second", "third"):
