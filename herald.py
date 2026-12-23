@@ -4744,7 +4744,7 @@ class Poster:
             log.warning("bio update before ad %s failed", text["id"], exc_info=True)
             if not isinstance(e, FloodWaitError):  # that one is about the profile only
                 await self._account_send_error(e)
-            await self._say(f"⚠️ تغییر بایو برای تبلیغ #{text['id']} انجام نشد.")
+            await self._say(f"⚠️ تغییر بایو برای تبلیغ {self.store.number('text', text['id'])} انجام نشد.")
 
     async def _set_ad_bio(self, about: str) -> None:
         if self._ad_bio_about is None:
