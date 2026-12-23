@@ -1,5 +1,5 @@
 {
-  "version": "customer-intent-and-custom-quote",
+  "version": "customer-intent-and-supplier-offer",
   "sources": {
     "spin": "https://www.huthwaiteinternational.com/spin-methodology",
     "questions": "https://www.huthwaiteinternational.com/blog/spin-selling-questions",
@@ -75,6 +75,13 @@
       "guidance": ["اگر فقط گفته VPN یا کانفیگ می‌خواهد، با یک سؤال کوتاه مقصد رایگان یا خرید را مشخص کن. اگر پاسخ قبلی مشتری روشن است، همان را مبنا قرار بده."],
       "copy": {
         "standard": ["رایگان می‌خوای یا دنبال خریدی؟"]
+      }
+    },
+    "connect": {
+      "sources": ["user_needs", "transparent_sales"],
+      "guidance": ["کسی که وصل نمی‌شود یا می‌پرسد بقیه با چه وصل‌اند، اول راه وصل شدن می‌خواهد. مسیر رایگان را بگو و دربارهٔ وصل شدن قول نده."],
+      "copy": {
+        "standard": ["یه کانفیگ رایگان از {free} بگیر و روی همین نت امتحانش کن. اگه سرویس پولی خواستی، {trial}"]
       }
     },
     "objection": {

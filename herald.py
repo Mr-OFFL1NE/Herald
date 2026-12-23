@@ -69,6 +69,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+import herald_app
 import herald_sales
 
 try:
@@ -134,7 +135,7 @@ log = logging.getLogger("herald")
 # specifications and links can describe what a customer wants to buy.
 # ---------------------------------------------------------------------------
 
-LEAD_RULESET_VERSION = "v6"
+LEAD_RULESET_VERSION = "v7"
 LEAD_REPORT_MIN = 60  # score needed to send a report
 
 PERSIAN_TRANSLATION = str.maketrans({
@@ -227,7 +228,7 @@ OTHER_PRODUCT_RE = _rx(
     r"اکانت\s+(?:اینستا|تلگرام|پریمیوم|پرمیوم|نتفلیکس|اسپاتیفای|پابجی|کالاف|فری\s?فایر|کلش|چت\s?جی\s?پی\s?تی|جی\s?پی\s?تی|جمنای|یوتیوب|تیک\s?تاک|اپل|گوگل|استیم|پلی\s?استیشن)",
     r"(?:تلگرام|تل)\s+(?:پریمیوم|پرمیوم)", r"\bpremium\b", r"پریمیوم", r"پرمیوم", r"استارز", r"\bstars\b",
     r"chat\s?gpt", r"\bgpt", r"سیم\s?کارت", r"\bشارژ\s+(?:ایرانسل|همراه|رایتل|سیم)", r"مودم", r"روتر",
-    r"گیفت\s?کارت", r"gift\s?card", r"ممبر", r"فالوور", r"فالور", r"\bلایک", r"\bویو\b", r"\bسین\b",
+    r"گیفت\s?کارت", r"gift\s?card", r"لینکدونی", r"استارلینک", r"ممبر", r"فالوور", r"فالور", r"\bلایک", r"\bویو\b", r"\bسین\b",
     r"سرور\s+مجازی", r"\bvps\b", r"وی\s?پی\s?اس", r"هاست", r"دامنه", r"ماینکرفت", r"\bسی\s?پی\b", r"یوسی",
 )
 
@@ -271,9 +272,14 @@ BUY_STRONG_RE = _rx(
 # "what works right now?" - the most common way people ask in these groups
 WORKS_Q_RE = _rx(
     r"\b(?:چی|چه چیزی|کدوم|کدام)\b(?:\s+\S+){0,5}?\s+(?:وصله|وصل\s?میشه|وصل\s?هست|کار\s?میکنه|جواب\s?میده)\b",
-    r"با\s+(?:چی|چه|کدوم|کدام)\b(?:\s+\S+){0,4}?\s*(?:وصل|میاید|میاین|اومدید|اومدین|وصلید|وصلین|وصلی|انلاینید|انلاین)",
+    r"\bبا\s+(?:چی|چه|کدوم|کدام)\b(?:\s+\S+){0,4}?\s+(?:وصل|میاید|میاین|اومدید|اومدین|وصلید|وصلین|وصلی|انلاینید|انلاین)",
     r"\bwhat\s+(?:vpn\s+)?(?:works|is\s+working)",
     r"\b(?:chi|kodom)\b(?:\s+\S+){0,2}?\s+(?:vasle|vasl\s?mishe|kar\s?mikone)\b", r"\bba\s+(?:chi|kodom)\s+(?:vasl|vasli|vaslid|vaslin|miayd|miain)\b",
+)
+CONNECTED_WITH_RE = _rx(
+    r"\bبا\s+(?:چی|چه|کدوم|کدام)\b(?:\s+(?!رعد|دختر|پسر)\S+){0,3}?\s+(?:وصل\w*|انلاین\w*|(?:میاید|میاین|میای|میرید|میرین|اومدید|اومدین)\s+(?:کال|بالا|تل\w*|نت))",
+    r"\b(?:چی|کدوم|کدام)\s+(?:وصله|وصل\s?میشه)\b", r"\bba\s+(?:chi|kodom)\s+vasl",  r"\bchi\s+(?:vasle|vasl\s?mishe)\b",
+    r"\bwhat\s+(?:vpn\s+)?(?:works|is\s+working)",
 )
 # something does not connect: a lead only together with a question or a VPN word
 PAIN_RE = _rx(
@@ -318,7 +324,7 @@ BUY_REQUEST_MORE_RE = _rx(
     r"\b(?:پیدا نکردم|پیدا نمیکنم|گیرم نیومد|دنبال یه گزینه)\b",
 )
 OWN_CONNECTION_RE = _rx(
-    r"(?:فیلتر\s?شکنم|کانفیگم|کانفیکم|پروکسیم|وی\s?پی\s?انم|سرویسم).{0,65}(?:نمیشه|نمیشم|نمیده|نمیکنه|نشد|خرابه|قطع|کند|ارور)",
+    r"(?:فیلتر\s?شکن(?:م+|ام|هام|یم)|کانفیگ(?:م+|ام|هام)|کانفیکم+|پروکسی(?:م+|ام|هام)|وی\s?پی\s?ان(?:م+|ام|هام)|سرویسم+)\b.{0,65}(?:نمیشه|نمیشم|نمیده|نمیکنه|نشد|خرابه|قطع|کند|ارور)",
     r"(?:vpn|وی\s?پی\s?ان|کانفیگ|فیلتر\s?شکن).{0,65}(?:وصل نمیشم|وصل نشدم|نمیتونم وصل شم|کانکت نمیشم|برام کار نمیکنه)",
     r"(?:vpn|وی\s?پی\s?ان|کانفیگ|فیلتر\s?شکن|پروکسی).{0,15}\bدارم\b.{0,50}(?:کار نمیکنه|وصل نمیشه|قطعه)",
 )
@@ -351,8 +357,44 @@ SELL_STOCK_RE = _rx(
 SELL_CHANNEL_RE = _rx(r"(?:کانال|ربات|سرویس\s?های)\s+(?:ما|خودم)\b", r"پروکسی\s?های جدید دریافت شد")
 SELL_OWN_PRODUCT_RE = _rx(r"(?:سرویس|کانفیگ|فیلتر\s?شکن|vpn).{0,28}\b(?:ما|خودمون)\s+(?:رو|را)\s+(?:تست|امتحان|بخر|بگیر)")
 SELL_SHARE_RE = _rx(
-    r"(?:گذاشتم|گذاشتیم|گذاشتَم)\s+(?:تو\s+|داخل\s+)?(?:بیو|بایو|پروفایل|کانالم)",
+    r"(?:گذاشتم|گذاشتیم)\s+(?:توی?\s+|داخل\s+|در\s+)?(?:بیو|بایو|پروفایل|کانالم)",
     r"(?:اگه|اگر)\s+.{0,20}(?:لازم|نیاز)\s+(?:دارید|دارین|داری)\b.{0,25}(?:بردار|بگیر|بزن|بیاد|بیاید|بیاین|پیام)",
+)
+# "anyone who wants one, tell me", "take it from my bot": supply, whatever verbs it borrows from buyers
+SELL_INVITE_RE = _rx(
+    r"\bکسی\b.{0,20}\b(?:لازم|نیاز)\s+(?:داشته|داره|داشت)\b.{0,15}\b(?:در\s?خدمت|هستم|دارم|موجود)", r"\bدر\s?خدمتم\b",
+    r"\b(?:کانفیگ|پروکسی|فیلتر\s?شکن|وی\s?پی\s?ان)\s?(?:های?|ای)\s+(?:من|ما)\b.{0,25}\b(?:وصل|همیشه|تمام|هستند|پرسرعت)\b",
+    r"\bعضو\s+(?:شین|شید|بشید|بشین|شو)\b", r"\b(?:ایدی|لینک)\s+میدم\b", r"\bبه\s+پی\s?وی\s+(?:من|ما)\s+پیام\b",
+    r"\b(?:کسی|هرکی|هر\s?کس)\b.{0,45}\b(?:خواست|خاست|خاس|میخواست|لازم\s?داشت|نیاز\s?داشت)\b.{0,25}\b(?:بگه|پیام|پی|بیاد|بهم)\b",
+    r"\b(?:نمیخوای|نمیخای|نمیخواین|نمیخواید|نیاز\s+ندارید|نیاز\s+ندارین|کسی\s+نمیخواد)\b",
+    r"\b(?:اگه|اگر)\s+(?:میخوای|میخای|خواستی|خواستین|خواستید)\b.{0,30}\b(?:معرفی\s+کنم|بدم|بفرستم|بگو|پیام)\b",
+    r"\b(?:رباتمون|کانالمون|چنلمون|سایتمون|جشنواره|کد\s+تخفیف|تخفیف\S*)\b",
+    r"\bفروش\s+(?:انواع|سرویس|ویژه|کانفیگ|اشتراک)(?!.{0,30}\bدار(?:ی|ید|ین)\b)",
+    r"\b(?:برات|براتون)\s+(?:فیلتر\s?شکن|کانفیگ|وی\s?پی\s?ان|vpn)\s+(?:تهیه|جور|بخرم)",
+    r"\b(?:گیگ|کانفیگ)\b.{0,20}\b(?:رایگان\s+)?(?:میدم|میدیم|میده)\b",
+    r"^(?!.*\bکسی\b).{0,20}\bدارم\s+(?:از\s+)?.{0,25}\bقیمت\s+(?:مناسب|عالی|خوب)\b",
+    r"\bچرا\s+از\b.{0,40}\b(?:من|ما)\s+نمی(?:گیر|خر)",
+    r"\b(?:دنبال)\b.{0,60}\b(?:هستی|هستین|هستید)\s*\?.{0,160}\b(?:عضو|تست|امتحان|سرعت|کیفیت)\b",
+)
+# Talk about VPNs that asks nobody for one.
+CHATTER_RE = _rx(
+    r"\bالهی\b", r"\bکلی\s+پول\b", r"\bبرات\s+میفرستم\b", r"\bکادو\b", r"\bدر\s+جریان\s+(?:پروکسی|کانفیگ|فیلتر)", r"\bهنر\s+نزد\b",
+    r"\bگفتم\s+ب[هت]", r"^مثل\s", r"\bبت\s*\?*$", r"\bبه\s+(?:vpn|وی\s?پی\s?ان|فیلتر\s?شکن)\s+نیازه\b",
+    r"\bجا\s+داره\s+(?:یه\s+)?سلامی", r"\bیکی\s+بگه\s+(?:فیلتر|وی|کانفیگ)", r"\b(?:خدایا|خداوندا)\b",
+    r"\bمگه\b", r"\b(?:گفتم|گفتی|گفتن)\b.{0,30}\b(?:میخوام|میخواد|بخر|بده)\b", r"\bبه\s?جا(?:ی)?\s+کادو",
+    r"\b(?:نفرستاده\s+بودم|برات\s+فرستادم|فرستادم\s+(?:برات|ببین))\b", r"\bوصل\s+(?:نکردی|کنم\s+براش)\b",
+    r"\b(?:مشتری|پشتیبان)\b.{0,40}\b(?:زنگ|میگه?|پیام)\b", r"\bبهترین\s+شغل\b", r"\bدرعوض\b",
+    r"\bخدا\s?رو\s?شکر", r"\bخداروشکر", r"\bایراد\s+داره\s+حتما", r"\bحتما\s+مشکل\s+داره",
+    r"\bبا\s+(?:فیلتر\s?شکن|vpn|وی\s?پی\s?ان)\s+(?:سرچ|بزن|برو|بیا)\b", r"\bبا\s+استفاده\s+از\s+(?:vpn|وی|فیلتر)",
+    r"\b(?:مثل|مث|مثه)\s+(?:سگ|ساعت|بنز|ادما)", r"\bبهتر\s+جواب\s+میده\b(?!.*\?)",
+    r"\bوصلم\b.{0,40}\b(?:تو|شما)\s+با\b", r"\bراحت\s+وصلم\b", r"\bدو\s+کیلو\b",
+    r"\bنمیخواد\s+که?\b", r"\bبیا\s+(?:برات|بزار)\b", r"\b(?:هزار|روزی)\b.{0,12}\bکانفیگ\s+تست\b",
+    r"\bمیگن\s+باید\b", r"\bکال\s+صدام\b", r"\bبدون\s+نیاز\s+به\s+(?:فیلتر|vpn|وی)", r"\bرو\s+مغز", r"\bمثل\s+فیلم",
+)
+# Mobile data, not a VPN plan: "I burned 40 gigs in two weeks".
+DATA_TALK_RE = _rx(
+    r"مصرف\s?(?:کردم|میکنم|کردیم|داشتم)", r"استفاده\s?(?:میکنم|کردم)", r"\bنت\b", r"پیامک", r"\bتماس\b", r"بسته", r"\bشارژ\b",
+    r"نمیرس[هع]", r"تموم\s+میشه", r"\b(?:هر\s?روز|روزانه|همیشه)\b.{0,30}میخرم", r"میگیرم\b(?!.*\?)", r"\bبگیر\s+برای\b",
 )
 CONTACT_COMMAND_RE = _rx(r"(?:پیام|سفارش)\s+(?:بده|بدین|بدید|بدن|بفرست|بفرستین|بفرستید)\b")
 MESSAGE_URL_RE = _rx(r"(?:[a-z][a-z0-9+.-]*://|(?<!\w)(?:t\.me|telegram\.me)/)\S+")
@@ -389,6 +431,9 @@ def is_seller_offer(normalized: str) -> bool:
         return False
     if re.match(r"(?:فک کن|فکر کن|فرض کن)\b", normalized):
         return False
+    if SELL_INVITE_RE.search(normalized) and not BUY_FIRST_RE.search(normalized) and not re.search(
+            r"\bکسی\b.{0,60}\bدار[هع]\b", normalized):
+        return True
     if (herald_sales.OFFERING.search(normalized) or SELL_OWN_PRODUCT_RE.search(normalized) or SELL_SHARE_RE.search(normalized)) and not BUY_FIRST_RE.search(normalized):
         return True
     if asks_to_buy(normalized):
@@ -419,6 +464,9 @@ def classify_lead(text: str, meta: dict[str, Any] | None = None, *, vpn_context:
     vpn = vpn_subject(norm)
     if is_seller_offer(norm):
         return LeadVerdict(0, "seller", ["عرضهٔ سرویس یا دعوت به خرید"], norm)
+    if re.search(r"(?:t\.me/|telegram\.me/|tg://)proxy\?", text or "", re.I) and not vpn_context and not re.search(
+            r"مدلی|میخوام|میخام|\bدار(?:ی|ید|ین)\b|\bکسی\b", norm):
+        return LeadVerdict(0, "irrelevant", ["خودش پروکسی فرستاده"], norm)
     if any(meta.get(key) for key in ("from_channel", "forwarded_channel", "via_bot", "buttons", "forwarded")):
         return LeadVerdict(0, "irrelevant", ["درخواست مستقیم از فرستنده نیست"], norm)
     if not norm or herald_sales.NO_LEAD.search(norm) or herald_sales.DECLINE.search(norm):
@@ -427,11 +475,16 @@ def classify_lead(text: str, meta: dict[str, Any] | None = None, *, vpn_context:
         return LeadVerdict(0, "irrelevant", ["خطاب به شخص مشخص"], norm)
     if PERSONAL_SERVICE_RE.search(norm) and not BUY_FIRST_RE.search(norm):
         return LeadVerdict(0, "irrelevant", ["دربارهٔ سرویس طرف گفتگو"], norm)
-    if not vpn and (OTHER_PRODUCT_RE.search(norm) or NOT_VPN_CONFIG_RE.search(norm)):
+    if vpn and len(norm) > 220 and not BUY_FIRST_RE.search(norm) and not OWN_CONNECTION_RE.search(norm):
+        return LeadVerdict(0, "seller", ["متن تبلیغاتی بلند"], norm)
+    if vpn and CHATTER_RE.search(norm) and not OWN_CONNECTION_RE.search(norm):
+        return LeadVerdict(0, "irrelevant", ["گپ دربارهٔ فیلترشکن، نه درخواست"], norm)
+    if re.search(r"لینکدونی|استارلینک", norm) or not vpn and (OTHER_PRODUCT_RE.search(norm) or NOT_VPN_CONFIG_RE.search(norm)):
         return LeadVerdict(0, "irrelevant", ["محصول دیگر"], norm)
 
     need = herald_sales.Need.from_text(norm)
-    purchase_shape = bool(
+    data_talk = not vpn and not vpn_context and bool(DATA_TALK_RE.search(norm))
+    purchase_shape = not data_talk and bool(
         need.gb and (need.days or asks_to_buy(norm) or herald_sales.PRICE.search(norm))
         or herald_sales.LOWEST.search(norm) and re.search(r"خرید|بخر|مبلغ|قیمت|پرداخت|چند", norm)
         or herald_sales.PREBUY_TRIAL.search(norm) and re.match(r"^(?:قبل(?: از)? خرید|تست قبل(?: از)? خرید)", norm)
@@ -440,7 +493,10 @@ def classify_lead(text: str, meta: dict[str, Any] | None = None, *, vpn_context:
         or herald_sales.PAYMENT_PROBLEM.search(norm) and "سرویس" in norm
         or herald_sales.FREE.search(norm) and re.fullmatch(r"(?:رایگان|مجانی) (?:میخوام|میخام|میخواهم)[ ?.!]*", norm)
     )
-    connectivity = bool(OWN_CONNECTION_RE.search(norm) or WORKS_Q_RE.search(norm)
+    # Without a VPN word only "what are you connected with?" is about connecting;
+    # "چی کار میکنه" and "ببینم چی جواب میده" are everyday talk.
+    asks_what_works = bool(WORKS_Q_RE.search(norm)) and (vpn or vpn_context or bool(CONNECTED_WITH_RE.search(norm)))
+    connectivity = bool(OWN_CONNECTION_RE.search(norm) or asks_what_works
                         or vpn and CAPABILITY_QUESTION_RE.search(norm)
                         or APP_BLOCKED_RE.search(norm) and asks_to_buy(norm)
                         or herald_sales.QUALITY_TEST.search(norm) and asks_to_buy(norm)
@@ -470,6 +526,7 @@ def classify_lead(text: str, meta: dict[str, Any] | None = None, *, vpn_context:
         category = "reseller"
     elif connectivity and topic == "interest":
         category = "connectivity"
+        topic = "connect"
     else:
         category = LEAD_TOPIC_CATEGORIES.get(topic, "purchase")
     score = 90 if ask else 75
@@ -1020,6 +1077,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("dm_map", "chat_id", "INTEGER"),
     ("dm_map", "incoming", "TEXT"),
     ("dm_map", "owner_msg_id", "INTEGER"),
+    ("dm_map", "at", "TEXT"),
     # lead reports v2: everything needed to re-draw a report and to answer it
     ("vpn_leads", "fmt", "INTEGER DEFAULT 1"),
     ("vpn_leads", "account_id", "INTEGER"),
@@ -1109,6 +1167,9 @@ def limited_allows(data: str, perms: frozenset[str]) -> bool:
         return False
     need = LIMITED_INPUTS.get(base) if route in ("in", "cancel") else LIMITED_ROUTES.get(route)
     return need is not None and (not need or need in perms)
+
+
+AUTO_ACCOUNT_LABEL = re.compile(r"(?:اکانت|حساب) [0-9۰-۹]+")
 
 
 def account_label(account_id: int) -> str:
@@ -1724,6 +1785,37 @@ class Store:
             sql += " WHERE enabled=1"
         return await self.q(sql + " ORDER BY id")
 
+    # What the owner sees as "#1, #2, …". Row ids never restart, so showing them
+    # made a fresh list begin at 72 after the older texts were deleted.
+    _NUMBERED = {
+        "text": "SELECT COUNT(*) FROM ad_texts WHERE enabled=1 AND id<=?1 "
+                "HAVING EXISTS(SELECT 1 FROM ad_texts WHERE enabled=1 AND id=?1)",
+        "template": "SELECT COUNT(*) FROM reply_templates WHERE id<=?1 "
+                    "HAVING EXISTS(SELECT 1 FROM reply_templates WHERE id=?1)",
+        "source": "SELECT COUNT(*) FROM channel_sources WHERE id<=?1 "
+                  "AND kind=(SELECT kind FROM channel_sources WHERE id=?1)",
+    }
+
+    def number(self, kind: str, row_id: int) -> str:
+        """Position in the current list, as text; a deleted row has none."""
+        with self._lock:
+            row = self._conn.execute(self._NUMBERED[kind], (row_id,)).fetchone()
+        return f"#{fa(row[0])}" if row and row[0] else "(حذف‌شده)"
+
+    async def text_by_number(self, number: int) -> sqlite3.Row | None:
+        rows = await self.texts()
+        return rows[number - 1] if 1 <= number <= len(rows) else None
+
+    async def renumber_accounts(self) -> dict[int, str]:
+        """Give accounts still carrying an automatic name consecutive names. -> new labels by id"""
+        changed = {}
+        for position, row in enumerate(await self.accounts(), 1):
+            label = account_label(position)
+            if AUTO_ACCOUNT_LABEL.fullmatch(row["label"] or "") and row["label"] != label or not row["label"]:
+                await self.update_account(row["id"], label=label)
+                changed[row["id"]] = label
+        return changed
+
     async def del_text(self, text_id: int) -> bool:
         cur = await self.ex("UPDATE ad_texts SET enabled=0 WHERE id=?", (text_id,))
         return cur.rowcount > 0
@@ -2313,6 +2405,8 @@ class Store:
                      account_id, sender.id, message_id),
                 )
 
+    COOPERATION_REPEAT_DAYS = 7
+
     async def record_cooperation_lead(
         self, source: Any, message_id: int, sender_id: int, sender_name: str, sender_username: str | None,
         incoming: str, source_url: str, topic_id: int | None,
@@ -2321,9 +2415,12 @@ class Store:
             "INSERT OR IGNORE INTO ai_reply_reviews(kind,account_id,peer_id,message_id,sender_id,sender_name,"
             "sender_username,incoming,source_url,created_at,topic_id,group_title,purchase_priority,scope) "
             "SELECT 'lead',account_id,chat_id,?,?,?,?,?,?,?,?,title,30,'cooperation' FROM channel_sources "
-            "WHERE id=? AND account_id=? AND chat_id=? AND status='active' AND kind='cooperation'",
+            "WHERE id=? AND account_id=? AND chat_id=? AND status='active' AND kind='cooperation' "
+            "AND NOT EXISTS(SELECT 1 FROM ai_reply_reviews r WHERE r.scope='cooperation' AND r.sender_id=? "
+            "AND r.message_id<>? AND r.created_at>=? AND (r.incoming=? OR r.state IN ('sent','sending','uncertain')))",
             (message_id, sender_id, sender_name, sender_username, incoming[:1500], source_url, utcnow(), topic_id,
-             source["id"], source["account_id"], source["chat_id"]),
+             source["id"], source["account_id"], source["chat_id"], sender_id, message_id,
+             (datetime.now(timezone.utc) - timedelta(days=self.COOPERATION_REPEAT_DAYS)).isoformat(timespec="seconds"), incoming[:1500]),
         )
 
     async def record_ai_group_followup(self, account_id: int, group_id: int, sender_id: int,
@@ -2564,7 +2661,7 @@ class Store:
             (session, utcnow(), utcnow()),
         )
         account_id = int(cur.lastrowid or 0)
-        fields.setdefault("label", account_label(account_id))
+        fields.setdefault("label", account_label(len(await self.accounts())))
         await self.update_account(account_id, **fields)
         return account_id
 
@@ -4045,7 +4142,7 @@ class Poster:
             except Exception as e:
                 log.warning("ad %s sent but its bio update failed", text["id"], exc_info=True)
                 await self._account_send_error(e)
-                await self._say(f"⚠️ تبلیغ #{text['id']} ارسال شد، ولی تغییر بایو انجام نشد.")
+                await self._say(f"⚠️ تبلیغ {self.store.number('text', text['id'])} ارسال شد، ولی تغییر بایو انجام نشد.")
         return True, ""
 
     async def _set_ad_bio(self, about: str) -> None:
@@ -5330,7 +5427,13 @@ class Accounts:
             log.warning("could not remove the API credential file for account %s", account_id)
         released = await self.store.release_account_groups(account_id)
         await self.store.update_account(account_id, removed_at=utcnow(), status="removed", enabled=0)
+        await self.renumber()
         return released
+
+    async def renumber(self) -> None:
+        for account_id, label in (await self.store.renumber_accounts()).items():
+            if poster := self.posters.get(account_id):
+                poster.label = label
 
     # -- adding an account from the bot ------------------------------------
 
@@ -5662,6 +5765,10 @@ class Accounts:
         except Exception:
             log.warning("lead notification failed", exc_info=True)
             return False
+
+    def label(self, account_id: int) -> str:
+        poster = self.posters.get(account_id)
+        return getattr(poster, "label", None) or "اکانت قبلی"
 
     async def lead_account_label(self, account_id: int | None) -> str | None:
         """The account's name on a report - only worth showing with several accounts."""
@@ -6011,6 +6118,10 @@ class Bot:
     def __init__(self, client: Any) -> None:
         self.client = client
         self.username: str | None = None
+        self.app: herald_app.Screen | None = None  # messages of the chat shown in the Jarvis app
+
+    def _in_app(self, chat_id: int) -> bool:
+        return self.app is not None and chat_id == herald_app.CHAT_ID
 
     @staticmethod
     def _buttons(markup: Any) -> Any:
@@ -6043,6 +6154,9 @@ class Bot:
     async def send_message(self, chat_id: int, text: str, parse_mode: str | None = None, reply_markup: Any = None,
                            link_preview_options: Any = None, disable_web_page_preview: Any = None,
                            reply_to: int | None = None) -> Message:
+        if self._in_app(chat_id):
+            message_id = self.app.put(text, reply_markup, html=parse_mode == ParseMode.HTML)
+            return Message(self, message_id, TgChat.of(chat_id), text=text)
         sent = await self._call(self.client.send_message(
             chat_id, text, parse_mode="html" if parse_mode == ParseMode.HTML else None,
             buttons=self._buttons(reply_markup), link_preview=self._preview(link_preview_options, disable_web_page_preview),
@@ -6053,6 +6167,9 @@ class Bot:
     async def edit_message_text(self, text: str, chat_id: int, message_id: int, parse_mode: str | None = None,
                                 reply_markup: Any = None, link_preview_options: Any = None,
                                 disable_web_page_preview: Any = None) -> None:
+        if self._in_app(chat_id):
+            self.app.put(text, reply_markup, html=parse_mode == ParseMode.HTML, message_id=message_id)
+            return
         await self._call(self.client.edit_message(
             chat_id, message_id, text, parse_mode="html" if parse_mode == ParseMode.HTML else None,
             buttons=self._buttons(reply_markup), link_preview=self._preview(link_preview_options, disable_web_page_preview),
@@ -6069,9 +6186,14 @@ class Bot:
         raise ValueError("Telegram did not return the new topic")
 
     async def delete_message(self, chat_id: int, message_id: int) -> None:
+        if self._in_app(chat_id):
+            self.app.remove(message_id)
+            return
         await self.client.delete_messages(chat_id, [message_id])
 
     async def send_login_qr(self, chat_id: int, png: io.BytesIO, caption: str, markup: Any) -> int:
+        if self._in_app(chat_id):
+            return self.app.put(caption, markup, image=png.getvalue())
         png.name = "herald-login.png"
         png.seek(0)
         sent = await self._call(self.client.send_file(
@@ -6092,6 +6214,9 @@ class Bot:
         await self._call(self.client.send_file(chat_id, str(voice.path), voice_note=True, caption=caption))
 
     async def download(self, message: Message, destination: Any) -> None:
+        if isinstance(message._raw, bytes):  # uploaded from the app
+            Path(destination).write_bytes(message._raw)
+            return
         await self.client.download_media(message._raw, file=str(destination))
 
     async def set_my_commands(self, commands: list, scope: Any = None) -> None:
@@ -6262,7 +6387,7 @@ _COOP_DEAL = re.compile(
 _COOP_PITCH = re.compile(
     r"خبر\s+فوری|اولین\s+بار\s+در\s+ایران|بهترین\s+(?:انتخاب|پنل)|"
     r"برای\s+خرید\s+(?:کلیک|پیام|پی\s?وی)|جهت\s+خرید|"
-    r"دنبال.{1,60}(?:هستی|هستید|هستین)\b|معرفی\s+(?:سرویس|سرور|پنل)|"
+    r"دنبال.{1,60}(?:هستی|هستید|هستین|میگردی|میگردید)\b|معرفی\s+(?:سرویس|سرور|پنل)|"
     r"پنل.{1,40}موجود.{1,80}(?:پشتیبانی|لوکیشن|بدون|سرعت|تضمین)|"
     r"برای\s+(?:فروشند|نمایند)\w*\s+(?:که|ای\s+که)|"
     r"(?:اگه|اگر).{0,40}(?:بفروشی|میفروشی).{0,45}چرا"
@@ -6275,6 +6400,7 @@ _COOP_DISCUSSION = re.compile(
 )
 _COOP_DIRECT_OFFER = re.compile(
     r"^(?:فروش|واگذاری)\s+(?:یک\s+|یه\s+)?(?:پنل|تانل|تونل)\b|"
+    r"از\s+من\s+پنل\s+(?:میخر|بخر)|^(?:\W*ویژه\s+همکاران)|"
     r"\b(?:پنل|تانل|تونل)\b.{0,35}\b(?:دارم|داریم|میفروشم|میفروشیم|واگذار\s+میکنم)\b"
 )
 _COOP_OFFER = re.compile(
@@ -6282,26 +6408,30 @@ _COOP_OFFER = re.compile(
     r"(?:جذب|اعطا|واگذاری|ارائه)\s+(?:پنل\s+)?نمایند|"
     r"همکاری.{0,14}(?:گیگی|پورسانت)|سود\s+(?:نصف|درصدی)|همه\s+کار\s+از\s+من.{0,30}فروش\s+از\s+تو"
 )
-_COOP_LOCATION = re.compile(r"\b(?:ایران|المان|آلمان|فرانسه|ترکیه|دبی|فنلاند|هلند|انگلیس|امریکا|آمریکا|ارمنستان)\b")
 _COOP_VOLUME = re.compile(r"\d\s*(?:گیگ|ترا|ترابایت|gb|tb)|ترافیک\s+نامحدود")
 
 
+_COOP_SUPPORT = re.compile(
+    r"\b(?:مشکل|ارور|خطا|حل\s+کنم|درست\s+کنم|راهنمایی|اموزش|چجوری|چطوری|تمدید|قطه|قطعه|خرابه|ضعیف\s+میشه|ازت\s+پنل\s+خریدم)\b|"
+    r"\bقیمت\s+فروش\b.{0,20}\bخوبه\b|\bدیتاسنتر\s+نگرد\b"
+)
+_COOP_OTHER = re.compile(r"پنل\s+(?:ساز|پروکسی|dns|اس\s?ام\s?اس)|بات\s+پنل|سورس|اسکریپت|(?:پنل|سرور)\s+(?:بسازم|بزنم|نصب)")
+
+
 def cooperation_replies(text: str) -> tuple[str, ...]:
+    """What Raven, as a supplier, says to a seller. We offer a panel; we never ask for theirs."""
     normalized = normalize_lead_text(MESSAGE_URL_RE.sub(" ", text))
-    if _COOP_UNRELATED.search(normalized):
+    if (_COOP_UNRELATED.search(normalized) or _COOP_OTHER.search(normalized)
+            or re.search(r"پنل\s+(?:نمیخوام|نمیخام|لازم\s+ندارم)", normalized)):
         return ()
     deal = bool(_COOP_DEAL.search(normalized))
     if not deal and (_COOP_PITCH.search(normalized) or _COOP_DISCUSSION.search(normalized)):
         return ()
-    subject = ""
-    for pattern, label in (
+    subject = next((label for pattern, label in (
         (r"\bپنل\s+نمایندگی\b", "پنل نمایندگی"), (r"\b(?:تانل|تونل|tunnel)\b", "تانل"),
         (r"\b(?:پنل|panel)\b", "پنل"), (r"\b(?:عمده|نمایندگی|همکاری|تامین\s?کننده|پورسانت)\b", "همکاری فروش"),
         (r"\bسرور\b", "سرور"),
-    ):
-        if re.search(pattern, normalized):
-            subject = label
-            break
+    ) if re.search(pattern, normalized)), "")
     demand = bool(_COOP_REQUEST.search(normalized) or (
         re.search(r"\b(?:قیمت|تعرفه|شرایط)\b", normalized) and ("؟" in text or "?" in text)
     ))
@@ -6310,30 +6440,35 @@ def cooperation_replies(text: str) -> tuple[str, ...]:
         return ()
     direct_offer = len(normalized) <= 210 and bool(_COOP_DIRECT_OFFER.search(normalized))
     if direct_offer or (deal and _COOP_OFFER.search(normalized)):
-        if subject == "همکاری فروش":
-            return ("شرایط همکاری و تقسیم سود رو می‌گی؟", "برای شروع همکاری چه شرایطی داری؟")
-        return (f"شرایط همکاری برای {subject} چطوره؟", f"حداقل حجم و مدت همکاری برای {subject} چقدره؟")
-    if _COOP_PITCH.search(normalized) or (not demand and not deal) or len(normalized) > 400:
+        # Another seller. Offer to supply them.
+        return (
+            "ما هم پنل نمایندگی و کانفیگ عمده داریم. اگه دنبال یه تأمین‌کنندهٔ دیگه هستی، پیام بده تعرفهٔ همکاری رو بفرستم.",
+            "اگه برای مشتری‌هات تأمین‌کنندهٔ دوم هم می‌خوای، ما پنل نمایندگی می‌دیم. پیام بده تعرفه‌ش رو برات بفرستم.",
+        )
+    buying = bool(BUY_FIRST_RE.search(normalized))
+    if (not buying and (_COOP_PITCH.search(normalized) or _COOP_SUPPORT.search(normalized))
+            or (not demand and not deal) or len(normalized) > 400
+            or subject == "سرور" and not deal):  # we do not sell bare servers
         return ()
+    if subject in ("تانل", "سرور") and "پنل" not in normalized:
+        return (
+            "اگه برای فروش کانفیگ می‌خوای، ما پنل نمایندگی آماده داریم. پیام بده تعرفه و جزئیاتش رو بفرستم.",
+            "ما پنل نمایندگی برای فروش کانفیگ داریم. اگه به کارت میاد، پیام بده تعرفه‌ش رو برات بفرستم.",
+        )
     if subject == "همکاری فروش":
-        return ("چه مدل همکاری‌ای مدنظرته؟", "برای فروش عمده دنبال تأمین سرویس هستی یا نمایندگی؟")
-    if subject in ("تانل", "سرور"):
-        has_location = bool(_COOP_LOCATION.search(normalized))
-        has_volume = bool(_COOP_VOLUME.search(normalized))
-        if has_location and has_volume:
-            return (f"{subject} رو برای چه مدت لازم داری؟", f"برای این {subject} چه ظرفیتی برات مهمه؟")
-        if has_location:
-            return (f"برای {subject} حدود چه حجمی لازم داری؟", f"{subject} رو برای چه مدت و چه مصرفی می‌خوای؟")
-        if has_volume:
-            return (f"برای {subject} چه لوکیشنی مدنظرته؟", f"لوکیشن مدنظرت برای {subject} رو می‌گی؟")
-        return (f"برای {subject} چه لوکیشن و حدود چه حجمی مدنظرته؟",
-                f"{subject} رو برای چه لوکیشن و چه مصرفی می‌خوای؟")
-    if subject == "پنل نمایندگی":
-        if "ربات" in normalized and re.search(r"\b(?:سایت|وب)\b", normalized):
-            return ("مدیریت داخل ربات برات کافیه یا دسترسی پنل وب هم لازم داری؟",
-                    "برای پنل نمایندگی، امکان مدیریت داخل ربات اولویتته یا ورود از سایت؟")
-        return ("برای پنل نمایندگی چه حجم و مدتی می‌خوای؟", "پنل نمایندگی رو برای چه تعداد مشتری می‌خوای؟")
-    return ("چه مدل پنل و حدود چه حجمی مدنظرته؟", "برای پنل چه حجم و مدتی می‌خوای؟")
+        return (
+            "ما به فروشنده‌ها پنل نمایندگی و کانفیگ عمده می‌دیم. پیام بده تعرفه و شرایطش رو بفرستم.",
+            "برای همکاری فروش، پنل نمایندگی داریم. ماهی حدوداً چند گیگ می‌فروشی تا تعرفهٔ مناسبش رو بگم؟",
+        )
+    if _COOP_VOLUME.search(normalized):
+        return (
+            "پنل نمایندگی داریم. پیام بده تعرفهٔ همین حجم رو برات بفرستم.",
+            "داریم. پیام بده تا تعرفه و شرایط پنل رو برای این حجم بگم.",
+        )
+    return (
+        "پنل نمایندگی داریم. حدوداً چند گیگ لازم داری تا تعرفه‌ش رو بگم؟",
+        "ما پنل نمایندگی می‌دیم. پیام بده تعرفه و جزئیاتش رو برات بفرستم.",
+    )
 
 
 def cooperation_lead(text: str) -> bool:
@@ -6813,7 +6948,7 @@ class Control:
         ranked, _ = await self.best_texts()
         if ranked:
             rate, dele, tid, wl, r = ranked[0]
-            lines += ["", f"🏆 کم‌دردسرترین متن (۳۰ روز): #{fa(tid)} {'🔗' if wl else '🚫'} — "
+            lines += ["", f"🏆 کم‌دردسرترین متن (۳۰ روز): {self.store.number('text', tid)} {'🔗' if wl else '🚫'} — "
                           f"{fa(rate, 1)}٪ اخراج · {fa(dele, 1)}٪ پاک‌شده از {fa(r['sent'])} ارسال"]
         texts = await self.store.texts()
         links = await self.store.link_summary()
@@ -6955,6 +7090,8 @@ class Control:
                 self.cfg.control_chat_id, text, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
             )
             await self.store.map_control_msg(msg.message_id, sender.id, account_id)
+            await self.store.ex("UPDATE dm_map SET chat_id=?,incoming=?,at=? WHERE control_msg_id=?",
+                                (self.cfg.control_chat_id, incoming[:1500], utcnow(), msg.message_id))
             for admin_id in list(self.store.panel_admins):
                 if not await self.admin_sees_dm(admin_id, sender.id):
                     continue
@@ -7655,7 +7792,7 @@ class Control:
         if not templates:
             hint += "\n<i>هنوز پاسخ آماده‌ای نیست؛ از پنل ربات › 🔎 سرنخ‌ها › 💬 پاسخ‌های آماده اضافه کن.</i>"
         if lead["ad_text_id"]:
-            hint += f"\n<i>این پیام پاسخ مستقیم به تبلیغ #{fa(lead['ad_text_id'])} است.</i>"
+            hint += f"\n<i>این پیام پاسخ مستقیم به تبلیغ {self.store.number('text', lead['ad_text_id'])} است.</i>"
         return InlineKeyboardMarkup(inline_keyboard=rows), hint
 
     async def _ai_campaign_menu(self, cq: CallbackQuery, lead: Any, page: int) -> None:
@@ -7670,7 +7807,7 @@ class Control:
         rows = [[_b("📋 فقط اطلاعات کلی", f"ld:ai:{gid}:{mid}:0")]]
         for ad in ads[page * per:(page + 1) * per]:
             name = f"@{ad['bio_username']}" if ad["bio_username"] else _short(" ".join((ad["body"] or "").split()), 38)
-            rows.append([_b(f"#{fa(ad['id'])} {name}", f"ld:ai:{gid}:{mid}:{ad['id']}")])
+            rows.append([_b(f"{self.store.number('text', ad['id'])} {name}", f"ld:ai:{gid}:{mid}:{ad['id']}")])
         pager = []
         if page:
             pager.append(_b("« قبلی", f"ld:aip:{gid}:{mid}:{page - 1}"))
@@ -7831,7 +7968,7 @@ class Control:
         offer = self.vpn_desk.offer(topic, approach, normalized, links=links, need=need)
         sent = {turn["draft"] for turn in previous}
         fresh = tuple(option for option in offer.options if option not in sent)
-        if not fresh and topic in ("free", "proxy", "proxy_only", "interest", "post_trial", "trial"):
+        if not fresh and topic in ("free", "proxy", "proxy_only", "interest", "connect", "post_trial", "trial"):
             return None
         return herald_sales.Offer(offer.topic, offer.approach, offer.version, fresh or offer.options, offer.guidance)
 
@@ -7912,8 +8049,7 @@ class Control:
         party = "هرالد" if message.out else "مشتری"
         return f"{party}: {(message.message or '[رسانه یا پیام بدون متن]')[:230]}"
 
-    @staticmethod
-    def ai_review_header(row: Any) -> str:
+    def ai_review_header(self, row: Any) -> str:
         name = _esc(row["sender_name"] or "بدون نام")
         handle = f" · @{_esc(row['sender_username'])}" if row["sender_username"] else ""
         title = "لید گروه" if row["kind"] == "lead" else "پیام خصوصی"
@@ -7925,7 +8061,7 @@ class Control:
             context = f"👥 {group}{topic}\n"
         link = f' · <a href="{_esc(row["source_url"])}">پیام اصلی</a>' if row["source_url"] else ""
         return (f"🤖 <b>پیش‌نویس {title}</b>{link}\n{context}"
-                f"👤 {name}{handle} · <code>{row['sender_id']}</code> · حساب #{row['account_id']}\n"
+                f"👤 {name}{handle} · <code>{row['sender_id']}</code> · {_esc(self.mgr.label(row['account_id']))}\n"
                 f"<blockquote>{_esc(row['incoming'][:850])}</blockquote>")
 
     async def _approved_group_reply_mode(self, account_id: int, chat_id: int, *, verify: bool = False) -> str:
@@ -8202,7 +8338,7 @@ class Control:
             self.cfg.control_chat_id, row["admin_msg_id"], parse_mode=ParseMode.HTML, reply_markup=_kb(*buttons),
         )
 
-    async def on_ai_review(self, cq: CallbackQuery) -> None:
+    async def on_ai_review(self, cq: CallbackQuery) -> str | None:
         if not self._admin_pm(cq.message.chat, cq.from_user) or cq.message.chat.id != self.cfg.control_chat_id:
             return
         _, action, *args = (cq.data or "").split(":")
@@ -8255,7 +8391,7 @@ class Control:
             if action == "sendexact" and not self.reusable_ai_example(row["manual_body"]):
                 await cq.answer("این متن برای بازپخش مناسب نیست. می‌تونی یادگیری لحن رو انتخاب کنی.", show_alert=True)
                 return
-            await self.approve_ai_review(cq, row, manual="exact" if action == "sendexact" else "tone")
+            return await self.approve_ai_review(cq, row, manual="exact" if action == "sendexact" else "tone")
         elif action == "reason" and len(args) == 2 and args[1] in AI_FEEDBACK_REASONS and row["state"] == "rejected":
             await self.store.ex("UPDATE ai_reply_reviews SET feedback=?,reviewed_at=? WHERE id=? AND state='rejected'",
                                 (args[1], utcnow(), review_id))
@@ -8272,7 +8408,7 @@ class Control:
         elif (action in ("send", "private") and (action == "send" or row["kind"] == "lead")
               and row["state"] == "ready" and not row["manual_body"] and self.ai_review_enabled()
               and self.ai_review_sendable(row["draft"], bool(row["sales_topic"]))):
-            await self.approve_ai_review(cq, row, private=action == "private")
+            return await self.approve_ai_review(cq, row, private=action == "private")
         else:
             await cq.answer("این پیشنهاد قبلاً بررسی شده، قدیمی است یا ساخت خودکار خاموش است.", show_alert=True)
 
@@ -8512,7 +8648,7 @@ class Control:
             await cq.message.reply("تنظیمات هوش مصنوعی عوض شد. دوباره پیشنهاد بگیر.")
             return
         gid, mid = lead["group_id"], lead["msg_id"]
-        scope = "اطلاعات رسمی Raven" if sales_offer else (business["name"] if business is not None else (f"تبلیغ #{fa(text_id)}" if campaign else "اطلاعات کلی"))
+        scope = "اطلاعات رسمی Raven" if sales_offer else (business["name"] if business is not None else (f"تبلیغ {self.store.number('text', text_id)}" if campaign else "اطلاعات کلی"))
         mode = await self._approved_group_reply_mode(lead["account_id"], gid)
         destination = "پیوی" if mode == "p" else "گروه"
         preview = await cq.message.reply(
@@ -8720,14 +8856,15 @@ class Control:
             )
             return
         tid = await self.store.add_text(body)
-        await m.answer(f"✅ متن #{tid} اضافه شد.")
+        await m.answer(f"✅ متن {self.store.number('text', tid)} اضافه شد.")
 
     async def cmd_deltext(self, m: Message) -> None:
         arg = (m.text or "").partition(" ")[2].strip()
         if not arg.isdigit():
             await m.answer("مثال: <code>/deltext 3</code>", parse_mode=ParseMode.HTML)
             return
-        ok = await self.store.del_text(int(arg))
+        text = await self.store.text_by_number(int(arg))
+        ok = text is not None and await self.store.del_text(text["id"])
         await m.answer("✅ حذف شد" if ok else "پیدا نشد")
 
     async def cmd_join(self, m: Message) -> None:
@@ -9090,7 +9227,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 🟢 / 🔴 یعنی امروز هنوز جا دارد / به سقف روزانه رسیده
 «۱/۳» یعنی ارسال امروز / سقف روزانه
 🔗 🚫 ❔ یعنی با لینک / بدون لینک / هنوز نامشخص
-[۲] یعنی شماره اکانتی که در این گروه است
+[۲] یعنی ردیف اکانتی که در این گروه است
 
 <b>صفحه هر گروه:</b> سقف روزانه همان گروه (➖ ➕)، لینک (🤖 خودکار / 🔗 همیشه با لینک / 🚫 همیشه بدون لینک)، 🔎 پایش سرنخ، 📌 نگه‌دار و 🚪 خروج.
 
@@ -9428,6 +9565,10 @@ class Panel:
             "ashared": self.r_api_shared,
             "adel": self.r_acc_delete,
             "adel!": self.r_acc_delete_yes,
+            "inbox": self._owner_only(self.r_inbox),
+            "rev": self._owner_only(self.r_review),
+            "revdo": self._owner_only(self.r_review_do),
+            "dms": self._owner_only(self.r_dms),
             "admins": self._owner_only(self.r_admins),
             "admnew": self._owner_only(self.r_admin_invite),
             "adm": self._owner_only(self.r_admin),
@@ -9767,7 +9908,9 @@ class Panel:
             hi = max(lo + 1, int(st.get("gap_max") * factor))
             lines.append(f"ریتم هر اکانت: هر {fa(lo)} تا {fa(hi)} دقیقه  ·  {mode}")
         accounts = await store.accounts()
-        live = [p for p in self.mgr.online() if p.enabled]
+        resting = [a for a in accounts if a["enabled"] and (a["rest_until"] or 0) > time.time()]
+        asleep = {a["id"] for a in resting}
+        live = [p for p in self.mgr.online() if p.enabled and p.account_id not in asleep]
         online = {p.account_id for p in self.mgr.online()}
         down = [a for a in accounts if a["id"] not in online]
         lines += [
@@ -9783,6 +9926,8 @@ class Panel:
             f"   🚪 خروج {fa(s.get('left_groups', 0))}",
             f"✉️ پیام خصوصی {fa(s.get('dm_in', 0))}   ↩️ پاسخ {fa(s.get('dm_out', 0))}",
         ]
+        if resting:
+            lines += ["", "😴 خواب: " + "، ".join(f"{_esc(a['label'])} {self._rest_end(a)}" for a in resting)]
         if s.get("flood_waits"):
             lines.append(f"⚠️ محدودیت تلگرام: {fa(s['flood_waits'])} بار")
         if down:
@@ -9807,6 +9952,7 @@ class Panel:
         toggle = ("▶️ شروع ارسال", "h:toggle") if self.mgr.paused else ("⏸ توقف ارسال", "h:toggle")
         kb = _kb(
             [_b(*toggle), _b("🔄 بروزرسانی", "h:home")],
+            [_b(f"📨 در انتظار جواب ({fa(len(await self._inbox()))})", "h:inbox:0")],
             [_b("📝 متن‌ها", "h:texts:0"), _b("👥 گروه‌ها", "h:groups:0")],
             [_b("📥 صف عضویت", "h:queue"), _b("🎤 ویس‌ها", "h:voices")],
             [_b("📡 کانال‌های منبع", "h:sources:0"), _b("🤝 گروه‌های همکاری", "h:cgroups:0")],
@@ -9817,6 +9963,178 @@ class Panel:
             [_b("🚀 راهنمای شروع از صفر", "h:help:start")] if not texts or not accounts else [],
         )
         return View("\n".join(lines), kb)
+
+    # -- waiting leads and private messages --------------------------------
+
+    INBOX_HOURS = 48
+    INBOX_PER_PAGE = 8
+
+    def _inbox_since(self) -> str:
+        return (datetime.now(timezone.utc) - timedelta(hours=self.INBOX_HOURS)).isoformat(timespec="seconds")
+
+    async def _inbox(self) -> list[Any]:
+        """Unanswered reviews, without first messages that today's rules no longer call a lead."""
+        rows = await self.store.q(
+            "SELECT r.*, l.ad_text_id, l.category AS lead_category FROM ai_reply_reviews r "
+            "LEFT JOIN vpn_leads l ON l.group_id=r.peer_id AND l.msg_id=r.message_id AND r.kind='lead' "
+            "WHERE r.state='ready' AND r.created_at>=? ORDER BY r.id DESC", (self._inbox_since(),),
+        )
+
+        def wanted(r: Any) -> bool:
+            if r["kind"] == "dm" or r["in_reply_to"]:
+                return True
+            if r["scope"] == "cooperation":
+                return bool(cooperation_replies(r["incoming"]))
+            return bool(r["ad_text_id"] or r["lead_category"] == "ad_reply" or classify_lead(r["incoming"]).report)
+
+        seen, out = set(), []
+        for r in rows:
+            key = (r["kind"], r["sender_id"], r["incoming"])
+            if key not in seen and wanted(r):
+                seen.add(key)
+                out.append(r)
+        return out
+
+    async def r_inbox(self, cq, args) -> View:
+        waiting = await self._inbox()
+        total = len(waiting)
+        per = self.INBOX_PER_PAGE
+        pages = max(1, -(-total // per))
+        page = max(0, min(_arg(args, 0), pages - 1))
+        rows = waiting[page * per:(page + 1) * per]
+        lines = ["📨 <b>در انتظار جواب</b>", _SEP,
+                 f"{fa(total)} مورد در {fa(self.INBOX_HOURS)} ساعت اخیر" if total else "چیزی منتظر جواب نیست."]
+        if not self.c.ai_review_enabled():
+            lines.append("⚠️ ساخت خودکار پیشنهاد خاموش است، پس لید تازه اینجا نمی‌آید. از «⚙️ تنظیمات › 🤖» روشنش کن.")
+        buttons = []
+        for r in rows:
+            icon = "🤝" if r["scope"] == "cooperation" else "✉️" if r["kind"] == "dm" else "🔎"
+            buttons.append([_b(f"{icon} {_short(r['sender_name'] or 'کاربر', 14)}: {_short(r['incoming'], 34)}",
+                               f"h:rev:{r['id']}:{page}")])
+        return View("\n".join(lines), _kb(*buttons, self._pager("inbox", page, pages),
+                                          [_b("✉️ پیام‌های خصوصی", "h:dms")],
+                                          [_b("🔄 بروزرسانی", "h:inbox:0"), _b(*HOME_BTN)]))
+
+    async def _review(self, review_id: int) -> Any:
+        rows = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (review_id,))
+        return rows[0] if rows else None
+
+    REVIEW_STATES = {"sent": "✅ جواب داده شد.", "rejected": "👎 پیشنهاد رد شد.", "failed": "⚠️ ارسال نشد.",
+                     "sending": "⏳ در حال ارسال است.", "obsolete": "این مورد دیگر قابل جواب نیست.",
+                     "uncertain": "⚠️ نتیجهٔ ارسال معلوم نیست. خود گفتگو را ببین."}
+
+    async def v_review(self, review_id: int, page: int = 0) -> View:
+        row = await self._review(review_id)
+        if row is None:
+            return View("این مورد دیگر وجود ندارد.", _kb([_b("🔙 در انتظار جواب", f"h:inbox:{page}")]))
+        text, rows = self.c.ai_review_header(row), []
+        at = f"{row['id']}:{page}"
+        if row["state"] != "ready":
+            body = row["sent_body"] or row["draft"]
+            text += (f"\n<blockquote>{_esc(body[:1000])}</blockquote>" if body else "") + "\n" + self.REVIEW_STATES.get(row["state"], "")
+        elif row["manual_body"]:
+            text += f"\n\n<b>جواب تو</b>\n<blockquote>{_esc(row['manual_body'])}</blockquote>"
+            rows = [[_b("📤 فقط ارسال", f"h:revdo:plain:{at}")],
+                    [_b("🎨 ارسال و یادگیری لحن", f"h:revdo:sendtone:{at}")]]
+            if self.c.reusable_ai_example(row["manual_body"]):
+                rows.append([_b("📌 ارسال و ذخیرهٔ عین متن", f"h:revdo:sendexact:{at}")])
+            rows.append([_b("↩️ برگشت به پیشنهاد مدل", f"h:revdo:manualback:{at}")])
+        else:
+            draft = row["draft"] or ""
+            text += (f"\n\n<b>پیشنهاد مدل</b>\n<blockquote>{_esc(draft[:1000])}</blockquote>" if draft
+                     else "\n\n⚠️ مدل پیشنهادی نساخت. جواب خودت را بنویس.")
+            if draft and self.c.ai_review_enabled() and self.c.ai_review_sendable(draft, bool(row["sales_topic"])):
+                send = [_b("✅ پاسخ در گروه" if row["kind"] == "lead" else "✅ تأیید و ارسال", f"h:revdo:send:{at}")]
+                if row["kind"] == "lead":
+                    send.append(_b("✉️ پاسخ در پیوی", f"h:revdo:private:{at}"))
+                rows.append(send)
+            rows.append([_b("✍️ جواب خودم", f"h:in:revans:{row['id']}"), _b("👎 نامناسب", f"h:revdo:reject:{at}")])
+            if row["kind"] == "lead" and row["scope"] != "cooperation":
+                rows.append([_b("🚫 اصلاً لید نبود", f"h:revdo:notlead:{at}")])
+        return View(text, _kb(*rows, [_b("🔙 در انتظار جواب", f"h:inbox:{page}"), _b(*HOME_BTN)]))
+
+    async def r_review(self, cq, args) -> View:
+        return await self.v_review(_arg(args, 0), _arg(args, 1))
+
+    async def r_review_do(self, cq, args) -> View:
+        """Press the matching button of the card in the owner's Telegram chat, so both stay the same."""
+        action, review_id, page = args[0] if args else "", _arg(args, 1), _arg(args, 2)
+        row = await self._review(review_id)
+        if row is None or row["state"] != "ready":
+            view = await self.v_review(review_id, page)
+            view.toast = "این مورد قبلاً بررسی شده."
+            return view
+        notes: list[str] = []
+
+        async def note(text: str | None, alert: bool) -> None:
+            if text and text != "در حال ارسال…":
+                notes.append(text)
+
+        if action == "notlead":
+            await self.store.save_lead_feedback(row["peer_id"], row["message_id"], "irrelevant", cq.from_user.id)
+            action = "reject"
+        data = f"ar:{action}:{review_id}"
+        if action in ("sendtone", "sendexact", "manualback"):
+            data += f":{row['manual_input_id']}"
+        card = CallbackQuery(data, cq.from_user,
+                             Message(self.bot, row["admin_msg_id"] or 0, TgChat(self.cfg.control_chat_id)), answer=note)
+        if action == "plain":
+            body = row["manual_body"]
+            await self.store.ex("UPDATE ai_reply_reviews SET manual_body=NULL,manual_by=NULL,manual_input_id=NULL "
+                                "WHERE id=? AND state='ready'", (review_id,))
+            status = await self.c.approve_ai_review(card, await self._review(review_id), own_body=body) if body else None
+            if status is None:  # nothing left: keep what was typed
+                await self.store.ex(
+                    "UPDATE ai_reply_reviews SET manual_body=?,manual_by=?,manual_input_id=? WHERE id=? AND state='ready'",
+                    (body, row["manual_by"], row["manual_input_id"], review_id))
+        elif action in ("send", "private", "reject", "sendtone", "sendexact", "manualback"):
+            status = await self.c.on_ai_review(card)
+        else:
+            return View(toast="نامعتبر", alert=True)
+        view = await self.v_review(review_id, page)
+        sending = action not in ("reject", "manualback")
+        view.toast = status or (notes[-1] if notes else "ارسال نشد. علتش در پیوی ربات آمده." if sending else "")
+        view.alert = sending and not (status or "").startswith("✅")
+        return view
+
+    async def _take_review_answer(self, m: Message, arg: str) -> tuple[View, bool]:
+        row = await self._review(_arg([arg], 0))
+        body = (m.text or "").strip()
+        if row is None or row["state"] != "ready":
+            return await self.v_review(_arg([arg], 0)), True
+        if not body or len(body) > LeadAI.MAX_REPLY_LENGTH:
+            return View("یک متن تا ۸۰۰ کاراکتر بفرست."), False
+        if row["kind"] != "dm" and AD_LINK_RE.search(body):
+            return View("برای گروه، جواب باید بدون لینک و @آیدی باشد."), False
+        await self.store.ex("UPDATE ai_reply_reviews SET manual_body=?,manual_by=?,manual_input_id=? WHERE id=? AND state='ready'",
+                            (body, m.from_user.id, time.time_ns() // 1_000_000, row["id"]))
+        return await self.v_review(row["id"]), True
+
+    async def r_dms(self, cq, args) -> View:
+        rows = await self.store.q(
+            "SELECT * FROM dm_map WHERE control_msg_id IN (SELECT MAX(control_msg_id) FROM dm_map "
+            "WHERE chat_id=? AND incoming IS NOT NULL GROUP BY account_id,user_id) ORDER BY control_msg_id DESC LIMIT 15",
+            (self.cfg.control_chat_id,),
+        )
+        lines, buttons = ["✉️ <b>آخرین پیام‌های خصوصی</b>", _SEP], []
+        if not rows:
+            lines.append("هنوز پیامی ثبت نشده. پیام‌های تازه اینجا می‌آیند.")
+        for number, r in enumerate(rows, 1):
+            known = await self.store.q("SELECT name,username FROM dm_threads WHERE user_id=?", (r["user_id"],))
+            name = (known[0]["name"] if known else "") or str(r["user_id"])
+            lines.append(f"{fa(number)}. <b>{_esc(name)}</b> · {_esc(self.mgr.label(r['account_id']))} · {ago(r['at'])}\n"
+                         f"<blockquote>{_esc(_short(r['incoming'] or '[بدون متن]', 180))}</blockquote>")
+            buttons.append([_b(f"↩️ جواب به {_short(name, 24)}", f"h:in:dmans:{r['control_msg_id']}")])
+        return View("\n".join(lines), _kb(*buttons, [_b("🔄 بروزرسانی", "h:dms"), _b("🔙 در انتظار جواب", "h:inbox:0")]))
+
+    async def _take_dm_answer(self, m: Message, arg: str) -> tuple[View, bool]:
+        found = await self.store.user_for_control_msg(_arg([arg], 0))
+        if not (m.text or "").strip():
+            return View("متن جواب را بفرست."), False
+        if found is None or not await self.store.knows_user(found[0]):
+            return View("این گفتگو پیدا نشد."), True
+        await self.c._send_dm_answer(m, *found)  # says itself how it went
+        return View("", None), True
 
     async def r_home(self, cq, args) -> View:
         return await self.v_home()
@@ -9867,8 +10185,10 @@ class Panel:
             lines += ["", f"✅ موفقیت ارسال امروز: <b>{fa(rate)}٪</b>  ({fa(bad)} خطا)"]
         lines += [
             "",
-            "<b>کل</b>",
-            f"👥 گروه فعال {fa(live)}   🚪 خارج‌شده {fa(len(rows) - live)}",
+            f"👥 الان عضو <b>{fa(live)}</b> گروه",
+            "",
+            "<b>از روز اول تا حالا</b> (شامل اکانت‌های حذف‌شده)",
+            f"🚪 گروه‌های ترک‌شده {fa(len(rows) - live)}",
             f"✅ عضویت موفق {fa(q.get('joined', 0))}   ❌ ناموفق {fa(q.get('failed', 0))}",
             "",
             f"💾 رم مصرفی ربات: {fa(round(rss_mb()))} مگابایت",
@@ -10051,7 +10371,7 @@ class Panel:
             ]
         else:
             lines.append("هنوز پاسخی نیست. با «➕ افزودن پاسخ» اولین را بساز.")
-        buttons = [[_b(f"#{fa(r['id'])}  {_short(r['body'], 28)}  ·  {fa(r['uses'] or 0)}×", f"h:tpl:{r['id']}")]
+        buttons = [[_b(f"{self.store.number('template', r['id'])}  {_short(r['body'], 28)}  ·  {fa(r['uses'] or 0)}×", f"h:tpl:{r['id']}")]
                    for r in rows[:20]]
         kb = _kb(*buttons, [_b("➕ افزودن پاسخ", "h:in:tpl")], [_b("🔙 سرنخ‌ها", "h:leads"), _b(*HOME_BTN)])
         return View("\n".join(lines), kb)
@@ -10065,7 +10385,7 @@ class Panel:
             view = await self.v_templates()
             view.toast, view.alert = "این پاسخ دیگر وجود ندارد.", True
             return view
-        text = (f"💬 <b>پاسخ آماده #{fa(t['id'])}</b>\nاستفاده‌شده: {fa(t['uses'] or 0)} بار\n\n"
+        text = (f"💬 <b>پاسخ آماده {self.store.number('template', t['id'])}</b>\nاستفاده‌شده: {fa(t['uses'] or 0)} بار\n\n"
                 f"<blockquote>{_esc(t['body'])}</blockquote>")
         kb = _kb([_b("🗑 حذف این پاسخ", f"h:tpldel:{t['id']}")], [_b("🔙 پاسخ‌ها", "h:tpls"), _b(*HOME_BTN)])
         return View(text, kb)
@@ -10104,7 +10424,7 @@ class Panel:
             if not usable_nolink and links["no"]:
                 lines += ["", f"⚠️ هیچ متن بدون لینکی نداری؛ در {fa(links['no'])} گروه بدون لینک چیزی ارسال نمی‌شود."]
             elif missing:
-                lines += ["", "ℹ️ نسخه بدون لینک ندارند: " + "، ".join(f"#{fa(r['id'])}" for r in missing[:10])]
+                lines += ["", "ℹ️ نسخه بدون لینک ندارند: " + "، ".join(self.store.number('text', r['id']) for r in missing[:10])]
             lines += ["", "<i>هر متن دو نسخه دارد: با لینک برای گروه‌هایی که لینک آزاد است، بدون لینک برای بقیه. "
                           "ربات خودش تشخیص می‌دهد کجا کدام را بفرستد. روی هر متن بزن تا ببینی، ویرایش یا حذفش کنی. "
                           "🛑 = اخراج/سکوت بعد از ارسال همین متن (۳۰ روز اخیر).</i>"]
@@ -10120,13 +10440,13 @@ class Panel:
             k = results.get((r["id"], tab == "l"), {}).get("kicked", 0)
             kicked = f" · 🛑{fa(k)}" if k else ""
             if tab == "l":
-                label = f"#{fa(r['id'])}  {_short(r['body'], 22)}  ·  {fa(r['times_sent'] or 0)}×{kicked}"
+                label = f"{self.store.number('text', r['id'])}  {_short(r['body'], 22)}  ·  {fa(r['times_sent'] or 0)}×{kicked}"
             elif r["body_nolink"]:
-                label = f"#{fa(r['id'])}  {_short(r['body_nolink'], 22)}  ·  {fa(r['sent_nolink'] or 0)}×{kicked}"
+                label = f"{self.store.number('text', r['id'])}  {_short(r['body_nolink'], 22)}  ·  {fa(r['sent_nolink'] or 0)}×{kicked}"
             elif nolink_body(r):
-                label = f"#{fa(r['id'])}  (همان متن؛ لینک ندارد)  ·  {fa(r['sent_nolink'] or 0)}×"
+                label = f"{self.store.number('text', r['id'])}  (همان متن؛ لینک ندارد)  ·  {fa(r['sent_nolink'] or 0)}×"
             else:
-                label = f"#{fa(r['id'])}  ⚠️ ندارد — بزن تا اضافه کنی"
+                label = f"{self.store.number('text', r['id'])}  ⚠️ ندارد — بزن تا اضافه کنی"
             buttons.append([_b(label, f"h:text:{r['id']}:{page}:{tab}")])
         kb = _kb(
             tabs if rows else [],
@@ -10159,12 +10479,12 @@ class Panel:
         for i, (rate, dele, tid, wl, r) in enumerate(ranked[:12]):
             badge = medals[i] if i < 3 else f"{fa(i + 1)}."
             kind = "🔗" if wl else "🚫"
-            lines.append(f"{badge} #{fa(tid)} {kind} — 🛑 {fa(rate, 1)}٪ · 🗑 {fa(dele, 1)}٪ · {fa(r['sent'])} ارسال")
-            buttons.append([_b(f"{badge} متن #{fa(tid)} {kind}", f"h:text:{tid}:0:{'l' if wl else 'n'}")])
+            lines.append(f"{badge} {self.store.number('text', tid)} {kind} — 🛑 {fa(rate, 1)}٪ · 🗑 {fa(dele, 1)}٪ · {fa(r['sent'])} ارسال")
+            buttons.append([_b(f"{badge} متن {self.store.number('text', tid)} {kind}", f"h:text:{tid}:0:{'l' if wl else 'n'}")])
         if not ranked:
             lines.append("هنوز هیچ نسخه‌ای ۲۰ ارسال نداشته؛ چند روز بعد دوباره ببین.")
         if thin:
-            lines += ["", "<i>داده کم: " + "، ".join(f"#{fa(t)} {'🔗' if w else '🚫'} ({fa(r['sent'])})" for t, w, r in thin[:10]) + "</i>"]
+            lines += ["", "<i>داده کم: " + "، ".join(f"{self.store.number('text', t)} {'🔗' if w else '🚫'} ({fa(r['sent'])})" for t, w, r in thin[:10]) + "</i>"]
         kb = _kb(*buttons[:8], [_b("🔙 متن‌ها", "h:texts:0"), _b(*HOME_BTN)])
         return View("\n".join(lines), kb)
 
@@ -10185,7 +10505,7 @@ class Panel:
         results = await self.store.text_results()
         lines = [header] if header else []
         lines += [
-            f"📝 <b>متن #{fa(r['id'])}</b>   <i>ساخته‌شده {ago(r['created_at'])}</i>",
+            f"📝 <b>متن {self.store.number('text', r['id'])}</b>   <i>ساخته‌شده {ago(r['created_at'])}</i>",
             "",
             f"🔗 <b>با لینک</b> — {fa(r['times_sent'] or 0)} بار ارسال",
             self._numbers(results.get((text_id, True))),
@@ -10213,7 +10533,7 @@ class Panel:
             rows.append([_b("🗑 حذف نسخه بدون لینک", f"h:tdeln:{text_id}:{page}")])
         rows.append([_b("👤 تنظیم آی‌دی بایو", f"h:in:tbio:{text_id}")])
         rows.append([_b("🎯 اطلاعات و هدف این تبلیغ", f"h:in:adfacts:{text_id}")])
-        rows.append([_b(f"🗑 حذف کل متن #{fa(text_id)}", f"h:tdel:{text_id}:{page}")])
+        rows.append([_b(f"🗑 حذف کل متن {self.store.number('text', text_id)}", f"h:tdel:{text_id}:{page}")])
         rows.append([_b("🔙 متن‌ها", f"h:texts:{page}:{tab}"), _b(*HOME_BTN)])
         return View("\n".join(lines), _kb(*rows))
 
@@ -10229,7 +10549,7 @@ class Panel:
         r = await self.store.text_by_id(tid)
         if r is None or not r["body_nolink"]:
             return await self.r_text(cq, args)
-        text = (f"🗑 <b>حذف نسخه بدون لینکِ متن #{fa(tid)}</b>\n\n"
+        text = (f"🗑 <b>حذف نسخه بدون لینکِ متن {self.store.number('text', tid)}</b>\n\n"
                 f"<blockquote>{_esc(_short(r['body_nolink'], 300))}</blockquote>\n\n"
                 "نسخه با لینک می‌ماند. مطمئنی؟")
         return View(text, _kb([_b("✅ بله، حذف کن", f"h:tdeln!:{tid}:{page}"), _b("✖️ انصراف", f"h:text:{tid}:{page}:n")]))
@@ -10247,7 +10567,7 @@ class Panel:
         if r is None:
             return await self.r_text(cq, args)
         text = (
-            f"🗑 <b>حذف کل متن #{fa(tid)}</b> (هر دو نسخه)\n\n"
+            f"🗑 <b>حذف کل متن {self.store.number('text', tid)}</b> (هر دو نسخه)\n\n"
             f"<blockquote>{_esc(_short(r['body'], 300))}</blockquote>\n\n"
             "مطمئنی؟"
         )
@@ -10259,6 +10579,7 @@ class Panel:
 
     async def r_tdel_yes(self, cq, args) -> View:
         tid, page = _arg(args, 0), _arg(args, 1)
+        number = self.store.number("text", tid)
         ok = await self.store.del_text(tid)
         remaining = await self.store.texts()
         view = await self.v_texts(page)
@@ -10267,7 +10588,7 @@ class Panel:
         elif not remaining and not self.mgr.paused:
             view.toast, view.alert = "حذف شد. این آخرین متن بود؛ تا متن جدید اضافه نکنی چیزی ارسال نمی‌شود.", True
         else:
-            view.toast = f"🗑 متن #{fa(tid)} حذف شد"
+            view.toast = f"🗑 متن {number} حذف شد"
         return view
 
     # -- groups ---------------------------------------------------------
@@ -10287,22 +10608,23 @@ class Panel:
         lines += [
             "👥 <b>گروه‌ها</b>",
             _SEP,
-            f"{fa(len(live))} فعال   ·   {fa(gone)} خارج‌شده",
+            f"الان در <b>{fa(len(live))}</b> گروه عضو هستیم",
         ]
         if live:
             lines += ["", "<i>روی هر گروه بزن تا جزئیات و تنظیماتش باز شود.\n"
                           "عدد کنار نام = ارسال امروز / سقف روزانه · 🔗 با لینک · 🚫 بدون لینک · ❔ نامشخص</i>"]
         else:
             lines += ["", "هنوز گروهی نیست. با «➕ افزودن گروه» لینک بفرست."]
-        multi = len(await self.store.accounts()) > 1
+        positions = {a["id"]: fa(n) for n, a in enumerate(await self.store.accounts(), 1)}
+        multi = len(positions) > 1
         if live and multi:
-            lines.append("<i>عدد داخل [ ] = شماره اکانتِ صاحب گروه</i>")
+            lines.append("<i>عدد داخل [ ] = ردیف اکانتِ صاحب گروه در «👤 اکانت‌ها»</i>")
         buttons = []
         for g in live[page * per:(page + 1) * per]:
             limit = g["daily_limit"] or default
             done = today.get(g["chat_id"], 0)
             dot = "🔴" if done >= limit else "🟢"
-            tag = f"[{fa(g['account_id'] or 1)}] " if multi else ""
+            tag = f"[{positions.get(g['account_id'] or 1, '؟')}] " if multi else ""
             lm = g["link_mode"] or "auto"
             link = "🔗" if lm == "on" or (lm == "auto" and g["links_ok"] == 1) else (
                 "🚫" if lm == "off" or (lm == "auto" and g["links_ok"] == 0) else "❔")
@@ -10617,6 +10939,7 @@ class Panel:
             lines.append(f"هنوز {noun}ی ثبت نشده.")
         for source in sources[page * per_page:(page + 1) * per_page]:
             sid = source["id"]
+            number = self.store.number("source", sid)
             status = {
                 "pending": "⏳ در صف عضویت", "active": "✅ در حال پایش",
                 "requested": "📨 منتظر تأیید عضویت", "failed": "⚠️ متوقف",
@@ -10626,14 +10949,14 @@ class Panel:
                 if not poster or not poster.enabled or not poster.online:
                     status = "⏸ اکانت پایش آفلاین یا غیرفعال است"
             title = source["title"] or source["link"]
-            lines.append(f"\n<b>#{fa(sid)} · {_esc(_short(title, 95))}</b>\n{status}")
+            lines.append(f"\n<b>{number} · {_esc(_short(title, 95))}</b>\n{status}")
             if source["title"]:
                 lines.append(f"<code>{_esc(_short(source['link'], 100))}</code>")
             if source["error"]:
                 lines.append(_esc(source["error"]))
-            buttons = [_b(f"🗑 حذف #{fa(sid)}", f"h:{remove}:{sid}:{page}")]
+            buttons = [_b(f"🗑 حذف {number}", f"h:{remove}:{sid}:{page}")]
             if source["status"] == "failed":
-                buttons.append(_b(f"🔁 تلاش دوباره #{fa(sid)}", f"h:{retry}:{sid}:{page}"))
+                buttons.append(_b(f"🔁 تلاش دوباره {number}", f"h:{retry}:{sid}:{page}"))
             rows.append(buttons)
         rows.append(self._pager(route, page, pages))
         rows.append([_b("🔄 بروزرسانی", f"h:{route}:{page}"), _b(*HOME_BTN)])
@@ -10972,12 +11295,12 @@ class Panel:
         if not items:
             lines.append("روی یک پیش‌نویس «جواب خودم» رو بزن و جوابت رو بفرست تا اینجا ذخیره بشه.")
         buttons = []
-        for item in items:
+        for position, item in enumerate(items, page * per + 1):
             kind = "بازپخش عین متن" if item["mode"] == "exact" else "یادگیری لحن"
             review_id = item["review_id"]
-            lines.append(f"#{fa(review_id)} · {kind}\n<blockquote>{_esc(_short(item['body'], 530))}</blockquote>")
+            lines.append(f"#{fa(position)} · {kind}\n<blockquote>{_esc(_short(item['body'], 530))}</blockquote>")
             if item["mode"] == "exact":
-                buttons.append([_b(f"فقط لحن #{fa(review_id)}", f"h:aiexstyle:{review_id}:{page}")])
+                buttons.append([_b(f"فقط لحن #{fa(position)}", f"h:aiexstyle:{review_id}:{page}")])
         return View("\n".join(lines), _kb(*buttons, self._pager("aiex", page, pages),
                                              [_b("🔙 هوش مصنوعی لید", "h:setc:ai")]))
 
@@ -11100,6 +11423,8 @@ class Panel:
     # -- typed input: "send me a text / link / voice" --------------------
 
     PROMPTS = {
+        "revans": ("✍️ <b>جواب خودم</b>", "جوابت را بنویس. قبل از ارسال یک بار نشانت می‌دهم."),
+        "dmans": ("↩️ <b>جواب پیام خصوصی</b>", "متن جواب را بفرست. از همان اکانتی که پیام گرفته ارسال می‌شود."),
         "coopgroup": ("🤝 <b>افزودن گروه همکاری</b>",
                       "آیدی، لینک دعوت یا شناسهٔ عددی گروه را بفرست. می‌توانی چند گروه را در یک پیام، "
                       "هرکدام در یک خط بفرستی."),
@@ -11172,6 +11497,11 @@ class Panel:
     }
     STEP_LABEL = {"tnl": "⏭ بعداً اضافه می‌کنم", "radar": "✔️ پایان"}
 
+    def waiting_for(self, chat_id: int, user_id: int) -> str | None:
+        """The open prompt in this chat, if it has not run out."""
+        mode, expires, _ = self._waiting.get((chat_id, user_id), ("", 0.0, 0))
+        return mode if mode and time.monotonic() <= expires else None
+
     def is_awaited(self, m: Message) -> bool:
         """aiogram filter: is this message the answer to an open prompt?"""
         if m.from_user is None:
@@ -11197,6 +11527,8 @@ class Panel:
         if base not in self.PROMPTS:
             return View(toast="نامعتبر", alert=True)
         now = ""
+        if base in ("revans", "dmans") and cq.from_user.id != self.cfg.control_chat_id:
+            return View(toast="این بخش فقط برای مدیر اصلی است.", alert=True)
         if base == "accountapi":
             if not self.c._admin_pm(cq.message.chat, cq.from_user):
                 return View(toast="دسترسی ندارید", alert=True)
@@ -11226,7 +11558,7 @@ class Panel:
         )
         title, body = self.PROMPTS[base]
         if base == "accountapi":
-            title += f" · {_esc(row['label'])} (#{row['id']})"
+            title += f" · {_esc(row['label'])} "
         text = (
             f"{title}\n{_SEP}\n{body}{current}\n\n"
             f"<i>تا {fa(self.INPUT_TTL // 60)} دقیقه منتظر می‌مانم. "
@@ -11242,6 +11574,10 @@ class Panel:
             if mode == "tnl":
                 view.toast = "⏭ بعداً از صفحه همین متن «➕ افزودن بدون لینک» را بزن"
                 return view
+        elif mode == "revans":
+            view = await self.v_review(_arg([arg], 0))
+        elif mode == "dmans":
+            view = await self.r_dms(cq, [])
         elif mode == "text":
             view = await self.v_texts(0)
         elif mode == "join":
@@ -11283,6 +11619,8 @@ class Panel:
             "tedl": lambda m, a: self._take_text_version(m, a, "tedl"),
             "tedn": lambda m, a: self._take_text_version(m, a, "tedn"),
             "tbio": self._take_text_bio,
+            "revans": self._take_review_answer,
+            "dmans": self._take_dm_answer,
             "adfacts": self._take_lead_ai_context,
             "join": lambda m, a: self._take_links(m),
             "source": lambda m, a: self._take_sources(m),
@@ -11352,11 +11690,11 @@ class Panel:
         tid = await self.store.add_text(body)
         if not AD_LINK_RE.search(body):
             view = await self.v_text(tid, 0, header=(
-                f"✅ <b>متن #{fa(tid)} ذخیره شد.</b>\nℹ️ لینک یا آیدی ندارد، پس همین متن در گروه‌های بدون لینک هم "
+                f"✅ <b>متن {self.store.number('text', tid)} ذخیره شد.</b>\nℹ️ لینک یا آیدی ندارد، پس همین متن در گروه‌های بدون لینک هم "
                 "فرستاده می‌شود و نسخه دوم لازم نیست.\n"))
             return view, True
         title, body_text = self.PROMPTS["tnl"]
-        return View(f"✅ <b>نسخه با لینکِ متن #{fa(tid)} ذخیره شد.</b>\n\n{title}\n{_SEP}\n{body_text}"), f"tnl:{tid}"
+        return View(f"✅ <b>نسخه با لینکِ متن {self.store.number('text', tid)} ذخیره شد.</b>\n\n{title}\n{_SEP}\n{body_text}"), f"tnl:{tid}"
 
     async def _take_text_version(self, m: Message, arg: str, mode: str) -> tuple[View, bool]:
         tid = _arg([arg], 0)
@@ -11371,7 +11709,7 @@ class Panel:
                 return View(f"⚠️ این متن هنوز لینک یا آیدی دارد: <code>{_esc(found.group(0)[:60])}</code>\n"
                             "نسخه بدون لینک نباید هیچ لینک یا آیدی @ داشته باشد. اصلاحش کن و دوباره بفرست."), False
             await self.store.set_text(tid, nolink=body)
-            header = (f"✅ <b>متن #{fa(tid)} کامل شد</b> (هر دو نسخه).\n" if mode == "tnl"
+            header = (f"✅ <b>متن {self.store.number('text', tid)} کامل شد</b> (هر دو نسخه).\n" if mode == "tnl"
                       else "✏️ <b>نسخه بدون لینک ذخیره شد.</b>\n")
             return await self.v_text(tid, 0, "n", header=header), True
         await self.store.set_text(tid, link=body)
@@ -11505,7 +11843,7 @@ class Panel:
         if len(body) > 3000:
             return View("⚠️ خیلی طولانی است؛ حداکثر ۳۰۰۰ حرف."), False
         tid = await self.store.add_template(body)
-        return await self.v_templates(header=f"✅ <b>پاسخ #{fa(tid)} ذخیره شد.</b>\n"), True
+        return await self.v_templates(header=f"✅ <b>پاسخ {self.store.number('template', tid)} ذخیره شد.</b>\n"), True
 
     async def _take_free_text(self, m: Message) -> tuple[View, bool]:
         body = (m.text or m.caption or "").strip()
@@ -11555,6 +11893,10 @@ class Panel:
 
     # -- accounts -------------------------------------------------------
 
+    @staticmethod
+    def _rest_end(row: sqlite3.Row) -> str:
+        return "تا " + _until(datetime.fromtimestamp(row["rest_until"], timezone.utc).isoformat(timespec="seconds"))
+
     def _acc_state(self, row: sqlite3.Row) -> tuple[str, str]:
         """(icon, text) for an account's current state."""
         poster = self.mgr.posters.get(row["id"])
@@ -11585,7 +11927,10 @@ class Panel:
             lines += ["", "هنوز اکانتی نیست. با «➕ افزودن اکانت» شروع کن."]
         buttons = []
         for r in rows:
-            icon, _ = self._acc_state(r)
+            icon, state = self._acc_state(r)
+            who = " · ".join(filter(None, [_esc(r["name"] or ""), f"@{_esc(r['username'])}" if r["username"] else ""]))
+            lines.append(f"\n{icon} <b>{_esc(r['label'])}</b>" + (f" · {who}" if who else "") + f"\n{state}"
+                         + (f" {self._rest_end(r)}" if icon == "😴" else ""))
             o = ov.get(r["id"], {})
             poster = self.mgr.posters.get(r["id"])
             speed = ""
@@ -12228,6 +12573,15 @@ async def _cancel_all(*tasks: asyncio.Task) -> None:
         log.error("%s tasks did not stop in time", len(pending))
 
 
+async def _app_door(door: herald_app.AppDoor, path: str) -> None:
+    """The Jarvis app is an extra: a problem with its socket must not stop Herald."""
+    try:
+        await door.run(path, os.getenv("HERALD_APP_GROUP", "").strip())
+    except Exception:
+        log.exception("the Jarvis app cannot reach this Herald")
+        await asyncio.Event().wait()
+
+
 async def _watch_control_bot(client: Any) -> None:
     await client.run_until_disconnected()
     # Without its panel the bot would keep posting with nobody able to stop it.
@@ -12253,6 +12607,7 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
 
     # Every account connects on its own. One with a broken session is
     # reported in the panel instead of stopping the whole bot.
+    await store.renumber_accounts()
     await mgr.start_all()
     await control.setup_commands()
 
@@ -12285,6 +12640,9 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
             _watch_control_bot(bot_client),
         )
     ]
+    if app_socket := os.getenv("HERALD_APP_SOCKET", "").strip():
+        door = herald_app.AppDoor(control, SimpleNamespace(TgUser=TgUser, TgChat=TgChat, Message=Message, CallbackQuery=CallbackQuery))
+        services.append(asyncio.create_task(_app_door(door, app_socket)))
     try:
         await asyncio.gather(*services)
     finally:

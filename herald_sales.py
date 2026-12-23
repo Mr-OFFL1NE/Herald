@@ -70,7 +70,7 @@ RESELLER_ACTIVE = re.compile(r"مشتری\s?دارم|مشتریام|مشتریه
 PRIORITIES = {"buy": 40, "price": 40, "value": 40, "budget": 40, "lowest": 40, "compare": 35,
               "reseller_terms": 35, "reseller_bot": 35, "reseller_discover": 30, "reseller_margin": 30,
               "reseller_active": 35, "reseller": 30, "reseller_start": 30,
-              "reseller_growth": 30, "trial": 25, "interest": 20, "objection": 20, "support": 15, "support_check": 10,
+              "reseller_growth": 30, "trial": 25, "interest": 20, "connect": 20, "objection": 20, "support": 15, "support_check": 10,
               "free": 5, "proxy": 5}
 FACT_TOKEN = re.compile(r"@[A-Za-z][A-Za-z0-9_]{4,31}|«(?:[A-Za-z][A-Za-z0-9_]{4,31}|ریون|جارویس|کانال ریون|پشتیبانی|پنل تحت وب|خرید از کیف پول|خرید سرویس|تست رایگان|درخواست نمایندگی|سرویس‌های من|تمدید سرویس)»")
 LOCKED_TOKEN = re.compile(r"\[F[1-9][0-9]*\]")
@@ -253,8 +253,9 @@ def decision(text: str, *, vpn: bool, only_proxy: bool, previous_reply: str = ""
     if FREE.fullmatch(text.strip(" ?")) or (FREE.search(text) and re.search(r"میخوا|میخا", text) and not TRIAL.search(text)):
         return "free"
     if (
-        direct and previous_topic in ("interest", "choice") and FREE_CHOICE.fullmatch(text.strip(" ?!."))
-        and FREE.search(previous_reply) and " یا " in previous_reply and re.search(r"خرید|پولی", previous_reply)
+        direct and previous_topic in ("interest", "choice", "connect") and FREE_CHOICE.fullmatch(text.strip(" ?!."))
+        and FREE.search(previous_reply) and (previous_topic == "connect" or " یا " in previous_reply)
+        and re.search(r"خرید|پولی", previous_reply)
     ):
         return "free"
     if LOWEST.search(text):
@@ -566,5 +567,7 @@ class SalesDesk:
         if topic == "reseller_terms" and example and (need.gb, need.days) == (example["gb"], example["days"]):
             body = f"برای {fa(need.gb)} گیگ {fa(need.days)} روزه، هزینهٔ تأمین فعلی {fa(example['cost'])} تومنه."
             return Offer(topic, approach, version, (body,), guidance)
+        if topic == "connect" and not data.get("buy_enabled", True):
+            return Offer(topic, "standard", version, (f"یه کانفیگ رایگان از {free} بگیر و روی همین نت امتحانش کن.",), guidance)
         templates = card["copy"].get(approach) or next(iter(card["copy"].values()))
         return Offer(topic, approach, version, tuple(template.format_map(formats) for template in templates), guidance)

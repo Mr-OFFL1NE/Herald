@@ -250,13 +250,19 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(herald.cooperation_replies(incoming), ())
         for incoming, hint in (
             ("پنل نمایندگی گیگی چند میدید", "پنل نمایندگی"),
-            ("تانل دارم، برای همکاری پیام بدید", "شرایط همکاری"),
-            ("دوستان هرکس مشتری فروش کانفیگ داره پنل از من فروش از تو سود نصف نصف", "شرایط همکاری"),
-            ("دنبال تانل ایران برای فروش هستم", "حجم"),
-            ("پنل نمایندگی میدید تو سایت میشه مدیریت کرد یا فقط داخل ربات؟", "مدیریت داخل ربات"),
+            ("تانل دارم، برای همکاری پیام بدید", "ما هم پنل نمایندگی و کانفیگ عمده داریم"),
+            ("دوستان هرکس مشتری فروش کانفیگ داره پنل از من فروش از تو سود نصف نصف", "ما هم پنل نمایندگی و کانفیگ عمده داریم"),
+            ("دنبال تانل ایران برای فروش هستم", "ما پنل نمایندگی آماده داریم"),
+            ("پنل نمایندگی میدید تو سایت میشه مدیریت کرد یا فقط داخل ربات؟", "پنل نمایندگی داریم"),
         ):
             with self.subTest(incoming=incoming):
                 self.assertIn(hint, herald.cooperation_replies(incoming)[0])
+        for incoming in ("پنل نمایندگی گیگی چند میدید", "پنل دارم، همکاری می‌کنم", "دنبال پنل برای فروش هستم",
+                         "تانل دارم، برای همکاری پیام بدید"):
+            for reply in herald.cooperation_replies(incoming):  # we supply; we are never the buyer
+                with self.subTest(reply=reply):
+                    self.assertRegex(reply, r"داریم|می‌دیم")
+                    self.assertNotRegex(reply, r"تعرفه‌ت|قیمتت|شرایطت|لازم داریم|می‌خریم")
         options = herald.cooperation_replies("برای همکاری دنبال پنل هستم")
         with self.mock_chat_completion('{"choice": "Okay, so the user ..."}'):
             model, body = await self.control.lead_ai.choose_reply_option(
