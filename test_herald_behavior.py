@@ -75,14 +75,22 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         self.poster.typing_sleep = nap
         await self.poster._simulate_typing(123, "x" * 36)
-        self.client.send_typing.assert_awaited_once_with(123)
+        self.client.get_input_entity.assert_awaited_once_with(123)
+        request = self.client.await_args.args[0]
+        self.assertIsInstance(request, h.functions.messages.SetTypingRequest)
+        self.assertIs(request.peer, self.client.get_input_entity.return_value)
+        self.assertIsInstance(request.action, h.tl_types.SendMessageTypingAction)
         self.assertEqual(slept, [2.0])
 
-    async def test_typing_is_skipped_without_the_method(self):
-        class NoTyping:
-            pass
+    async def test_typing_uses_a_ready_peer(self):
+        self.poster.typing_sleep = AsyncMock()
+        peer = h.tl_types.InputPeerUser(5, 6)
+        await self.poster._simulate_typing(peer, "سلام")
+        self.client.get_input_entity.assert_not_awaited()
+        self.assertIs(self.client.await_args.args[0].peer, peer)
 
-        self.poster.client = NoTyping()
+    async def test_failed_typing_status_does_not_stop_the_message(self):
+        self.client.side_effect = ConnectionError
         slept = []
 
         async def nap(delay):
@@ -90,7 +98,7 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         self.poster.typing_sleep = nap
         await self.poster._simulate_typing(123, "سلام")
-        self.assertEqual(slept, [])
+        self.assertEqual(slept, [0.4])
 
     def test_varied_body_keeps_text_and_is_deterministic(self):
         body = "قیمت ویژه امروز برای اعضای کانال ما با تخفیف"
@@ -99,7 +107,6 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(varied.replace("\u00a0", " "), body)
         self.assertEqual(h.vary_ad_body(body, seed), varied)
         self.assertNotEqual(varied, body)
-        self.assertIsNone(h.ad_body({"body": "x", "body_nolink": None})) if False else None
 
     def test_short_body_or_at_sign_spaces_stay_unchanged(self):
         self.assertEqual(h.vary_ad_body("کوتاه", 1), "کوتاه")

@@ -70,6 +70,10 @@ class GroupPlanTests(PacingCase):
         self.assertEqual(h.group_day_limit(await self.group(), self.st), 3)
         await self.st.set("posts_per_group", 2)
         self.assertEqual(h.group_day_limit(await self.group(), self.st), 2)
+        self.assertEqual(await self.st.set("posts_per_group", 9), 3)
+        await self.store.set("set:posts_per_group", "12")  # saved by an older version
+        await self.st.load()
+        self.assertEqual(self.st.get("posts_per_group"), 3)
         await self.store.set_group_limit(GROUP, 7)
         self.assertEqual(h.group_day_limit(await self.group(), self.st), 7)
         for view in (await self.panel.v_groups(0), await self.panel.v_group(GROUP, 0)):
@@ -119,6 +123,37 @@ class LimiterTests(PacingCase):
         self.assertIn("سقف سرعت", reason)
         self.client.send_message.assert_not_awaited()
         self.assertIsNone(await self.mgr.send_reply(self.lead, "سلام", "g"))
+
+    async def test_slot_is_returned_only_when_nothing_was_sent(self):
+        limiter = self.poster.ad_limiter = h.AdLimiter(60, 0)
+
+        async def stop(_):
+            self.poster.enabled = False
+        self.poster.typing_sleep = stop
+        self.assertFalse((await self.post())[0])  # stopped while typing
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(limiter.remaining(), 0)
+
+        self.poster.enabled, self.poster.typing_sleep = True, AsyncMock()
+        self.client.send_message.side_effect = ConnectionError  # it may have arrived
+        self.assertFalse((await self.post())[0])
+        self.assertGreater(limiter.remaining(), 0)
+
+        limiter = self.poster.ad_limiter = h.AdLimiter(60, 0)
+        self.client.send_message.side_effect = PeerFloodError(None)  # refused
+        self.assertFalse((await self.post())[0])
+        self.assertEqual(limiter.remaining(), 0)
+
+    def test_refund_leaves_the_slots_of_others(self):
+        limiter, now = h.AdLimiter(0, 2), 10_000.0
+        with patch.object(h.time, "monotonic", lambda: now):
+            limiter.take()
+            slot = limiter.last()
+            now = 10_010.0
+            limiter.take()
+            limiter.refund(slot)
+            self.assertEqual(limiter._sent, [10_010.0])
+            self.assertEqual(limiter.take(), 0)
 
     def test_defaults(self):
         with patch.dict(h.os.environ):

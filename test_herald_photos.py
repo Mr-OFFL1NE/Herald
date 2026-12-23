@@ -17,6 +17,10 @@ JPG, PNG = b"\xff\xd8\xff\xe0", b"\x89PNG\r\n\x1a\n"
 HOUR = 3600
 
 
+def ref(name):
+    return h.photo_ref(Path(name))
+
+
 class PhotoCase(SpecCase):
     env = {"PROXY_ENABLED": "0"}
 
@@ -291,28 +295,38 @@ class PanelTests(PhotoCase):
         _, _, toast = await self.press(f"h:photonow:{self.account_id}")
         self.assertIn("وصل نیست", toast)
 
+    async def test_long_persian_name_fits_in_the_buttons(self):
+        name = "عکس-پروفایل-فروشگاه-نسخه-دوم.jpg"
+        self.photo(name)
+        _, buttons, _ = await self.press("h:photos:0")
+        for data in (f"h:photo:0:{ref(name)}", f"h:photodel:0:{ref(name)}"):
+            self.assertIn(data, buttons)
+            text, buttons, _ = await self.press(data)
+            self.assertIn(name, text)
+            self.assertLessEqual(max(len(b.encode()) for b in buttons), 64)
+
     async def test_preview_and_delete(self):
         for n in range(12):
             os.utime(self.photo(f"{n}.jpg"), (n, n))
         _, buttons, _ = await self.press("h:photos:0:1")
-        self.assertEqual([b for b in buttons if b.startswith("h:photo:")], ["h:photo:0:10.jpg", "h:photo:0:11.jpg"])
+        self.assertEqual([b for b in buttons if b.startswith("h:photo:")], [f"h:photo:0:{ref('10.jpg')}", f"h:photo:0:{ref('11.jpg')}"])
         self.assertIn("h:photos:0:0", buttons)
         await self.press("h:photoshow:0:1")
         _, paths, captions = self.bot.send_photos.await_args.args
         self.assertEqual(([p.name for p in paths], captions), (["10.jpg", "11.jpg"], ["🖼 ۱۱", "🖼 ۱۲"]))
-        await self.press("h:photoshow:0:3.jpg")
+        await self.press(f"h:photoshow:0:{ref('3.jpg')}")
         self.assertEqual([p.name for p in self.bot.send_photos.await_args.args[1]], ["3.jpg"])
-        _, buttons, _ = await self.press("h:photodel:0:3.jpg")
+        _, buttons, _ = await self.press(f"h:photodel:0:{ref('3.jpg')}")
         self.assertTrue((self.root / "global" / "3.jpg").exists())
-        self.assertIn("h:photodel!:0:3.jpg", buttons)
-        await self.press("h:photodel!:0:3.jpg")
+        self.assertIn(f"h:photodel!:0:{ref('3.jpg')}", buttons)
+        await self.press(f"h:photodel!:0:{ref('3.jpg')}")
         self.assertFalse((self.root / "global" / "3.jpg").exists())
 
     async def test_bad_buttons(self):
         outside = self.root.parent / "secret.jpg"
         self.photo("a.jpg")
         outside.write_bytes(JPG)
-        for data in ("h:photodel!:0:../../secret.jpg", "h:photodel!:0", "h:photodel!:99:a.jpg", "h:photodel!:x:a.jpg",
+        for data in ("h:photodel!:0:../../secret.jpg", "h:photodel!:0", f"h:photodel!:99:{ref('a.jpg')}", f"h:photodel!:x:{ref('a.jpg')}",
                      "h:photo:0:b.jpg", "h:photos:99", "h:photoshow:99:0", "h:photonow:99", "h:in:photo:99"):
             with self.subTest(data):
                 await self.press(data)

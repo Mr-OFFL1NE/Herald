@@ -335,7 +335,10 @@ class PlainAdTests(SpecCase):
         # only ordinary spaces may turn into no-break spaces (seeded variation)
         self.assertEqual(sent.args[1].replace("\u00a0", " "), text["body"])
         self.assertEqual(sent.kwargs, {"link_preview": False, "parse_mode": None})
-        self.client.send_typing.assert_awaited_once_with(GROUP)
+        self.client.get_input_entity.assert_awaited_once_with(GROUP)
+        request = self.client.await_args.args[0]
+        self.assertIsInstance(request, h.functions.messages.SetTypingRequest)
+        self.assertIsInstance(request.action, types.SendMessageTypingAction)
         row, = await self.store.q("SELECT ok, with_link FROM post_log")
         self.assertEqual((row["ok"], row["with_link"]), (1, 0))
 

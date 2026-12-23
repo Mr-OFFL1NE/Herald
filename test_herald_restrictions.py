@@ -198,8 +198,9 @@ class RestrictionTests(unittest.IsolatedAsyncioTestCase):
         for text_id, channel in ((self.text["id"], "FreeVpnChannel"), (second_id, "OtherChannel")):
             text = await self.store.text_by_id(text_id)
             self.assertTrue((await self.poster.post_once(self.stale_group, text))[0])
-            request, = self.poster.client.await_args.args
+            request, typing = (item.args[0] for item in self.poster.client.await_args_list[-2:])
             self.assertIsInstance(request, herald.functions.account.UpdateProfileRequest)
+            self.assertIsInstance(typing, herald.functions.messages.SetTypingRequest)
             self.assertEqual(request.about, "@" + channel)
 
         await self.settings.set("ad_bio", 0)

@@ -11,6 +11,9 @@
 #  ری‌استارت ← اگر ربات بالا نیامد، برگشت خودکار.
 #  برگشت فقط کد را عوض می‌کند. دیتابیس، ‎.env و نشست اکانت‌ها دست نمی‌خورند.
 #
+#  اگر اسم سرویس herald باشد، محدودیت‌های systemd (‏deploy/herald.service.d)
+#  هم نصب می‌شوند. ‎--rollback به آن‌ها دست نمی‌زند.
+#
 #  متغیرهای اختیاری: SERVICE (اسم سرویس)، PYTHON (پایتون ربات)، VERIFY_SECONDS
 # =========================================================================
 set -Eeuo pipefail
@@ -20,6 +23,7 @@ CODE=(herald.py herald_sales.py herald_sales_playbook.json herald_sales_sync.py 
 TOOL=herald_update.sh
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERIFY_SECONDS="${VERIFY_SECONDS:-30}"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"  # the tests use another folder
 
 ok()   { printf '  ✓ %s\n' "$*"; }
 info() { printf '  • %s\n' "$*"; }
@@ -62,6 +66,39 @@ put_files() {  # $1 = source folder, $2.. = names; each file is replaced atomica
         mv -f "$DIR/$name.tmp" "$DIR/$name" || return 1
     done
 }
+
+# ---- systemd limits: deploy/herald.service.d/*.conf ---------------------
+DROPINS="$SYSTEMD_DIR/herald.service.d"
+
+put_dropins() {  # the files they replace are kept in $BK/systemd
+    local file name
+    [[ $HAVE_SYSTEMD -eq 1 && "${SERVICE%.service}" == herald ]] || return 0
+    for file in "$SRC"/deploy/herald.service.d/*.conf; do
+        [[ -f "$file" ]] || continue
+        name="$(basename "$file")"
+        ! cmp -s "$file" "$DROPINS/$name" || continue
+        mkdir -p "$BK/systemd" || return 1
+        if [[ -f "$DROPINS/$name" ]]; then cp -p "$DROPINS/$name" "$BK/systemd/$name" || return 1; fi
+        $SUDO install -d -m 755 "$DROPINS" || return 1
+        $SUDO install -m 644 "$file" "$DROPINS/$name" || return 1
+        CHANGED_DROPINS+=("$name")
+    done
+    [[ ${#CHANGED_DROPINS[@]} -eq 0 ]] || $SUDO systemctl daemon-reload
+}
+
+restore_dropins() {
+    local name
+    [[ ${#CHANGED_DROPINS[@]} -gt 0 ]] || return 0
+    for name in "${CHANGED_DROPINS[@]}"; do
+        if [[ -f "$BK/systemd/$name" ]]; then
+            $SUDO install -m 644 "$BK/systemd/$name" "$DROPINS/$name" || return 1
+        else
+            $SUDO rm -f "$DROPINS/$name" || return 1
+        fi
+    done
+    $SUDO systemctl daemon-reload
+}
+CHANGED_DROPINS=()
 
 START_TS=""
 restart_and_verify() {
@@ -152,6 +189,12 @@ src.backup(dst)  # consistent even while the bot is writing
 if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
     sys.exit("  دیتابیس سالم نیست")
 dst.close(); src.close()
+os.environ["DB_PATH"] = source  # the default pool file is next to the database
+cfg = herald.Config()
+if cfg.proxy_enabled and not os.path.isfile(cfg.proxy_pool_file):
+    print(f"  ! هشدار: پروکسی روشن است ولی {os.path.abspath(cfg.proxy_pool_file)} وجود ندارد.\n"
+          "    تا وقتی این فایل ساخته نشود، هیچ اکانتی تبلیغ نمی‌فرستد (docs/proxies.md).\n"
+          "    برای کار بدون پروکسی، PROXY_ENABLED=0 را در ‎.env بگذار.", file=sys.stderr)
 PY
 then
     rm -rf "$BK"
@@ -197,12 +240,18 @@ if ! put_files "$STAGE" "${CODE[@]}" "$TOOL"; then
     die "کپی فایل‌ها کامل نشد؛ نسخهٔ قبلی برگردانده شد."
 fi
 ok "فایل‌ها نصب شد"
+if ! put_dropins; then
+    warn "محدودیت‌های systemd کامل نصب نشد؛ نصب ربات ادامه دارد. فایل‌ها: $SRC/deploy/herald.service.d"
+elif [[ ${#CHANGED_DROPINS[@]} -gt 0 ]]; then
+    ok "محدودیت‌های systemd نصب شد: $DROPINS"
+fi
 if [[ $HAVE_SYSTEMD -eq 0 ]]; then
     warn "سرویس پیدا نشد؛ ربات را خودت ری‌استارت کن."
 elif ! restart_and_verify; then
     show_log
     warn "ربات با نسخهٔ جدید بالا نیامد؛ برگشت خودکار..."
     put_files "$BK" "${CODE[@]}" "$TOOL" || die "برگرداندن فایل‌ها کامل نشد. بکاپ: $BK"
+    restore_dropins || warn "محدودیت‌های قبلی systemd برنگشت. $DROPINS را ببین."
     if restart_and_verify; then die "نسخهٔ قبلی برگشت و ربات روشن است. نسخهٔ جدید نصب نشد."; fi
     show_log
     die "ربات با نسخهٔ قبلی هم بالا نیامد. لاگ بالا را ببین. بکاپ: $BK"

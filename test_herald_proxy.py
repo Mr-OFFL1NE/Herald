@@ -205,6 +205,35 @@ class AssignmentTests(ProxyCase):
         poster.post_once.assert_not_awaited()
 
 
+class LoginDeadlineTests(ProxyCase):
+    async def test_an_expired_login_returns_its_proxy(self):
+        self.pool(1001)
+        flow = await self.mgr._open_login(ADMIN, "+12025550123")
+        self.assertEqual(self.mgr._proxy_reserved, {key(1001)})
+        self.panel._waiting[(ADMIN, ADMIN)] = ("acc_code", time.monotonic() + 0.1, 100)
+        self.panel._watch_login((ADMIN, ADMIN))
+        await asyncio.sleep(0.02)
+        # an answer in time moves the deadline
+        self.panel._waiting[(ADMIN, ADMIN)] = ("acc_pass", time.monotonic() + 0.2, 100)
+        await asyncio.sleep(0.12)
+        self.assertIs(self.mgr.logins.get(ADMIN), flow)
+        await asyncio.wait_for(flow.expiry, 5)
+        self.assertEqual((self.mgr.logins, self.mgr._proxy_reserved, self.panel._waiting), ({}, set(), {}))
+
+    async def test_the_code_prompt_starts_the_deadline(self):
+        self.pool(1001)
+        self.prompt("acc_phone")
+
+        async def take(m):
+            await self.mgr._open_login(ADMIN, "+12025550123")
+            return h.View("code"), "acc_code"
+        message = NS(chat=NS(id=ADMIN), from_user=NS(id=ADMIN), answer=AsyncMock(return_value=NS(message_id=101)))
+        with patch.object(self.panel, "_take_phone", take), patch.object(self.panel, "INPUT_TTL", 0.1):
+            await self.panel.on_input(message)
+            await asyncio.wait_for(self.mgr.logins[ADMIN].expiry, 5)
+        self.assertEqual(self.mgr._proxy_reserved, set())
+
+
 class HealthTests(ProxyCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()

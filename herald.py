@@ -2729,7 +2729,7 @@ class Settings:
         "gap_max": ("فاصله بیشینه ارسال", "دقیقه", 2, 480, 5),
         "ad_gap_floor": ("حداقل ۱۰ دقیقه بین تبلیغ‌ها", "", 0, 1, 1),
         "ad_bio": ("تغییر بایو بر اساس متن تبلیغ", "", 0, 1, 1),
-        "posts_per_group": ("سقف روزانه هر گروه", "بار", 1, 20, 1),
+        "posts_per_group": ("سقف روزانه هر گروه", "بار", 1, 3, 1),  # up to AD_DAY_CAP_MAX
         "posts_per_account": ("سقف روزانه هر اکانت", "بار", 1, 1440, 1),
         "joins_per_day": ("سقف روزانه عضویت", "گروه", 0, 40, 1),
         "join_gap_min": ("فاصله کمینه عضویت", "دقیقه", 5, 240, 5),
@@ -2775,7 +2775,7 @@ class Settings:
             "gap_max": self.cfg.gap_max,
             "ad_gap_floor": 1,
             "ad_bio": 0,
-            "posts_per_group": self.cfg.posts_per_group,
+            "posts_per_group": min(self.cfg.posts_per_group, self.FIELDS["posts_per_group"][3]),
             "posts_per_account": 60,
             "joins_per_day": self.cfg.joins_per_day,
             "join_gap_min": self.cfg.join_gap_min,
@@ -2819,6 +2819,8 @@ class Settings:
                 except ValueError:
                     raw = None
             self._cache[key] = int(raw) if raw is not None else int(default)
+            if key == "posts_per_group":  # older versions allowed up to 20
+                self._cache[key] = min(self._cache[key], self.FIELDS[key][3])
 
     def get(self, key: str) -> int:
         return self._cache.get(key, 0)
@@ -2920,6 +2922,15 @@ class AdLimiter:
         if not wait:
             self._sent.append(time.monotonic())
         return wait
+
+    def last(self) -> float:
+        """The slot used last; right after take() it is the caller's own."""
+        return self._sent[-1]
+
+    def refund(self, slot: float) -> None:
+        """Give back a slot when no ad went out."""
+        if slot in self._sent:
+            self._sent.remove(slot)
 
 
 SPAMBOT = "SpamBot"
@@ -3127,6 +3138,11 @@ def list_photos(account_id: int) -> list[Path]:
             if 0 < info.st_size <= PHOTO_MAX_BYTES:
                 found.append((info.st_mtime_ns, path.name, path))
     return [path for *_, path in sorted(found)]
+
+
+def photo_ref(path: Path) -> str:
+    """A short name for buttons: a file name copied in by hand may not fit in 64 bytes."""
+    return hashlib.sha256(path.name.encode()).hexdigest()[:12]
 
 
 def photo_pool(account_id: int) -> list[Path]:
@@ -3479,13 +3495,12 @@ class Poster:
 
     async def _simulate_typing(self, chat_id: Any, text: str) -> None:
         """Show "typing" and wait roughly as long as a person would."""
-        send_typing = getattr(self.client, "send_typing", None)
-        if not callable(send_typing):
-            return
         try:
-            await send_typing(chat_id)
+            is_peer = getattr(chat_id, "SUBCLASS_OF_ID", None) == tl_types.InputPeerSelf.SUBCLASS_OF_ID
+            peer = chat_id if is_peer else await self.client.get_input_entity(chat_id)
+            await self.client(functions.messages.SetTypingRequest(peer, tl_types.SendMessageTypingAction()))
         except Exception:  # noqa: BLE001
-            log.debug("send_typing failed", exc_info=True)
+            log.debug("typing status not sent", exc_info=True)
         sleep = self.typing_sleep or asyncio.sleep
         await sleep(self.typing_delay(text))
 
@@ -4060,6 +4075,8 @@ class Poster:
                 return
             with self.sending():
                 await self._simulate_typing(chat_id, body)
+                if self.paused or not self.enabled:  # stopped from the panel meanwhile
+                    return
                 await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False, parse_mode=None)
             await self.store.log_reply(chat_id, msg_id, actor_id=0, actor_name="🤖 جواب خودکار", mode="g",
                                        template_id=None, body=body, ok=True)
@@ -4164,10 +4181,11 @@ class Poster:
         if body is None:
             return False, "این متن خالی است یا لینک یا آیدی @ دارد. از «📝 متن‌ها» ویرایشش کن."
         send_body = vary_ad_body(body, ad_variation_seed(self.account_id, chat_id, text["id"]))
-        if wait := self.ad_limiter.take():
-            return False, f"⏳ سقف سرعت همهٔ اکانت‌ها؛ {fa(math.ceil(wait))} ثانیه دیگر دوباره امتحان کن."
         pct = self.st.get("voice_pct")
         voice = pick_voice() if pct and not group["no_voice"] and random.randint(1, 100) <= pct else None
+        if wait := self.ad_limiter.take():
+            return False, f"⏳ سقف سرعت همهٔ اکانت‌ها؛ {fa(math.ceil(wait))} ثانیه دیگر دوباره امتحان کن."
+        slot, unsent = self.ad_limiter.last(), True  # unsent: certainly nothing reached the group
         sent_text = False
         try:
             sent = None
@@ -4175,17 +4193,20 @@ class Poster:
                 if error := await self.group_send_guard(chat_id, advertisement=True):
                     return False, error
                 try:
+                    unsent = False
                     sent = await self.client.send_file(chat_id, str(voice), voice_note=True)
                 except Exception as e:  # noqa: BLE001
                     if type(e).__name__ not in VOICE_BLOCKED:
                         raise
+                    unsent = True
                     # only voice is closed here: remember it and send the text instead
                     await self.store.set_group_fields(chat_id, no_voice=1)
             if sent is None:
                 await self._bio_before_ad(text)
+                await self._simulate_typing(chat_id, send_body)
                 if error := await self.group_send_guard(chat_id, advertisement=True):
                     return False, error
-                await self._simulate_typing(chat_id, send_body)
+                unsent = False
                 sent = await self.client.send_message(chat_id, send_body, link_preview=False, parse_mode=None)
                 sent_text = True
             msg_id = getattr(sent, "id", None)
@@ -4198,6 +4219,8 @@ class Poster:
             log.info("posted in %s", group["title"])
 
         except Exception as e:  # noqa: BLE001
+            if isinstance(e, RPCError) and abs(e.code or 0) < 500:
+                unsent = True  # refused; after a lost connection or a server error the ad may be there
             if await self._account_send_error(e):
                 reason = self.advertise_guard() or reply_error_text(e)
             else:
@@ -4208,6 +4231,9 @@ class Poster:
             log.exception("post failed in %s", group["chat_id"])
             await self.store.log_post(chat_id, text["id"], False, str(e)[:200], with_link=False)
             return False, str(e)[:80]
+        finally:
+            if unsent:
+                self.ad_limiter.refund(slot)
 
         if sent_text:
             await self.store.record_group_text(chat_id, text["id"])
@@ -4992,6 +5018,7 @@ class LoginFlow:
     qr_needs_password: bool = False
     proxy: ProxyEntry | None = None  # reserved until the login ends
     fingerprint: dict[str, str] | None = None  # device shown during this login
+    expiry: asyncio.Task | None = None  # Panel._expire_login
 
     @property
     def email_purpose(self) -> Any:
@@ -10494,15 +10521,17 @@ class Panel:
             view.toast, view.alert = "این گروه دیگر در فهرست نیست.", True
         return view
 
+    GROUP_LIMIT_MAX = 20  # a limit set for one group replaces the drawn cap and may be above it
+
     async def r_glim(self, cq, args) -> View:
         chat_id, page, delta = _arg(args, 0), _arg(args, 1), _arg(args, 2)
         g = await self.store.group(chat_id)
         if g is None:
             return await self.r_group(cq, args)
-        _, _, lo, hi, _ = Settings.FIELDS["posts_per_group"]
+        lo, hi = 1, self.GROUP_LIMIT_MAX
         if delta == 0:
             await self.store.set_group_limit(chat_id, None)
-            toast = "سقف به پیش‌فرض برگشت"
+            toast = "سقف تصادفی روزانه برگشت"
         else:
             current = group_day_limit(g, self.st)
             new = max(lo, min(hi, current + delta))
@@ -10818,7 +10847,7 @@ class Panel:
             "اکانت‌هایی که عکس اختصاصی ندارند از این عکس‌ها استفاده می‌کنند." if not owner else
             "تا وقتی این اکانت عکس اختصاصی دارد، فقط از همین‌ها استفاده می‌کند؛ وگرنه از عکس‌های همگانی."
         ) + f"\nعکس هر اکانت هر {fa(PHOTO_GAP_HOURS[0])} تا {fa(PHOTO_GAP_HOURS[1])} ساعت، بیرون از ساعات سکوت عوض می‌شود.</i>"]
-        rows = [[_b(f"🖼 {fa(n)}  ·  {fa(math.ceil(photo.stat().st_size / 1024))} KB", f"h:photo:{owner}:{photo.name}")]
+        rows = [[_b(f"🖼 {fa(n)}  ·  {fa(math.ceil(photo.stat().st_size / 1024))} KB", f"h:photo:{owner}:{photo_ref(photo)}")]
                 for n, photo in enumerate(photos[page * size:(page + 1) * size], page * size + 1)]
         rows.append(self._pager(f"photos:{owner}", page, pages))
         rows.append([_b("➕ افزودن عکس", f"h:in:photo:{owner}")]
@@ -10838,7 +10867,7 @@ class Panel:
     async def _find_photo(self, args: list[str]) -> Path | None:
         if len(args) != 2 or await self._photo_owner(args) is None:
             return None
-        return next((path for path in list_photos(_arg(args, 0)) if path.name == args[1]), None)
+        return next((path for path in list_photos(_arg(args, 0)) if photo_ref(path) == args[1]), None)
 
     async def r_photos(self, cq, args) -> View:
         return await self._photos_or_accounts(args)
@@ -10852,7 +10881,7 @@ class Panel:
         return View(
             f"🖼 <b>{_esc(path.name)}</b>\n"
             f"حجم: {fa(math.ceil(info.st_size / 1024))} KB   ·   افزوده‌شده: {ago(added)}",
-            _kb([_b("👁 پیش‌نمایش", f"h:photoshow:{owner}:{path.name}"), _b("🗑 حذف", f"h:photodel:{owner}:{path.name}")],
+            _kb([_b("👁 پیش‌نمایش", f"h:photoshow:{owner}:{photo_ref(path)}"), _b("🗑 حذف", f"h:photodel:{owner}:{photo_ref(path)}")],
                 [_b("🔙 عکس‌ها", f"h:photos:{owner}"), _b(*HOME_BTN)]))
 
     async def r_photo_show(self, cq, args) -> View:
@@ -10876,8 +10905,8 @@ class Panel:
             return await self.r_photo(cq, args)
         return View(
             f"🗑 <b>حذف عکس</b>\n\n«{_esc(path.name)}» حذف شود؟ عکس پروفایل فعلی اکانت‌ها تغییری نمی‌کند.",
-            _kb([_b("✅ بله، حذف کن", f"h:photodel!:{args[0]}:{path.name}"),
-                 _b("✖️ انصراف", f"h:photo:{args[0]}:{path.name}")]))
+            _kb([_b("✅ بله، حذف کن", f"h:photodel!:{args[0]}:{photo_ref(path)}"),
+                 _b("✖️ انصراف", f"h:photo:{args[0]}:{photo_ref(path)}")]))
 
     async def r_photo_delete_yes(self, cq, args) -> View:
         path = await self._find_photo(args)
@@ -11395,6 +11424,24 @@ class Panel:
             return False
         return True
 
+    def _watch_login(self, key: tuple[int, int]) -> None:
+        """End the login of this prompt when its time is up, so that it does not keep a proxy."""
+        flow = self.mgr.logins.get(key[1])
+        if flow is not None and flow.expiry is None:
+            flow.expiry = asyncio.create_task(self._expire_login(key, flow))
+
+    async def _expire_login(self, key: tuple[int, int], flow: LoginFlow) -> None:
+        while self.mgr.logins.get(key[1]) is flow:
+            waiting = self._waiting.get(key)
+            is_login = waiting is not None and waiting[0].startswith("acc_")
+            left = waiting[1] - time.monotonic() if is_login else 0
+            if left > 0:
+                await asyncio.sleep(left)
+                continue
+            if is_login:
+                self._waiting.pop(key, None)
+            await self.mgr.login_cancel(key[1], expected=flow)
+
     async def r_input(self, cq, args) -> View:
         mode = ":".join(args)
         base, _, arg = mode.partition(":")
@@ -11515,6 +11562,8 @@ class Panel:
         }
         if mode not in takers:
             return
+        if mode.startswith("acc_"):  # an answer being checked must not expire
+            waiting = self._waiting[key] = (full_mode, time.monotonic() + self.INPUT_TTL, prompt_id)
         done: bool | str
         try:
             view, done = await takers[mode](m, arg)
@@ -11540,6 +11589,8 @@ class Panel:
                                   reply_markup=_kb([_b(label, f"h:cancel:{done}")]))
             await drop_prompt()
             self._waiting[key] = (done, time.monotonic() + self.INPUT_TTL, sent.message_id)
+            if done.startswith("acc_"):
+                self._watch_login(key)
             return
         if done:
             if self._waiting.get(key) == waiting:
@@ -12177,6 +12228,7 @@ class Panel:
                 )
                 if self.mgr.logins.get(admin_id) is flow:
                     self._waiting[(chat_id, admin_id)] = ("acc_pass", time.monotonic() + self.INPUT_TTL, sent.message_id)
+                    self._watch_login((chat_id, admin_id))
                 return
             view = await self._account_added(account_id)
         except asyncio.CancelledError:
