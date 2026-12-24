@@ -406,7 +406,8 @@ class HealthTests(ProxyCase):
         self.assertIsNone(self.route())
 
     async def make_direct(self):
-        self.pool(1001)  # no other free proxy to switch to
+        self.pool(1001, 1009)  # 1009 answers, so the host is up, but it is taken: nothing free to switch to
+        self.mgr._proxy_reserved.add(key(1009))
         self.dead = {1001}
         for _ in range(3):
             await self.proxy_fails()
