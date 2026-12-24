@@ -5416,6 +5416,8 @@ PROXY_SWITCHING = "اتصال این اکانت در حال تعویض است؛ 
 PROXY_POOL_EMPTY = "فهرست پروکسی پیدا نشد یا خالی است؛ اکانت بدون پروکسی تبلیغ نمی‌فرستد."
 PROXY_CHECK_TARGETS = (("149.154.167.51", 443), ("91.108.56.130", 443))  # Telegram data centers
 PROXY_CHECK_TIMEOUT = 10
+PROXY_OUTAGE_HOLD = 60  # seconds an outage of the whole proxy host is taken as known
+PROXY_OUTAGE_INTERVAL = 30  # seconds between two rounds during such an outage
 # Asked in turn until one answers. Only IPv4 answers count: they are compared with each other.
 PROXY_IP_SERVICES = (("api.ipify.org", "/"), ("ipv4.icanhazip.com", "/"), ("ifconfig.me", "/ip"))
 
@@ -5733,6 +5735,7 @@ class Accounts:
         self._proxy_apply_lock = asyncio.Lock()
         self._proxy_apply_down_until = 0.0
         self._proxy_restart_grace_until = 0.0
+        self._proxy_host_outage_until = 0.0  # 0 again as soon as any port answers
         self._source_tried = self._source_done = float("-inf")  # monotonic: last request, last answer with configs
 
     def _account_client(self, session: str, pair: tuple[int, str] | None = None, proxy: ProxyEntry | None = None,
@@ -6447,7 +6450,9 @@ class Accounts:
             entry = self.proxy_pool().get(row["proxy_url"])
             if entry is None:
                 return None  # a missing or broken pool file says nothing about the proxy
-            works = await check_proxy(entry)
+            works = reachable = await check_proxy(entry)
+            if reachable:
+                self._proxy_host_outage_until = 0.0
             ip = await proxy_exit_ip(entry) if works else ""  # an unknown address is no failure
             shared = await self._ip_used_elsewhere(account_id, ip)
             if ip and (await self.store.proxy_info(account_id)).get("blocked_ip") == ip:
@@ -6464,10 +6469,14 @@ class Accounts:
                     await self.store.set_proxy_info(account_id, ip="")  # one owner is enough
             if not works and not manual and time.monotonic() < self._proxy_restart_grace_until:
                 return False  # xray was just restarted on the proxy host; blame nobody yet
+            if not reachable and not manual and time.monotonic() < self._proxy_host_outage_until:
+                return False  # the whole host is down; this says nothing about the proxy
             if manual:
                 await self.store.update_account_proxy(account_id, **{"last_ok" if works else "last_fail": utcnow()})
+            elif works:
+                await self._proxy_worked(now)
             else:
-                await (self._proxy_worked if works else self._proxy_failed)(now)
+                await self._proxy_failed(now, reachable=reachable)
             await self.refresh_proxy_blocks()
             return works
 
@@ -6635,7 +6644,23 @@ class Accounts:
             if not await self._failover_to_next_proxy(account_id, row["proxy_url"], info["ip"]):
                 await self._go_direct(account_id, info["direct_since"])
 
-    async def _proxy_failed(self, row: sqlite3.Row) -> None:
+    async def _proxy_host_down(self, own_url: str) -> bool:
+        """Is the proxy host or its tunnel down, not just this proxy? Asks up to two other ports.
+
+        Ports of other accounts count too. Nothing to compare with is taken as an outage."""
+        banned = await self.store.proxy_bans()
+        others = [entry for key, entry in self.proxy_pool().items() if key != own_url and key not in banned]
+        # chosen at random, so two dead ports cannot hide a bad proxy for good
+        answers = await asyncio.gather(*(check_proxy(entry) for entry in random.sample(others, min(2, len(others)))))
+        if any(answers):
+            self._proxy_host_outage_until = 0.0
+            return False
+        self._proxy_host_outage_until = time.monotonic() + PROXY_OUTAGE_HOLD
+        log.warning("proxy host looks down (%s other ports tried); accounts keep their proxies", len(answers))
+        return True
+
+    async def _proxy_failed(self, row: sqlite3.Row, *, reachable: bool = False) -> None:
+        """reachable: the port answered, but its exit IP was refused."""
         if time.monotonic() < self._proxy_restart_grace_until:
             return  # a restart on the proxy host drops every port for a few seconds
         account_id, count = row["account_id"], row["fail_count"] + 1
@@ -6647,6 +6672,15 @@ class Accounts:
             return
         if count > self.cfg.proxy_fail_threshold and info["direct"]:
             return  # already on the temporary direct connection
+        if not reachable:
+            if await self._proxy_host_down(row["proxy_url"]):
+                return
+            entry = self.proxy_pool().get(row["proxy_url"])
+            if entry is not None and await check_proxy(entry):
+                return  # the host came back between the two tests
+            now = await self.store.account_proxy(account_id)
+            if now is None or not now["enabled"] or now["proxy_url"] != row["proxy_url"]:
+                return  # the panel changed it during the tests
         await self.store.update_account_proxy(account_id, state="degraded")
         old_url, old_ip = row["proxy_url"], info.get("ip") or ""
         if not info["direct"]:
@@ -6699,11 +6733,15 @@ class Accounts:
 
     async def proxy_loop(self) -> None:
         while self.cfg.proxy_enabled:
+            started = time.monotonic()
             try:
                 await self.proxy_round()
             except Exception as error:
                 log.error("proxy round failed (%s)", type(error).__name__)
-            await asyncio.sleep(self.cfg.proxy_health_interval)
+            # Compared with the start: a round of many timeouts may outlast the mark.
+            outage = started < self._proxy_host_outage_until
+            await asyncio.sleep(min(PROXY_OUTAGE_INTERVAL, self.cfg.proxy_health_interval) if outage
+                                else self.cfg.proxy_health_interval)
 
     async def proxy_source_url(self) -> str:
         """The subscription address from the panel, else from the environment."""
