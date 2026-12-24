@@ -5741,6 +5741,7 @@ class Accounts:
         self.memory = MemoryGuard(cfg.memory_limit_mb)
         self.ad_limiter = AdLimiter(cfg.global_ad_gap, cfg.global_ads_per_hour)
         self._photo_changes: set[int] = set()
+        self._name_changes: set[int] = set()
         self._proxy_reserved: set[str] = set()  # being tried; not in the database yet
         self._proxy_checks: dict[int, asyncio.Lock] = {}
         self._pool_problem = ""
@@ -7115,6 +7116,44 @@ class Accounts:
             except Exception:
                 log.exception("photo loop error")
             await asyncio.sleep(random.uniform(*self.PHOTO_ROUND))
+
+    # -- profile name ------------------------------------------------------
+
+    NAME_MAX = 64  # Telegram's limit for each part
+    NAME_TIMEOUT = 60
+
+    async def change_name(self, account_id: int, first: str, last: str) -> tuple[bool, str]:
+        """Give the account another profile name: (done, reason if not)."""
+        poster, account = self.posters.get(account_id), await self.store.account(account_id)
+        if account is None or account["removed_at"]:
+            return False, "این اکانت دیگر وجود ندارد."
+        if poster is None or not poster.online or not account["user_id"]:
+            return False, "این اکانت الان وصل نیست."
+        if account_id in self._name_changes or poster.switching:
+            return False, "کار قبلی روی این اکانت هنوز تمام نشده."
+        self._name_changes.add(account_id)
+        try:
+            with poster.sending():  # a proxy change waits for it
+                async with asyncio.timeout(self.NAME_TIMEOUT):
+                    # an empty last name removes the old one; the bio is not sent, so it stays
+                    await poster.client(functions.account.UpdateProfileRequest(first_name=first, last_name=last))
+        except Exception as error:
+            cause = type(error).__name__
+            log.warning("profile name of account %s not changed (%s)", account_id, cause)
+            if isinstance(error, FloodWaitError):  # about the profile only: sending goes on
+                return False, f"تلگرام برای تغییر نام {fa(math.ceil(error.seconds / 60))} دقیقه محدودیت گذاشت؛ بعد از آن دوباره امتحان کن."
+            if isinstance(error, TimeoutError):
+                return False, "جواب تلگرام نرسید و معلوم نیست نام عوض شده یا نه؛ کمی بعد دوباره امتحان کن."
+            if await poster._account_send_error(error):
+                return False, ACCOUNT_LIMITED
+            if isinstance(error, RPCError) and (error.code or 0) == 400:
+                return False, f"تلگرام این نام را قبول نکرد ({cause})."
+            return False, f"نام عوض نشد ({cause})."
+        else:
+            await self.store.update_account(account_id, name=" ".join(filter(None, [first, last])))
+        finally:
+            self._name_changes.discard(account_id)
+        return True, ""
 
     # -- @SpamBot: does Telegram limit the account? --------------------------
 
@@ -11070,6 +11109,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 <b>✋ سرعت دستی:</b> از ۱۰٪ تا ۱۵۰٪. در حالت دستی ترمز خودکار عمل نمی‌کند، ولی هشدار می‌دهد.
 <b>⛔️ محدودیت ارسال تلگرام:</b> ارسال آن اکانت ۶ ساعت متوقف می‌شود. برای FloodWait تا پایان زمان تعیین‌شده از طرف تلگرام صبر می‌کند. وضعیت محدودیت حساب را در @SpamBot ببین.
 <b>📷 عکس پروفایل:</b> عکس هر اکانت هر ۲۴ تا ۸۰ ساعت، بیرون از ساعات سکوت، خودکار عوض می‌شود. اکانتی که عکس اختصاصی دارد فقط از همان‌ها استفاده می‌کند؛ بقیه از «📷 عکس‌های همگانی». در ۴۸ ساعت اول، عکس اکانت عوض نمی‌شود.
+<b>✏️ نام پروفایل:</b> در صفحهٔ هر اکانت، «✏️ تغییر نام پروفایل» را بزن و نام جدید را بفرست.
 <b>🗑 حذف اکانت:</b> Herald از آن اکانت خارج می‌شود. خود اکانت در گروه‌ها می‌ماند."""),
 
     ("leads", "🔎 سرنخ‌ها", """🔎 <b>سرنخ‌ها (مشتری‌های احتمالی)</b>
@@ -12048,7 +12088,7 @@ class Panel:
         **dict.fromkeys(("groups", "grp", "glim", "gvpn", "gleave", "gleave!", "gkeep", "gone",
                          "prune", "prunex", "queue", "qretry"), "groups"),
         **dict.fromkeys(("accs", "acc", "aen", "aspd", "aspn", "awarm", "arecon", "adel", "adel!",
-                         "aproxy", "proxycfg", "proxyfetch", "photos", "photo", "photodel", "photodel!", "photonow"), "accounts"),
+                         "accname", "aproxy", "proxycfg", "proxyfetch", "photos", "photo", "photodel", "photodel!", "photonow"), "accounts"),
         **dict.fromkeys(("leads", "tpls", "tpl", "tpldel", "ltog", "leadcsv"), "leads"),
         **dict.fromkeys(("stats", "peak"), "home"),
         **dict.fromkeys(("admins", "adm", "admp", "admnew", "admdel", "admdel!", "admlog", "admtop", "admsales"), "admins"),
@@ -13401,6 +13441,10 @@ class Panel:
         "photo": ("📷 <b>افزودن عکس پروفایل</b>",
                   "یک یا چند عکس را با هم بفرست؛ فقط <code>.jpg</code> و <code>.png</code> تا ۱۰ مگابایت.\n"
                   "برای حفظ کیفیت، عکس را به‌صورت فایل بفرست."),
+        "accname": ("✏️ <b>تغییر نام پروفایل</b>",
+                    "نام و نام خانوادگی جدید را با فاصله بفرست، مثلاً <code>علی رضایی</code>. "
+                    "کلمهٔ اول نام می‌شود و بقیه نام خانوادگی؛ هر بخش حداکثر ۶۴ کاراکتر.\n"
+                    "اگر فقط یک کلمه بفرستی، نام خانوادگی خالی می‌شود."),
         "voice": ("🎤 <b>افزودن ویس</b>",
                   "یک ویس یا فایل صوتی بفرست."),
         "proxycfg": ("🔌 <b>افزودن کانفیگ پروکسی</b>",
@@ -13522,6 +13566,10 @@ class Panel:
             row = await self.store.account(_arg([arg], 0))
             if row is None or row["removed_at"]:
                 return View(toast="این اکانت فعال نیست.", alert=True)
+        elif base == "accname":
+            row = await self.store.account(_arg([arg], 0))
+            if row is None or row["removed_at"]:
+                return View(toast="این اکانت دیگر وجود ندارد.", alert=True)
         elif base in ("tedl", "adfacts"):
             r = await self.store.text_by_id(_arg([arg], 0))
             if r is None:
@@ -13546,7 +13594,7 @@ class Panel:
             mode, time.monotonic() + self.INPUT_TTL, cq.message.message_id
         )
         title, body = self.PROMPTS[base]
-        if base == "accountapi":
+        if base in ("accountapi", "accname"):
             title += f" · {_esc(row['label'])} "
         text = (
             f"{title}\n{_SEP}\n{body}{current}\n\n"
@@ -13580,7 +13628,7 @@ class Panel:
             return view
         elif mode == "proxycfg":
             view = await self.v_proxy_cfg()
-        elif mode == "accountapi":
+        elif mode in ("accountapi", "accname"):
             view = await self.v_account(_arg([arg], 0)) or await self.v_accounts()
         elif mode.startswith("acc_"):
             await self.mgr.login_cancel(cq.from_user.id)
@@ -13629,6 +13677,7 @@ class Panel:
             "aibizterms": lambda m, a: self._take_lead_rule_field(m, a, "lead_terms"),
             "aibiztone": lambda m, a: self._take_lead_rule_field(m, a, "tone"),
             "radar": lambda m, a: self._take_radar(m),
+            "accname": self._take_account_name,
             "accountapi": lambda m, a: self._take_account_api(m, a, prompt=waiting),
             "acc_phone": lambda m, a: self._take_phone(m),
             "acc_qr_phone": lambda m, a: self._take_phone(m, qr=True),
@@ -14106,6 +14155,7 @@ class Panel:
         photo_lines, photo_rows = await self._photo_section(row)
         lines += photo_lines
         rows += photo_rows
+        rows.append([_b("✏️ تغییر نام پروفایل", f"h:in:accname:{account_id}")])
         proxy_lines, proxy_rows = await self._proxy_section(account_id)
         lines += proxy_lines
         rows += proxy_rows
@@ -14167,6 +14217,20 @@ class Panel:
         view = await self.v_account(account_id) or await self.v_accounts()
         view.toast = "▶️ این اکانت دوباره ارسال می‌کند" if on else "⏸ این اکانت دیگر ارسال و عضو نمی‌شود"
         return view
+
+    async def _take_account_name(self, m: Message, arg: str) -> tuple[View, bool]:
+        account_id = _arg([arg], 0)
+        parts = (m.text or "").strip().split(maxsplit=1)
+        if not parts:
+            return View("⚠️ نام خالی است؛ نام جدید را بفرست، مثلاً <code>علی رضایی</code>."), False
+        first, last = parts[0], " ".join(parts[1].split()) if len(parts) > 1 else ""
+        for label, part in (("نام", first), ("نام خانوادگی", last)):
+            if len(part) > self.mgr.NAME_MAX:
+                return View(f"⚠️ {label} {fa(len(part))} کاراکتر است؛ حداکثر {fa(self.mgr.NAME_MAX)} کاراکتر می‌شود. "
+                            "کوتاه‌ترش کن و دوباره بفرست."), False
+        done, reason = await self.mgr.change_name(account_id, first, last)
+        header = f"✅ نام پروفایل شد: <b>{_esc(f'{first} {last}'.strip())}</b>\n" if done else f"⚠️ {_esc(reason)}\n"
+        return await self.v_account(account_id, header=header) or await self.v_accounts(header=header), True
 
     async def _apply_account_api(self, aid: int, pair: tuple[int, str] | None) -> View:
         result = await self.mgr.change_account_api(aid, pair)
