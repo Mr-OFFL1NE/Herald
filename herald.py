@@ -2567,22 +2567,33 @@ class Store:
 
     async def record_ai_group_followup(self, account_id: int, group_id: int, sender_id: int,
                                        message_id: int, reply_to: int, incoming: str) -> bool:
-        """Consume direct replies from the buyer to a tracked Herald message."""
+        """Record a direct reply of the buyer to a tracked Herald message as the next turn.
+
+        False leaves the message to the normal radar: it is not a reply to a tracked
+        message, or that conversation is closed or has used all its turns."""
         with self._lock, self._conn:
             previous = self._conn.execute(
                 "SELECT r.*, root.conversation_closed AS closed FROM ai_reply_reviews r "
-                "JOIN ai_reply_reviews root ON root.id=r.conversation_id WHERE r.kind='lead' "
+                "JOIN ai_reply_reviews root ON root.id=COALESCE(r.conversation_id,r.id) WHERE r.kind='lead' "
                 "AND r.account_id=? AND r.peer_id=? AND r.sender_id=? AND r.outgoing_msg_id=? AND r.state='sent'",
                 (account_id, group_id, sender_id, reply_to),
             ).fetchone()
             if previous is None:
                 return False
+            if self._conn.execute(
+                "SELECT 1 FROM ai_reply_reviews WHERE kind='lead' AND account_id=? AND peer_id=? AND message_id=?",
+                (account_id, group_id, message_id),
+            ).fetchone():
+                return True  # Seen again; it already has its row.
+            if previous["closed"]:
+                return False
             conversation_id = previous["conversation_id"]
+            if not conversation_id:
+                conversation_id = previous["id"]
+                self._conn.execute("UPDATE ai_reply_reviews SET conversation_id=id WHERE id=?", (conversation_id,))
             normalized = normalize_lead_text(incoming)
             anchor = "" if previous["sales_topic"] in ("proxy", "free") else (previous["sent_body"] or previous["draft"] or "")
             topic = vpn_sales_intent(normalized, anchor, previous["sales_topic"] or "", direct=True)
-            if previous["closed"] or not topic:
-                return True
             if topic == "decline":
                 self._conn.execute("UPDATE ai_reply_reviews SET conversation_closed=1 WHERE id=?", (conversation_id,))
                 self._conn.execute("UPDATE ai_reply_reviews SET state='obsolete' WHERE conversation_id=? AND state IN ('queued','ready')",
@@ -2592,7 +2603,7 @@ class Store:
                 (conversation_id,),
             ).fetchone()
             if sent >= herald_sales.MAX_TURNS:
-                return True
+                return False
             source = previous["source_url"]
             source = f"{source.rsplit('/', 1)[0]}/{message_id}" if source and "/" in source else None
             saved = self._conn.execute(
@@ -2604,7 +2615,8 @@ class Store:
                  incoming[:1500], source, utcnow(), conversation_id, reply_to, herald_sales.PRIORITIES.get(topic, 0),
                  conversation_id, message_id),
             )
-            if saved.rowcount:
+            # A reply without a known topic («اره») does not replace an earlier one still waiting for an answer.
+            if saved.rowcount and topic:
                 self._conn.execute(
                     "UPDATE ai_reply_reviews SET state='obsolete' WHERE conversation_id=? AND message_id<? "
                     "AND state IN ('queued','ready')", (conversation_id, message_id),
@@ -9088,16 +9100,18 @@ class Control:
                 log.debug("could not close an admin's card", exc_info=True)
 
     async def show_undrafted_lead(self, row: Any) -> bool:
-        """The model failed. If limited admins wait for this lead, show it without a suggestion."""
+        """The model failed. Show the lead without a suggestion if limited admins wait for it
+        or it is the buyer's reply in a conversation, which has no other report."""
         if row["kind"] != "lead":
             return False
-        if not any([await self.admin_sees_review(admin_id, row) for admin_id in list(self.store.panel_admins)]):
+        if not row["in_reply_to"] and not any([await self.admin_sees_review(admin_id, row) for admin_id in list(self.store.panel_admins)]):
             return False
         changed = await self.store.ex("UPDATE ai_reply_reviews SET draft='' WHERE id=? AND state='queued'", (row["id"],))
         if not changed.rowcount:
             return False
         try:
-            await self.show_queued_ai_review(row, "", [], None)
+            prior = (await self.store.ai_conversation(row))[1] if row["in_reply_to"] else []
+            await self.show_queued_ai_review(row, "", self.ai_turn_lines(prior), None, turn=len(prior) + 1)
         except Exception:
             log.warning("could not show a lead without a draft", exc_info=True)
             return False
@@ -9737,6 +9751,13 @@ class Control:
         party = "هرالد" if message.out else "مشتری"
         return f"{party}: {(message.message or '[رسانه یا پیام بدون متن]')[:230]}"
 
+    @staticmethod
+    def ai_turn_lines(prior: list[Any]) -> list[str]:
+        return [
+            line for turn in prior[-3:] if turn["state"] == "sent"
+            for line in (f"مشتری: {turn['incoming'][:170]}", f"هرالد: {turn['draft'][:200]}")
+        ]
+
     def ai_review_header(self, row: Any) -> str:
         name = _esc(row["sender_name"] or "بدون نام")
         handle = f" · @{_esc(row['sender_username'])}" if row["sender_username"] else ""
@@ -9817,23 +9838,27 @@ class Control:
             root, prior = await self.store.ai_conversation(row)
             normalized = normalize_lead_text(row["incoming"])
             declining = bool(herald_sales.DECLINE.search(normalized) or "صرف نظر" in normalized)
-            if declining:
-                await self.store.ex("UPDATE ai_reply_reviews SET conversation_closed=1 WHERE id=?", (root,))
-            if len(prior) < herald_sales.MAX_TURNS and (declining or not any(turn["conversation_closed"] for turn in prior)):
+            history_lines = self.ai_turn_lines(prior)
+            can_continue = len(prior) < herald_sales.MAX_TURNS and (
+                declining or not any(turn["conversation_closed"] for turn in prior))
+            if can_continue:
                 offer = await self.vpn_offer(row, [turn for turn in prior if turn["state"] == "sent"], lead)
-            if offer is None:
+            manual = offer is None and can_continue and bool(row["in_reply_to"])
+            # «رایگان نمی‌خوام، پولی بده» is not a goodbye: a card for a manual answer stays open.
+            if declining and not manual:
+                await self.store.ex("UPDATE ai_reply_reviews SET conversation_closed=1 WHERE id=?", (root,))
+            if manual:
+                scope, model, draft = "vpn:followup", "manual", ""
+            elif offer is None:
                 await self.store.ex("UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state='queued'", (row["id"],))
                 return
-            history_lines = [
-                line for turn in prior[-3:] if turn["state"] == "sent"
-                for line in (f"مشتری: {turn['incoming'][:170]}", f"هرالد: {turn['draft'][:200]}")
-            ]
-            scope = f"vpn:{offer.topic}"
-            guidance, _ = await self.ai_review_context(row, scope)
-            if row["admin_msg_id"]:
-                model, draft = "catalog", offer.options[0]
             else:
-                model, draft = await self.personalized_vpn_copy(row, offer, guidance, history_lines)
+                scope = f"vpn:{offer.topic}"
+                guidance, _ = await self.ai_review_context(row, scope)
+                if row["admin_msg_id"]:
+                    model, draft = "catalog", offer.options[0]
+                else:
+                    model, draft = await self.personalized_vpn_copy(row, offer, guidance, history_lines)
         else:
             if row["kind"] == "dm":
                 past = await self.ai_review_history(row, before=row["message_id"], limit=5)
@@ -9897,9 +9922,9 @@ class Control:
     async def show_queued_ai_review(self, row: Any, draft: str, history_lines: list[str],
                                     offer: herald_sales.Offer | None, *, turn: int = 1) -> None:
         text = self.ai_review_header(row)
-        if offer:
+        if offer or turn > 1:
             text += f"\n<i>پاسخ {fa(turn)} از {fa(herald_sales.MAX_TURNS)} این گفت‌وگو</i>"
-            if offer.topic in (herald_sales.RESELLER_TOPICS | herald_sales.SUPPLIER_TOPICS):
+            if offer and offer.topic in (herald_sales.RESELLER_TOPICS | herald_sales.SUPPLIER_TOPICS):
                 text += "\n🤝 <b>پیشنهاد همکاری فروش VPN</b>"
         if history_lines:
             text += "\n<i>پیام‌های قبلی</i>\n" + _esc("\n".join(history_lines))
@@ -10199,7 +10224,8 @@ class Control:
             await cq.answer("این پیشنهاد قبلاً بررسی شده یا گفت‌وگو بسته است.", show_alert=True)
             return None
         await cq.answer("در حال ارسال…")
-        delivery_ids = [] if row["sales_topic"] else None
+        # A lead answered by hand has no sales topic, but the buyer's reply to it must be recognised too.
+        delivery_ids = [] if row["sales_topic"] or row["kind"] == "lead" else None
         used_mode: list[str] = []
         uncertain = False
         mode = "p" if private else "g"

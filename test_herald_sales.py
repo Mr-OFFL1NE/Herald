@@ -803,9 +803,8 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
             row = await self.approve(row)
             self.assertEqual(row["outgoing_msg_id"], 1001)
 
-            for other, message in ((999, "قیمت؟"), (201, "قیمت هندونه چنده؟")):
-                await poster._radar(-1000, SimpleNamespace(id=2, sender_id=other, message=message,
-                                    reply_to=SimpleNamespace(reply_to_msg_id=1001)), None)
+            await poster._radar(-1000, SimpleNamespace(id=2, sender_id=999, message="قیمت؟",
+                                reply_to=SimpleNamespace(reply_to_msg_id=1001)), None)
             self.assertEqual(len(await self.store.q("SELECT id FROM ai_reply_reviews")), 1)
 
             for seq, question in enumerate(("اندروید", "قیمت ۳۰ گیگ ۳۰ روزه؟", "گرونه", "تست دارین؟", "از کجا بخرم؟"), 2):
