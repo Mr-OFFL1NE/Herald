@@ -328,7 +328,7 @@ class ChannelSourceTests(unittest.IsolatedAsyncioTestCase):
             "https://t.me/c/987654321",
         )
 
-    async def test_source_only_joins_channels_and_counts_the_join_after_removal(self):
+    async def test_source_channel_counts_the_join_after_removal(self):
         source = await self.add_source()
         self.client.get_entity.return_value = self.channel
         await self.poster._join_channel_source(source)
@@ -339,13 +339,6 @@ class ChannelSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.store.account_overview())[self.account_id]["joins"], 1)
         await self.store.remove_channel_source(source["id"])
         self.assertEqual(await self.store.joins_today(self.account_id), 1)
-        source = await self.add_source()
-        self.channel.broadcast, self.channel.megagroup = False, True
-        self.client.reset_mock()
-        await self.poster._join_channel_source(source)
-        self.client.assert_not_awaited()
-        failed, = await self.store.channel_sources()
-        self.assertEqual(failed["status"], "failed")
 
     async def test_private_source_waits_for_approval_without_resubmitting(self):
         source = await self.add_source("https://t.me/+PrivateSource")
