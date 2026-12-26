@@ -77,6 +77,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 import herald_app
+import herald_buyers
 import herald_sales
 
 try:
@@ -11041,6 +11042,7 @@ Herald در گروه‌های تبلیغاتی، با یک یا چند اکان�
 <b>🌙 ساعات سکوت</b>: در این ساعت‌ها خودکار تبلیغ نمی‌شود (⚙️ تنظیمات › 🌙).
 <b>🕐 ساعات پیک</b>: نمودار شلوغی گروه‌ها در هر ساعت. در ساعات پیک (۲۲ تا ۲) فاصله ارسال‌ها کوتاه‌تر است.
 <b>📊 آمار</b>: امروز در کنار دیروز، درصد موفقیت ارسال و رم مصرفی ربات.
+<b>📊 خریداران ریون و منبع</b>: چند نفر از خریداران ریون در داده‌های هرالد هم هستند و چند نفرشان قبل از اولین پرداخت دیده شده‌اند.
 <b>🔄 بروزرسانی</b>: عددها را تازه می‌کند."""),
 
     ("texts", "📝 متن‌ها و ویس", """📝 <b>متن‌های تبلیغ</b>
@@ -11382,6 +11384,7 @@ class Panel:
             "aitest": self.r_lead_ai_test,
             "aiex": self.r_ai_examples,
             "conversion": self.r_conversion,
+            "buyers": self._owner_only(self.r_buyers),
             "aiexstyle": self.r_ai_example_style_only,
             "aibiz": self.r_lead_ai_businesses,
             "in": self.r_input,
@@ -11812,6 +11815,7 @@ class Panel:
             [_b("📡 کانال‌های منبع", "h:sources:0"), _b("🤝 گروه‌های همکاری", "h:cgroups:0")],
             [_b("🔎 سرنخ‌ها", "h:leads"), _b("🕐 ساعات پیک", "h:peak")],
             [_b("📊 آمار", "h:stats"), _b("⚙️ تنظیمات", "h:set")],
+            [_b("📊 خریداران ریون و منبع", "h:buyers")],
             [_b("👤 اکانت‌ها", "h:accs"), _b("👮 ادمین‌ها", "h:admins")],
             [_b("❓ راهنما", "h:help")],
             [_b("🚀 راهنمای شروع از صفر", "h:help:start")] if not texts or not accounts else [],
@@ -12090,7 +12094,7 @@ class Panel:
         **dict.fromkeys(("accs", "acc", "aen", "aspd", "aspn", "awarm", "arecon", "adel", "adel!",
                          "accname", "aproxy", "proxycfg", "proxyfetch", "photos", "photo", "photodel", "photodel!", "photonow"), "accounts"),
         **dict.fromkeys(("leads", "tpls", "tpl", "tpldel", "ltog", "leadcsv"), "leads"),
-        **dict.fromkeys(("stats", "peak"), "home"),
+        **dict.fromkeys(("stats", "peak", "buyers"), "home"),
         **dict.fromkeys(("admins", "adm", "admp", "admnew", "admdel", "admdel!", "admlog", "admtop", "admsales"), "admins"),
         "set": "settings",
     }
@@ -13267,6 +13271,64 @@ class Panel:
 
     async def r_conversion(self, cq, args) -> View:
         return await self.v_conversion()
+
+    BUYER_SAMPLES = 5
+
+    async def v_buyers(self) -> View:
+        """Raven's buyers next to what Herald knows about them. Only reads, on both sides."""
+        kb = _kb([_b("🔄 بروزرسانی", "h:buyers"), _b(*HOME_BTN)])
+        lines = ["📊 <b>خریداران ریون و منبع</b>", _SEP]
+        try:
+            payments = await asyncio.to_thread(herald_buyers.raven_payments)
+        except herald_buyers.RavenUnavailable as e:
+            log.warning("raven buyers report: %s", e)
+            return View("\n".join(lines + ["❌ <b>دیتابیس ریون در دسترس نیست</b>", _esc(str(e)), "",
+                                           "گزارش ساخته نشد و چیزی عوض نشد. کمی بعد «🔄 بروزرسانی» را بزن.",
+                                           _SEP, self._stamp()]), kb)
+        if not payments:
+            return View("\n".join(lines + ["هنوز پرداخت موفقی در ریون ثبت نشده.", _SEP, self._stamp()]), kb)
+        rows = await self.store.q(herald_buyers.SIGHTINGS, (
+            json.dumps(sorted({p[0] for p in payments})), json.dumps(sorted({p[1] for p in payments if p[1]}))))
+        buyers = herald_buyers.match(payments, rows)
+
+        def block(title: str, n: herald_buyers.Counts) -> list[str]:
+            if not n.buyers:
+                return [f"<b>{title}</b>", "پرداختی نبوده."]
+
+            def share(value: int) -> str:
+                return f"<b>{fa(value)}</b> ({fa(round(100 * value / n.buyers))}٪)"
+            return [f"<b>{title}</b>",
+                    f"🛒 <b>{fa(n.buyers)}</b> خریدار   ·   {fa(n.payments)} پرداخت موفق",
+                    f"🟢 مرتبط با هرالد: {share(n.linked)}",
+                    f"      ⏱ قبل از اولین پرداخت: {share(n.before)}",
+                    f"🟡 فقط در گروه‌های هرالد دیده شده: {share(n.group_only)}",
+                    f"⚪️ نامشخص: {share(n.unknown)}"]
+
+        lines += block("از روز اول", herald_buyers.count(buyers))
+        lines += ["", *block("۳۰ روز اخیر", herald_buyers.count(buyers, datetime.now(timezone.utc) - timedelta(days=30)))]
+        samples = [b for b in buyers if b.contact][:self.BUYER_SAMPLES]
+        if samples:
+            lines += [_SEP, "<b>آخرین خریداران مرتبط</b>"]
+        for b in samples:
+            if b.contact.kind == "dm":
+                where = "✉️ پیام خصوصی"
+            else:
+                where = _esc(_short(b.contact.title or "پیام گروه", 40))
+                where = "🔎 " + (f'<a href="{_esc(b.contact.link)}">{where}</a>' if b.contact.link else where)
+            lines += [f"• <b>{_esc(_short(b.name or 'کاربر', 24))}</b> — آخرین پرداخت {ago(max(b.paid).isoformat())}",
+                      f"   {where} · {ago(b.contact.at.isoformat())}، "
+                      + ("قبل از اولین پرداخت" if b.before_payment else "بعد از اولین پرداخت")]
+        lines += [
+            _SEP,
+            "<i>این تطبیق تقریبی است: ریون start_param را ذخیره نمی‌کند، پس فقط شناسه و یوزرنیم مقایسه می‌شود. "
+            "«مرتبط» یعنی درخواستش در گروه ثبت شده یا به ما پیام داده. از بین آن‌ها ردیف ⏱ به نتیجهٔ هرالد نزدیک‌تر است؛ بقیه بعد از پرداخت دیده شده‌اند. "
+            "«نامشخص» یعنی ردی نداریم؛ شاید تبلیغ را دیده و بی‌پیام خریده باشد. پیام‌های غیرلید بعد از ۳۰ روز پاک می‌شوند.</i>",
+            self._stamp(),
+        ]
+        return View("\n".join(lines), kb)
+
+    async def r_buyers(self, cq, args) -> View:
+        return await self.v_buyers()
 
     async def v_ai_examples(self, page: int = 0) -> View:
         counts = await self.store.q("SELECT COUNT(*) AS n FROM ai_reply_examples")
