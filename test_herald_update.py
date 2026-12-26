@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FILES = ("herald.py", "herald_app.py", "herald_board.py", "herald_sales.py", "herald_sales_playbook.json", "herald_sales_sync.py",
+FILES = ("herald.py", "herald_app.py", "herald_board.py", "herald_buyers.py", "herald_sales.py", "herald_sales_playbook.json", "herald_sales_sync.py",
          "requirements.txt", "herald_update.sh")
 LIMITS = Path("deploy/herald.service.d/60-limits.conf")
 # A bot file holding DOES_NOT_START passes the checks but fails as a service;
