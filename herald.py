@@ -65,6 +65,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -145,7 +146,7 @@ log = logging.getLogger("herald")
 # specifications and links can describe what a customer wants to buy.
 # ---------------------------------------------------------------------------
 
-LEAD_RULESET_VERSION = "v7"
+LEAD_RULESET_VERSION = "v8"
 LEAD_REPORT_MIN = 60  # score needed to send a report
 
 PERSIAN_TRANSLATION = str.maketrans({
@@ -162,17 +163,40 @@ LEAD_PRODUCT_WITH_ZWSP = re.compile("|".join(
     "\u200b*".join(word)
     for word in ("کانفیگ", "کانفیک", "پروکسی", "پراکسی", "فیلترشکن", "ویپیان", "v2ray", "vpn", "config", "proxy")
 ))
+# Only rewrite known chat spellings. Repeated letters can be part of a word.
+LEAD_SPELLINGS = {
+    "فیلترشکم": "فیلترشکن", "فیلترشگن": "فیلترشکن", "فلیترشکن": "فیلترشکن",
+    "فیتلرشکن": "فیلترشکن", "کانفینگ": "کانفیگ", "کافینگ": "کانفیگ",
+    "کامفیگ": "کانفیگ", "کونفیگ": "کانفیگ", "کانفیگگ": "کانفیگ",
+    "پراکسی": "پروکسی", "پورکسی": "پروکسی", "پرکسی": "پروکسی",
+    "پروگسی": "پروکسی", "پروکثی": "پروکسی", "پروسکی": "پروکسی", "پروکسیی": "پروکسی",
+    "مخام": "میخوام", "مخوام": "میخوام", "مبخام": "میخوام", "میخوم": "میخوام", "میخاهم": "میخواهم",
+    "میخواام": "میخوام", "میخوامم": "میخوام", "میخامم": "میخام",
+    "دارع": "داره", "میشناسع": "میشناسه", "کیداره": "کی داره", "کسیی": "کسی",
+    "باچی": "با چی", "باپروکسی": "با پروکسی", "چیدارید": "چی دارید", "چیدارین": "چی دارین",
+}
+LEAD_SPELLING_RE = re.compile(r"\b(?:" + "|".join(LEAD_SPELLINGS) + r")\b")
+# Product names typed without a space: "vpnمیخوام", "نتوفیلتر شکنم". No other word contains them.
+GLUED_BEFORE_PRODUCT_RE = re.compile(r"(?<=[آ-ی])(?=(?:فیلتر\s*شکن|کانفی[گک]|پروکسی|vpn|v2ray|proxy|config))")
+GLUED_AFTER_PRODUCT_RE = re.compile(r"\b(vpn|v2ray|proxy|config)(?=[آ-ی]{3})(?!(?:هام?|های?م?|مون|تون|شون)\b)")
+ARABIC_PRESENTATION_RE = re.compile(r"[\ufb50-\ufdff\ufe70-\ufefc]+")
 
 
 def normalize_lead_text(value: str) -> str:
-    value = (value or "").translate(PERSIAN_TRANSLATION).lower()
+    value = ARABIC_PRESENTATION_RE.sub(lambda match: unicodedata.normalize("NFKC", match[0]), value or "")
+    value = value.translate(PERSIAN_TRANSLATION).lower()
     value = re.sub(r"(?<=\d)[,٬](?=\d{3}(?!\d))", "", value)
     value = re.sub(r"[ً-ٰٟـ]", "", value)  # harakat, tatweel
     if "\u200b" in value:
         value = LEAD_PRODUCT_WITH_ZWSP.sub(lambda match: match[0].replace("\u200b", ""), value)
     value = re.sub(r"([^\W\d_])\1{2,}", r"\1\1", value)  # "سلاااام" -> "سلاام"
     value = re.sub(r"[^\w\s@.+:/?$%-]", " ", value, flags=re.UNICODE)
-    value = re.sub(r"\bمی\s+(?=[آ-ی])", "می", value)  # "می خوام" -> "میخوام"
+    value = re.sub(r"\b(ن?می)\s+(?=[آ-ی])", r"\1", value)
+    value = re.sub(r"\bندا\s+ره\b", "نداره", value)
+    value = re.sub(r"(\b|(?<=وقتا))با(?=(?:پروکسی|فیلترشکن)\b)", r"\1با ", value)
+    value = GLUED_BEFORE_PRODUCT_RE.sub(" ", value)
+    value = GLUED_AFTER_PRODUCT_RE.sub(r"\1 ", value)
+    value = LEAD_SPELLING_RE.sub(lambda match: LEAD_SPELLINGS[match[0]], value)
     return re.sub(r"\s+", " ", value).strip()
 
 
@@ -191,9 +215,11 @@ def vpn_sales_intent(normalized: str, previous_reply: str = "", previous_topic: 
     other = bool(OTHER_PRODUCT_RE.search(normalized) or NOT_VPN_CONFIG_RE.search(normalized))
     if (other and not vpn) or is_seller_offer(normalized):
         return None
+    proxy = PROXY_RE.search(normalized)
+    only_proxy = bool(proxy and not VPN_RE.search(NOT_VPN_CONFIG_RE.sub(" ", normalized)))
     topic = herald_sales.decision(
         normalized, vpn=vpn, previous_reply=previous_reply,
-        only_proxy=bool(PROXY_RE.search(normalized) and not VPN_RE.search(PROXY_RE.sub(" ", normalized))),
+        only_proxy=only_proxy,
         unrelated=other,
         previous_topic=previous_topic, direct=direct or bool(previous_topic),
     )
@@ -201,10 +227,11 @@ def vpn_sales_intent(normalized: str, previous_reply: str = "", previous_topic: 
         return topic
     if herald_sales.DECLINE.search(normalized) or herald_sales.NO_LEAD.search(normalized):
         return None
-    if PROXY_RE.search(normalized) and herald_sales.ONLY_PROXY.search(normalized):
+    if proxy and herald_sales.ONLY_PROXY.search(normalized):
         return None  # Report a proxy-only lead without recommending a configuration.
-    if vpn and (asks_to_buy(normalized) or OWN_CONNECTION_RE.search(normalized) or WORKS_Q_RE.search(normalized)):
-        if PROXY_RE.search(normalized) and not VPN_RE.search(PROXY_RE.sub(" ", normalized)):
+    own_failure = OWN_CONNECTION_RE.search(normalized) and CONNECTION_FAILURE_RE.search(normalized)
+    if vpn and (asks_to_buy(normalized) or own_failure or WORKS_Q_RE.search(normalized)):
+        if only_proxy:
             return "proxy"
         if SELLER_NEEDED_RE.search(normalized):
             return "value" if herald_sales.QUALITY.search(normalized) or herald_sales.OBJECTION.search(normalized) else "buy"
@@ -220,18 +247,29 @@ def _rx(*parts: str) -> re.Pattern:
 
 # -- what the message is about ----------------------------------------------
 
+FILTER_WORD = r"فیل(?:\s?تر)?\s?شک(?:ن|ون)"
+CONFIG_WORD = r"(?:ک(?:ا)?نفی[گکق]|config|kanfig)"
+VPN_WORD = rf"(?:{FILTER_WORD}|{CONFIG_WORD}|وی\s?پی\s?ا?ن|vpn|v\s+p\s+n|filter\s?shekan(?:am)?)"
+PROXY_WORD = r"(?:پرو?کسی|prox[yi]|proxies|proksi|mtproto|socks5?)"
+PRODUCT_ENDING = r"(?:ها(?:ی(?:م|ت|ش|مان|تان|شان)?|م|ت|ش|مون|تون)?|ای(?:م|ت|ش)?|ام|یم|تون|مون|[متشی]|ا)?"
+PRODUCT_WORD = rf"\b(?:{VPN_WORD}|{PROXY_WORD}){PRODUCT_ENDING}\b"
 VPN_RE = _rx(
-    r"\bvpn", r"وی\s?پی\s?ان", r"ویپیان", r"فیلتر\s?شک(?:ن|ون)", r"فیل\s?شکن", r"ضد\s?فیلتر", r"\bv2ray", r"\bv2rayng",
-    r"وی\s?(?:تو|2)\s?ری", r"\bv2\b", r"ک(?:ا)?نفی[گکق]", r"\bconfig", r"پرو?کسی", r"پراکسی", r"\bproxy", r"\bmtproto\b",
-    r"وا?یرگارد", r"wire\s?guard", r"open\s?vpn", r"\bvless", r"\bvmess", r"\btrojan", r"تروجان",
-    r"shadow\s?socks", r"شادو\s?ساکس", r"\boutline", r"اوت\s?لاین", r"hiddify", r"هیدیفای",
-    r"napster", r"ناپستر", r"psiphon", r"سایفون", r"express\s?vpn", r"اکسپرس", r"nord\s?vpn",
-    r"\bnekobox", r"\bstreisand", r"ای\s?پی\s?ثابت", r"\bip\s?ثابت", r"\bsocks5?\b", r"ساکس",
+    rf"\b{VPN_WORD}{PRODUCT_ENDING}\b", r"\bضد\s?فیلتر\b",
+    r"\b(?:v2(?:ray(?:ng)?|ry)?|وی\s?(?:تو|2)\s?ری|وا?یر\s?گارد|wire\s?guard|open\s?vpn|vless|vmess|trojan|تروجان)\b",
+    r"\b(?:shadow\s?socks|شادو\s?ساکس|outline|اوت\s?لاین|hiddify|هیدیفای|psiphon|سایفون|nekobox|streisand|ساکس)\b",
+    r"\b(?:napsternetv?|napster|نا?پستر(?:نت)?|express\s?vpn|nord\s?vpn|(?:ای\s?پی|ip)\s?ثابت)\b",
+    r"(?<!علی )(?<!پست )\bاکسپرس\b",
+    r"\b(?:با|بدون)\s+فیلتر\b",
+    r"\bفیلتر(?:م| شما)\b(?=.{0,30}(?:وصل|نمیاد|کار\s?نمی|قطع))(?!\b.{0,30}\b(?:عکس|تصویر|لنز)\b)",
+    r"\bفیلتر\s+(?:خوب|قوی|سالم)\b(?=\s+(?:بد|بفرست|معرفی))",
 )
-# proxy requests get their own category so they can be switched off
-PROXY_RE = _rx(r"پرو?کسی", r"پراکسی", r"\bproxy", r"\bproxies", r"\bmtproto", r"\bsocks5?\b", r"\bپروکسی\s?تلگرام")
-# "کانفیگ" of a router or a game is not a VPN
-NOT_VPN_CONFIG_RE = _rx(r"کانفیگ\s+(?:مودم|روتر|سرور\s+ماینکرفت|بازی|گرافیک|کالاف|پابجی)", r"config\s+(?:modem|router)")
+PROXY_RE = _rx(rf"\b{PROXY_WORD}{PRODUCT_ENDING}\b")
+# The same product words occur in router setup, gaming and software development.
+NOT_VPN_CONFIG_RE = _rx(
+    rf"\b{CONFIG_WORD}\s+(?:مودم|روتر|(?:سرور\s+)?ماینکرفت|بازی|گرافیک|کالاف|پابجی|سیستم|تلویزیون|modem|router)\w*",
+    rf"\b(?:مودم|روتر|سرور\s+ماینکرفت|سیستم\s+گیمینگ)\s+{CONFIG_WORD}\b",
+    rf"\b{PROXY_WORD}\s+(?:(?:در\s+)?(?:جاوااسکریپت|پایتون|javascript|python)|vote)\b",
+)
 
 # other products sold in the same groups - not our lead
 OTHER_PRODUCT_RE = _rx(
@@ -240,6 +278,7 @@ OTHER_PRODUCT_RE = _rx(
     r"chat\s?gpt", r"\bgpt", r"سیم\s?کارت", r"\bشارژ\s+(?:ایرانسل|همراه|رایتل|سیم)", r"مودم", r"روتر",
     r"گیفت\s?کارت", r"gift\s?card", r"لینکدونی", r"استارلینک", r"ممبر", r"فالوور", r"فالور", r"\bلایک", r"\bویو\b", r"\bسین\b",
     r"سرور\s+مجازی", r"\bvps\b", r"وی\s?پی\s?اس", r"هاست", r"دامنه", r"ماینکرفت", r"\bسی\s?پی\b", r"یوسی",
+    r"\b(?:ربات|اکانت)\s+تلگرام\w*|\b(?:هارد|فلش مموری|فضای ذخیره|علی اکسپرس)\b",
 )
 
 # -- someone asking for one --------------------------------------------------
@@ -258,8 +297,9 @@ BUY_STRONG_RE = _rx(
     r"\bخریدارم", r"\bخریدار\s+(?:هستم|vpn|وی|فیلتر|کانفیگ|هستیم)", r"\bبخرم\b", r"\bمیخرم\b", r"\bبخریم\b",
     r"\bمیخریم\b", r"\bتهیه\s+کنم",
     # asking for a recommendation
-    r"معرفی\s?(?:کنید|کنین|کن|بفرمایید|میکنید)", r"پیشنهاد\s?(?:بدید|بدین|بده|میدید|میدین|میکنید|میکنین|دارید)",
-    r"(?:چی|کدوم|کدام|کدومش|کدومشون)\s+(?:خوبه|بهتره|بهترینه|پیشنهاد)", r"بهترین\b(?:\s+\S+){0,3}?\s+(?:چیه|کدومه|کدامه)", r"\b(?:چی|کدوم|کدام)\s+(?:هست|هستش|است)\s*\?", r"\bچیه\s*\?",
+    r"معرفی\s?(?:کنید|کنین|کنه|کن|بفرمایید|میکن(?:ید|ین|ی))\b",
+    r"پیشنهاد\s?(?:بدید|بدین|بده|میدی(?:د|ن)?|میکنید|میکنین|دارید)\b",
+    r"(?:چی|کدومو?|کدام|کدومش|کدومشون)\s+(?:خوبه|بهتره|بهترینه|پیشنهاد|بگیرم|بخریم)", r"بهترین\b(?:\s+\S+){0,3}?\s+(?:چیه|کدومه|کدامه)", r"\b(?:چی|کدوم|کدام)\s+(?:هست|هستش|است)\s*\?", r"\bچیه\s*\?",
     r"(?:از\s+)?کجا\b(?:\s+\S+){0,5}?\s+(?:بخرم|بگیرم|بخریم|خرید|بخریم|تهیه|پیدا\s+کنم|گرفت)\b", r"(?:چجوری|چطوری|چطور)\s+(?:بخرم|بگیرم|تهیه)",
     # asking the price (a seller states it instead)
     r"(?:قیمت|قیمتش|قیمتاش|هزینه)\b(?:\s+\S+){0,3}?\s*(?:چنده|چند|چقدره|چقده|چقد|چطوره)", r"(?:چند|چقدر)\s+(?:میدی|میدین|میدید|میفروشی|میفروشید|حساب\s?میکنی)",
@@ -273,7 +313,8 @@ BUY_STRONG_RE = _rx(
     r"\b(?:kasi|ki|hark[iy]|yeki)\b(?:\s+\S+){0,6}?\s+(?:dare|daran|nadare|dari|darid|darin|befroshe)\b",
     r"\b(?:mikham|mikhastam|mikhaam|mikhasam|lazem\s?daram|niaz\s?daram|lazemam|bekharam|mikharam|kharidaram)\b",
     r"\b(?:moarefi|mo3refi)\s?(?:kon|konid|konin)\b", r"\bpishnahad\s?(?:bedid|bedin|bede)\b", r"\bgheymat(?:esh)?\s+(?:chande|chand|cheghadre)\b",
-    r"\b(?:dari|darid|darin|dare)\s*\?",
+    r"\b(?:dari|darid|darin|lotfan|be?frest(?:id|in)?|bedid)\b", r"\bdare\s*\?",
+    r"\bpishnahad\s+mid(?:i|id|in)\b",
     # English
     r"\bneed\s+(?:a\s+|some\s+)?(?:\w+\s+)?(?:vpn|proxy|config|v2ray)", r"\blooking\s+for\s+(?:a\s+|some\s+)?(?:\w+\s+)?(?:vpn|proxy|config|seller)",
     r"\bany(?:one|body)?\s+(?:has|have|got|sell|selling)\b", r"\bany\b(?:\s+\w+){0,2}\s+(?:sellers?|vendors?)\b", r"\bsuggest", r"\bwhere\s+(?:can\s+i|to|do\s+i)\s+(?:buy|get)",
@@ -282,37 +323,50 @@ BUY_STRONG_RE = _rx(
 # "what works right now?" - the most common way people ask in these groups
 WORKS_Q_RE = _rx(
     r"\b(?:چی|چه چیزی|کدوم|کدام)\b(?:\s+\S+){0,5}?\s+(?:وصله|وصل\s?میشه|وصل\s?هست|کار\s?میکنه|جواب\s?میده)\b",
-    r"\bبا\s+(?:چی|چه|کدوم|کدام)\b(?:\s+\S+){0,4}?\s+(?:وصل|میاید|میاین|اومدید|اومدین|وصلید|وصلین|وصلی|انلاینید|انلاین)",
     r"\bwhat\s+(?:vpn\s+)?(?:works|is\s+working)",
     r"\b(?:chi|kodom)\b(?:\s+\S+){0,2}?\s+(?:vasle|vasl\s?mishe|kar\s?mikone)\b", r"\bba\s+(?:chi|kodom)\s+(?:vasl|vasli|vaslid|vaslin|miayd|miain)\b",
 )
 CONNECTED_WITH_RE = _rx(
-    r"\bبا\s+(?:چی|چه|کدوم|کدام)\b(?:\s+(?!رعد|دختر|پسر)\S+){0,3}?\s+(?:وصل\w*|انلاین\w*|(?:میاید|میاین|میای|میرید|میرین|اومدید|اومدین)\s+(?:کال|بالا|تل\w*|نت))",
-    r"\b(?:چی|کدوم|کدام)\s+(?:وصله|وصل\s?میشه)\b", r"\bba\s+(?:chi|kodom)\s+vasl",  r"\bchi\s+(?:vasle|vasl\s?mishe)\b",
+    rf"\bبا\s+(?:چی|چه|کدوم|کدام)\s+(?:(?:{PRODUCT_WORD}|فیلتر)\s+)?"
+    r"(?:انقدر?\s+)?(?:وصل(?:ی|یی?د|یی?ن|\s+(?:شدین|شدید|میشید|میشین|میشی|هستی[دن]?))|انلاین(?:ی|ید|ین)|"
+    r"(?:میاید|میاین|میای|میرید|میرین|میری|اومدید|اومدین)\s+(?:کال|بالا|تلگرام|نت))\b"
+    r"(?!\s+(?:با|به)\s+(?!(?:کال|تلگرام|نت)\b))",
+    r"\b(?:چی|کدوم|کدام)\s+(?:وصله|وصل\s?میشه)[ ?!.]*$",
+    r"\bبا چی وصله\s+(?:اصلا\s+قطع? نمیشه|نتش خوبه)\b",
+    r"\bچی\s+وصله\b.{0,35}\b(?:تلگرام|اینستا|یوتیوب)\b",
+    r"\bba\s+(?:chi|kodom)\s+(?:vasli|vaslid|vaslin|vasl\s+mish(?:i|in|id))[ ?!.]*$",
+    r"\bchi\s+(?:vasle|vasl\s?mishe)[ ?!.]*$",
     r"\bwhat\s+(?:vpn\s+)?(?:works|is\s+working)",
 )
-# something does not connect: a lead only together with a question or a VPN word
-PAIN_RE = _rx(
-    r"وصل\s?نمیشه", r"وصل\s?نمیشم", r"وصل\s?نمیشن", r"وصل\s?نشد", r"کانکت\s?نمیشه", r"کار\s?نمیکنه", r"کار\s?نمیکنن",
-    r"قطع\s?(?:شده|شدن|میشه|میشن|کرده)", r"\bقطعه\b", r"اتصال\s?(?:ندارم|نداره|نمیده)", r"باز\s?نمیشه", r"بالا\s?نمیاد",
-    r"لود\s?نمیشه", r"پینگ\s?بالا", r"خیلی\s+(?:کنده|ضعیفه)", r"\bnot\s+(?:working|connecting)", r"\bcan.?t\s+connect", r"\bdoesn.?t\s+work",
-)
-APP_BLOCKED_RE = _rx(
-    r"(?:اینستا|اینستاگرام|یوتیوب|واتساپ|توییتر|تویتر|ایکس|تلگرام|تلگرامم|اینستام|دیسکورد|chatgpt|جی\s?پی\s?تی)\b(?:\s+\S+){0,2}?\s*(?:باز\s?نمیشه|وصل\s?نمیشه|بالا\s?نمیاد|لود\s?نمیشه|کار\s?نمیکنه)",
+APP_WORD = r"(?:اینستا(?:گرام)?|یوتیوب|واتساپ|توییتر|تویتر|تلگرام|دیسکورد|chat\s?gpt|(?:چت\s?)?جی\s?پی\s?تی)"
+APP_FAILURE = r"(?:باز\s?نمیشه|وصل\s?نمیشه|بالا\s?نمیاد|لود\s?نمیشه|کار\s?نمیکنه)"
+APP_BLOCKED_RE = _rx(rf"\b(?:{APP_WORD}(?:م|ام)?|کال)\b(?:\s+\S+){{0,5}}?\s+{APP_FAILURE}\b")
+CONNECTION_FAILURE_RE = _rx(
+    r"(?:وصل?|کانکت)\s?ن(?:میش(?:ه|م|ن|یم)|شد|مشه)|کار\s?ن(?:میکن\w*|کرد\w*)|(?:جواب|اتصال)\s?نمیده",
+    r"\bقطع?\s?(?:شده?(?!\s+بود)|شدن|میشه|میشن|کرده)\b|\bقطعه\b|\b(?:نمیاد|خرابه|گوهه|ریده|میپر[هن])\b",
+    r"\b(?:تایم\s?اوت|timeout)\b|(?:کانکتینگ|درحال اتصال)\s+میمونه|ارور\s+هندشیک",
+    r"\b(?:نمیتونم وصل شم|نمیشه وصل شد)\b",
+    # Vaguer words count only right after the sender's own service.
+    rf"\b(?:{VPN_WORD}|{PROXY_WORD})(?:م|ام|هام)\s+(?:(?:هم|هی|کلا|خیلی)\s+)?"
+    r"(?:قطع?(?:\s?(?:شده?(?!\s+بود)|میشه))?|ضعیفه|کنده|روشن\s?نمیشه|وصل\s?نمیکنه|تموم\s?شده?)(?=[ ?!.]*$|\s+(?!بود))\b",
+    r"\b(?:vasl\s?nemish\w*|kar\s?nemikon\w*|not\s+(?:working|connecting)|can.?t\s+connect|doesn.?t\s+work)\b",
 )
 BUY_FIRST_RE = _rx(
     r"\b(?:mikham|mikhastam|lazem\s?daram|niaz\s?daram|bekharam|mikharam|kharidaram)\b", r"\bلازمم(?:ه)?\b",
-    r"\bمیخوام\b", r"\bمیخام\b", r"\bمیخواستم\b", r"\bمیخاستم\b", r"\bلازم\s?دارم", r"\bنیاز\s?دارم",
+    r"\b(?:میخوام|میخوایم|میخام|میخواستم|میخاستم)\b", r"\bلازم\s?دارم", r"\bنیاز\s?دارم",
     r"\bنیاز\s+به\b(?:\s+\S+){0,5}?\s+دارم", r"\bخریدارم", r"\bبخرم\b", r"\bمیخرم\b",
     r"دنبال\b(?:\s+\S+){0,5}?\s+(?:هستم|میگردم|بودم)", r"\bi\s+(?:need|want)\b",
 )
 # a budget ("up to 200 toman") is a buyer talking about price
 BUDGET_RE = _rx(r"(?:تا|زیر|حداکثر|نهایتا|بودجه\w*|بودجم)\s+\d[\d,.]*\s*(?:تومان|تومن|هزار|ت\b|k\b|دلار)")
-FREE_RE = _rx(r"رایگان", r"مجانی", r"\bفری\b", r"\bfree\b")
-QUESTION_RE = _rx(r"\?", r"\bایا\b", r"\bکسی\b", r"\bچطور", r"\bچجوری", r"\bکجا\b", r"\bچی\b", r"\bکدوم")
+FREE_RE = _rx(r"\b(?:رایگا?ن(?:ی)?|مجانی|مجونی|مفتی?|فری|free|rayegan|majani)\b", r"\bبدون\s+هزینه\b")
+QUESTION_RE = _rx(
+    r"[?؟]", r"\b(?:ایا|کسی|کی|چطور(?:ی)?|چجوری|چه\s+جوری|کجا|چی|چیه|کدوم(?:و|ش)?|کدام|چند|چنده|چرا)\b",
+    r"\b(?:anyone|where|which|how much|kasi|kodom|chi)\b",
+)
 
 PRICE_RE = _rx(
-    r"\d[\d,.]*\s*(?:تومان|تومن|تومنی|هزار|هزارتومان|ت\b|k\b|کا\b|دلار|\$|usdt|تتر|ترون)",
+    r"\d[\d,.]*\s*(?:تومان|تومن|تمن|تومنی|هزار|هزارتومان|ت\b|k\b|کا\b|دلار|\$|usdt|تتر|ترون)",
     r"(?:تومان|تومن)\s*\d",
 )
 PLAN_RE = _rx(r"\d+\s*(?:گیگ|گیگابایت|gb\b|ترابایت|ماهه|روزه|کاربره|کاربر\b|user)", r"(?:یک|دو|سه|شش)\s+(?:ماهه|کاربره)", r"هر\s+ترابایت")
@@ -332,17 +386,39 @@ BUY_REQUEST_MORE_RE = _rx(
     r"\b(?:پیام|دایرکت|پی\s?وی)\s+بدم\s*\?",
     r"\b(?:میخوام|میخام|احتیاج دارم)\b", r"\b(?:need|looking for|anyone have|recommend|can i buy)\b",
     r"\b(?:پیدا نکردم|پیدا نمیکنم|گیرم نیومد|دنبال یه گزینه)\b",
+    r"\b(?:بگید|بگین|بندازه|میفرستید|میفرستین|میدید|میدین|میگین)\b",
+    r"\b(?:کسی|کی|گروه)\b.{0,45}\b(?:نداره|میشناسه)\b|\bگیر\s+کسی\s+اومده\b",
+    r"\bاز\s+(?:کجا|کی)\s+(?:می(?:گیر|خر)(?:ید|ین|ی)|بگیرم|بخریم|تهیه کردید)\b",
+    r"\b(?:چند|چقدر?)\s+میگیر(?:ید|ین|ی)\b",
+    r"\b(?:عوضش کنم|ارزش داره پول بدم)\b",
 )
 OWN_CONNECTION_RE = _rx(
-    r"(?:فیلتر\s?شکن(?:م+|ام|هام|یم)|کانفیگ(?:م+|ام|هام)|کانفیکم+|پروکسی(?:م+|ام|هام)|وی\s?پی\s?ان(?:م+|ام|هام)|سرویسم+)\b.{0,65}(?:نمیشه|نمیشم|نمیده|نمیکنه|نشد|خرابه|قطع|کند|ارور)",
-    r"(?:vpn|وی\s?پی\s?ان|کانفیگ|فیلتر\s?شکن).{0,65}(?:وصل نمیشم|وصل نشدم|نمیتونم وصل شم|کانکت نمیشم|برام کار نمیکنه)",
-    r"(?:vpn|وی\s?پی\s?ان|کانفیگ|فیلتر\s?شکن|پروکسی).{0,15}\bدارم\b.{0,50}(?:کار نمیکنه|وصل نمیشه|قطعه)",
+    rf"\b(?:{VPN_WORD}|{PROXY_WORD}|فیلتر|سرویس)(?:م{{1,2}}|ام|هام|یم)\b",
+    rf"{PRODUCT_WORD}\s+من\b",
+    r"\b(?:برای من|واسه من|مال من|برام|وصل\s?نمیشم|وصل نشدم|نمیتونم وصل شم|کانکت نمیشم)\b",
 )
-PERSONAL_SERVICE_RE = _rx(r"(?:فیلتر\s?شکن|کانفیگ|پروکسی|وی\s?پی\s?ان)(?:ت|تون)\s+(?:مشکل داره|خرابه|کار نمیکنه|چشه)")
-BARE_PRODUCT_RE = _rx(r"^(?:فیلتر\s?شکن|کانفیگ|پروکسی|وی\s?پی\s?ان|vpn)(?:\s+(?:رایگان|مجانی))?[ ?!.]*$")
+PERSONAL_SERVICE_RE = _rx(
+    rf"\b(?:{VPN_WORD}|{PROXY_WORD})(?:ت|تون)\s+(?:مشکل داره|خرابه|کار\s?نمیکنه|وصل\s?نمیشه|چشه)",
+    rf"{PRODUCT_WORD}\s+(?:شمام|شما هم)\s+وصل\s?نمیشه[ ?!.]*$",
+)
+BARE_PRODUCT_RE = _rx(
+    rf"^(?:(?:سلام|بچه\s?ها|دوستان|رفقا|یه|یک)\s+){{0,4}}(?:{VPN_WORD}|{PROXY_WORD})"
+    rf"(?:\s+(?:خوب|قوی|سالم|سریع|{FREE_RE.pattern}))?[ ?!.]*$",
+)
+PRODUCT_REQUEST_RE = _rx(
+    rf"\b(?:نیاز(?:\s+فوری)?\s+به|نیازمند(?:\s+به)?|دنبال)\b.{{0,32}}{PRODUCT_WORD}",
+    rf"{PRODUCT_WORD}\s+(?:من\s+|شما\s+)?چیه\b",
+    rf"\bچه\s+(?:{VPN_WORD}|{PROXY_WORD}){PRODUCT_ENDING}\s+(?:خوبه|استفاده\s?میکن(?:ید|ین|ی))\b",
+    r"\b(?:ای\s?پی|ip)\s?ثابت\s+هست?\b",
+    rf"\bیه\s+{PRODUCT_WORD}\s+که\s+(?:وصل\s+ش[هود]|قطع\s+نش[هوده])",
+    rf"{PRODUCT_WORD}\s+(?:یعنی\s+)?{FREE_RE.pattern}\s+(?:هست|نیست|باشه)\b",
+    rf"{PRODUCT_WORD}.{{0,22}}\b(?:بگو|عوضش کنم|ارزش داره)\b",
+    r"\b(?:دنبال\s+یه\s+جایگزین|از کجا\s+گیر\s+بیارم|چه\s+قدره)\b",
+)
 CAPABILITY_QUESTION_RE = _rx(
-    r"(?:با|روی).{0,50}(?:میشه|نمیشه|کار میکنه|جواب میده|داره|وصل شد).{0,45}\?",
-    r"(?:فیلتر\s?شکن|پروکسی|کانفیگ).{0,50}(?:چی|چیه|چطور|چجوری|چطوری|چرا).{0,40}\?",
+    r"\b(?:با|روی)\b.{0,50}(?:میشه|نمیشه|کار میکنه|جواب میده|وصل شد).{0,45}\?",
+    r"\bشما(?:ها)?\s+(?:هم\s+)?(?:کار میکنه|وصل میشه)\b",
+    r"\bro\s+(?:ios|android)\s+kar\s?mikone\b",
 )
 SELL_CONTACT_RE = _rx(
     r"(?:بیا(?:ید|ین|ن)?|بیاد|بیان|تشریف بیارید)\s+(?:پی\s?وی\w*|پی\b|دایرکت|خصوصی|کانال)",
@@ -360,11 +436,37 @@ SELL_AUDIENCE_RE = _rx(
     r"\b(?:بیاید|بیاین)\s+.{0,45}\bبخرید\b",
     r"\bاز ما\s+(?:(?:خرید|سفارش|تهیه)\s+(?:کنن|کنین|کنید|کنی)|بخرید|بگیرید)\b",
 )
-SELL_STOCK_RE = _rx(
-    r"\b(?:تست موجود|تست (?:داریم|میدیم|میدم|هم میدم)|پنل نمایندگی موجود|موجود شد|تحویل فوری|ثبت سفارش|حراج|فروش ویژه|قیمت فقط امشب|گیگی فقط|در خدمتم|درخدمتم)\b",
+SELL_HEADING_RE = _rx(
     r"^(?:سلام\s+)?(?:فروش|ارائه|عرضه)\s+(?:vpn|وی\s?پی\s?ان|کانفیگ|فیلتر\s?شکن|پنل|اکانت vpn)",
 )
+SELL_STOCK_RE = _rx(
+    r"\b(?:تست موجود|تست (?:داریم|میدیم|میدم|هم میدم)|پنل نمایندگی موجود|تحویل فوری|ثبت سفارش|حراج|قیمت فقط امشب|گیگی فقط|در خدمتم|درخدمتم)\b",
+)
 SELL_CHANNEL_RE = _rx(r"(?:کانال|ربات|سرویس\s?های)\s+(?:ما|خودم)\b", r"پروکسی\s?های جدید دریافت شد")
+SELL_PITCH_RE = _rx(
+    r"\b(?:ازم|از من|از ما)\s+.{0,30}\b(?:بخر\w*|بگیر\w*)\b|\bبیا\s+(?:ازم|از من)\s+بخر\b",
+    r"\b(?:میخوای[ی]?|میخای[ی]?|میخواهی|نمیخوای[ی]?|نمیخای[ی]?|میخواین|میخواید)\b",
+    r"\b(?:کسی|هیچ\s?کس|هرکی|کی)\b.{0,45}\b(?:نمیخوا[دن]|نمیخا[دن]|نیاز نداره|لازم نداره)\b",
+    r"\b(?:هرکی|کی)\b.{0,40}\bمیخواد\b|\bهرکی\b.{0,40}\bلازم داره\b",
+    r"\b(?:خواست(?:ی|ید|ین)|نیاز داشت(?:ی|ید|ین)|لازم داشت(?:ی|ید|ین))\b.{0,40}"
+    r"\b(?:پیغام بده|پیام|بگو|بگید|تشریف بیار\w*|بفرستم|ایدی\w*|لینک\w*|بیو\w*)\b",
+    r"\b(?:بگیرم|تهیه کنم|بخرم)\s+(?:برات|واست|براتون)\s*\?",
+    r"\b(?:بیو|بایو)(?:م|گرافی|مون)?\b.{0,30}\b(?:لینک|هست|تهیه کن|میتونید|رایگان میگیرید)\w*|"
+    r"\bلینک\w*\s+(?:تو|توی|داخل|در)\s+(?:بیو|بایو)\w*\b",
+    r"\b(?:vpn|کانفیگ|فیلترشکن)\s+فروشم\b|\b(?:mifroosham|mifrosham|mikhay|mikhai)\b",
+    r"\bسرویس ما\b.{0,40}\bجایزه\b|\bپیام بده\b.{0,50}\bهدیه بگیر\b",
+    r"\bقیمت مناسب\s+(?:پی\s?وی|دایرکت)\b|\bکسی\b.{0,45}\bنیازمند هست\s*\?.{0,30}\b\d+\s*گیگ\b",
+    r"\bلازم داری\s*\?.{0,70}\b(?:ارزون|ارزان) حساب کنم\b",
+    r"\b(?:امتحان|تست)\s+کنید\b.{0,32}\b(?:موجوده|رایگانه)\b",
+    r"\b(?:موجوده|رایگانه|تحویل انی|فعال\s?سازی فوری)\b.{0,50}\b(?:امتحان کنید|تست کنید|تست رایگان)\b",
+    r"\bحمایت کنید\b.{0,60}\b(?:میفرستم|میدم|میدیم)\b",
+    r"\b(?:موجود شد|فروش(?:ه)? ویژه|دریافت تست و سفارش)\b",
+)
+# A long text about a VPN with one of these is an advertisement, whatever questions it asks.
+LONG_AD_RE = _rx(
+    r"@\w*bot\b", r"\b(?:از|به|وارد|داخل)\s+ربات\w*", r"\b(?:جهت|برای)\s+(?:سفارش|خرید|دریافت|ورود)\b",
+    r"\bایدی\s+(?:بیو|مورد نظر|زیر)\b", r"\bاز ما\s+(?:خرید|بخواهید)",
+)
 SELL_OWN_PRODUCT_RE = _rx(r"(?:سرویس|کانفیگ|فیلتر\s?شکن|vpn).{0,28}\b(?:ما|خودمون)\s+(?:رو|را)\s+(?:تست|امتحان|بخر|بگیر)")
 SELL_SHARE_RE = _rx(
     r"(?:گذاشتم|گذاشتیم)\s+(?:توی?\s+|داخل\s+|در\s+)?(?:بیو|بایو|پروفایل|کانالم)",
@@ -400,44 +502,78 @@ CHATTER_RE = _rx(
     r"\bوصلم\b.{0,40}\b(?:تو|شما)\s+با\b", r"\bراحت\s+وصلم\b", r"\bدو\s+کیلو\b",
     r"\bنمیخواد\s+که?\b", r"\bبیا\s+(?:برات|بزار)\b", r"\b(?:هزار|روزی)\b.{0,12}\bکانفیگ\s+تست\b",
     r"\bمیگن\s+باید\b", r"\bکال\s+صدام\b", r"\bبدون\s+نیاز\s+به\s+(?:فیلتر|vpn|وی)", r"\bرو\s+مغز", r"\bمثل\s+فیلم",
+    r"\b(?:گفتی|گفت)\b.{0,50}\b(?:بدین|بدید|میخوام)\b.{0,35}\b(?:گفتم|فرستادم)\b",
+    r"\b(?:با|به)\s+(?:پروکسی|فیلتر(?:شکن)?)\b.{0,40}\b(?:بزن|بزنی|بیا|بیاید|بیاین)\b",
+    r"\b(?:قدیما|به گفته پشتیبانی)\b|\b(?:به من ربطی نداره|اشتباه گفتم)\b",
+    r"\b(?:الان درست شد|الان بالا اومد)\b",
+    r"\bدنبال\b.{0,40}\bمیگرد(?:ی|ید|ین)\b",
+    r"\b(?:ببینی|ببین)\b.{0,40}\bبه کار میاد\b|\b(?:اونم|اینم)\s+نداریم\b",
+)
+LEAD_NOISE_RE = _rx(
+    r"\b(?:کاربر گرامی|تمامی اعضای گروه|پیام خودکار|کد پیگیری)\b",
+    r"\b(?:قفل لینک|پیام شما حذف شد|برای ارسال پیام و دریافت|برای دریافت در \d+ کانال)\b",
+    r"\bکلمه\b.{0,40}\bدایرکت بفرست\b|\b(?:رل|دوست دختر|دوست پسر)\b.{0,40}\bوصل کن",
+    rf"(?:\b{PROXY_WORD}\b\s*){{3,}}",
+    r"\b(?:کلیک روی پروکسی|کد /start|لینکدونی|استارلینک)\b",
+    r"\bاز\s+(?:بایو|بیو)\w*\s+(?:بردار\w*|بگیر\w*)\b",
+    r"\bشماره\s?ها\w*\b.{0,35}\b(?:پی\s?وی|دایرکت)\s+ارسال کنید\b",
 )
 # Mobile data, not a VPN plan: "I burned 40 gigs in two weeks".
 DATA_TALK_RE = _rx(
-    r"مصرف\s?(?:کردم|میکنم|کردیم|داشتم)", r"استفاده\s?(?:میکنم|کردم)", r"\bنت\b", r"پیامک", r"\bتماس\b", r"بسته", r"\bشارژ\b",
+    r"مصرف\s?(?:کردم|میکنم|کردیم|داشتم)", r"استفاده\s?(?:میکنم|کردم)", r"\b(?:نت|اینترنت)\b", r"پیامک", r"\bتماس\b", r"بسته", r"\bشارژ\b",
     r"نمیرس[هع]", r"تموم\s+میشه", r"\b(?:هر\s?روز|روزانه|همیشه)\b.{0,30}میخرم", r"میگیرم\b(?!.*\?)", r"\bبگیر\s+برای\b",
 )
-CONTACT_COMMAND_RE = _rx(r"(?:پیام|سفارش)\s+(?:بده|بدین|بدید|بدن|بفرست|بفرستین|بفرستید)\b")
+CONTACT_COMMAND_RE = _rx(r"(?:پیام|پیغام|سفارش)\s+(?:بده|بدین|بدید|بدن|بفرست|بفرستین|بفرستید)\b")
 MESSAGE_URL_RE = _rx(r"(?:[a-z][a-z0-9+.-]*://|(?<!\w)(?:t\.me|telegram\.me)/)\S+")
-REPLY_REQUEST_RE = _rx(r"^(?:قیمت(?:ش|تون)?|هزینه|چند|چنده|موجود(?:ه)?|لینک(?:ش)?|تست|دارید|دارین|price|how much)[ ?!.]*$")
+REPLY_REQUEST_RE = _rx(
+    r"^(?:قیمت(?:ش|تون)?(?:\s+چنده)?|هزینه|چند|چنده|موجود(?:ه)?|لینک(?:ش|شو)?(?:\s+(?:بده|میدی))?"
+    r"|تست(?:\s+(?:داری|دارید|دارین|داره|میدی))?|داری|دارید|دارین|price|how much"
+    r"|چی\s+(?:خوبه|پیشنهاد\s+میدی(?:د|ن)?)|کدوم(?:و|ش)?\s+(?:خوبه|بهتره|بگیرم|به درد (?:ویس|تماس|کال) میخوره)"
+    r"|از کجا بگیرم|(?:چجوری|چطوری|چطور)\s+(?:بگیرم|بخرم)|اسمش چیه"
+    r"|منم میخوام|به منم بده|(?:واسه|برا|برای) منم بفرست(?:ید|ین)?(?: لطفا)?"
+    r"|روی (?:ایفون|اندروید|گوشی|ویندوز)م? (?:میاد|کار میکنه|وصل میشه)|برام باز نمیشه"
+    r"|(?:فقط )?رایگان(?: لطفا| میخوام)?|پولی باشه بهتره تا \d+ تومن)[ ?!.]*$",
+)
 
 LEAD_TOPIC_CATEGORIES = {
     "proxy": "proxy", "proxy_only": "proxy", "free": "free", "trial": "trial",
-    "support": "connectivity", "support_check": "connectivity",
+    "connect": "connectivity", "support": "connectivity", "support_check": "connectivity",
     "device": "connectivity", "devices": "connectivity", "ping": "connectivity",
 }
 
 
 def vpn_subject(normalized: str) -> bool:
-    return bool(VPN_RE.search(NOT_VPN_CONFIG_RE.sub(" ", normalized)) or PROXY_RE.search(normalized)
+    subject = NOT_VPN_CONFIG_RE.sub(" ", normalized)
+    return bool(VPN_RE.search(subject) or PROXY_RE.search(subject)
                 or herald_sales.RAVEN.search(normalized) or herald_sales.JARVIS.search(normalized))
 
 
 def asks_to_buy(normalized: str) -> bool:
     text = CONTACT_COMMAND_RE.sub(" ", normalized)
     return bool(BUY_FIRST_RE.search(text) or BUY_STRONG_RE.search(text)
-                or BUY_REQUEST_MORE_RE.search(text) or SELLER_NEEDED_RE.search(text) or BUDGET_RE.search(text))
+                or BUY_REQUEST_MORE_RE.search(text) or SELLER_NEEDED_RE.search(text)
+                or PRODUCT_REQUEST_RE.search(text) or BUDGET_RE.search(text))
 
 
 def is_seller_offer(normalized: str) -> bool:
     priced_stock = bool(PLAN_RE.search(normalized) and PRICE_RE.search(normalized))
     if not (vpn_subject(normalized) or priced_stock):
         return False
-    if re.match(r"(?:فک کن|فکر کن|فرض کن)\b", normalized):
+    if herald_sales.NO_LEAD.search(normalized):
         return False
+    if SELL_PITCH_RE.search(normalized):
+        return True
     if SELL_INVITE_RE.search(normalized) and not BUY_FIRST_RE.search(normalized) and not re.search(
             r"\bکسی\b.{0,60}\bدار[هع]\b", normalized):
         return True
     if (herald_sales.OFFERING.search(normalized) or SELL_OWN_PRODUCT_RE.search(normalized) or SELL_SHARE_RE.search(normalized)) and not BUY_FIRST_RE.search(normalized):
+        return True
+    # Stock announcements often borrow the same verbs as customer requests.
+    if SELL_HEADING_RE.match(normalized) and not re.search(r"\bدار(?:ی|ید|ین)\b", normalized):
+        return True
+    if len(normalized) > 220 and not BUY_FIRST_RE.search(normalized) and (
+        SELL_CONTACT_RE.search(normalized) or FREE_RE.search(normalized) and PRICE_RE.search(normalized)
+    ):
         return True
     if asks_to_buy(normalized):
         return False
@@ -445,6 +581,16 @@ def is_seller_offer(normalized: str) -> bool:
                 or SELL_STOCK_RE.search(normalized) or SELL_CHANNEL_RE.search(normalized)
                 or herald_sales.OFFERING.search(normalized)
                 or priced_stock and "?" not in normalized and not herald_sales.OWN_SERVICE.search(normalized))
+
+
+DECLINED_PRODUCT_RE = _rx(
+    rf"\b(?:پولی|رایگان|{VPN_WORD})\s+(?:نمیخوام|نمیخام|نمیخواهم|لازم ندارم)\b",
+)
+TRIAL_REQUEST_RE = _rx(
+    r"\b(?:ازمایشی|تست قبل(?: از)? خرید|قبل(?: از)? خرید|پیش از خرید)\b.{0,60}\b(?:تست|امتحان|بگیرم|میخوام|میخام)\b",
+    r"\bتست\b.{0,30}\b(?:بگیرم|بخوام|میدی|میدین|میدید)\b",
+)
+WHOLESALE_REQUEST_RE = _rx(r"\b(?:نمایندگی|پنل عمده|خرید عمده)\b")
 
 
 @dataclass
@@ -463,78 +609,108 @@ class LeadVerdict:
 def classify_lead(text: str, meta: dict[str, Any] | None = None, *, vpn_context: bool = False) -> LeadVerdict:
     """Classify the sender’s current request. Reply context must be a known VPN message."""
     meta = meta or {}
-    norm = normalize_lead_text(MESSAGE_URL_RE.sub(" ", (text or "")[:1500]))
-    vpn = vpn_subject(norm)
-    if is_seller_offer(norm):
-        return LeadVerdict(0, "seller", ["عرضهٔ سرویس یا دعوت به خرید"], norm)
-    if re.search(r"(?:t\.me/|telegram\.me/|tg://)proxy\?", text or "", re.I) and not vpn_context and not re.search(
-            r"مدلی|میخوام|میخام|\bدار(?:ی|ید|ین)\b|\bکسی\b", norm):
-        return LeadVerdict(0, "irrelevant", ["خودش پروکسی فرستاده"], norm)
+    body = (text or "")[:1500]
+    norm = normalize_lead_text(MESSAGE_URL_RE.sub(" ", body))
     if any(meta.get(key) for key in ("from_channel", "forwarded_channel", "via_bot", "buttons", "forwarded")):
         return LeadVerdict(0, "irrelevant", ["درخواست مستقیم از فرستنده نیست"], norm)
-    if not norm or herald_sales.NO_LEAD.search(norm) or herald_sales.DECLINE.search(norm):
+    if LEAD_NOISE_RE.search(norm):
+        return LeadVerdict(0, "irrelevant", ["پیام خودکار یا متن تکراری"], norm)
+    if is_seller_offer(norm):
+        return LeadVerdict(0, "seller", ["عرضهٔ سرویس یا دعوت به خرید"], norm)
+
+    vpn = vpn_subject(norm)
+    refused = DECLINED_PRODUCT_RE.search(norm)
+    # "I don't want a config, send me a proxy" still has an active request.
+    sale_text = norm
+    if refused:
+        remaining = norm[:refused.start()] + " " + norm[refused.end():]
+        if BUY_FIRST_RE.search(remaining) or (PROXY_RE.search(remaining) or FREE_RE.search(remaining)) and asks_to_buy(remaining):
+            sale_text = remaining.strip()
+    if not norm or herald_sales.NO_LEAD.search(norm) or herald_sales.DECLINE.search(sale_text):
         return LeadVerdict(0, "irrelevant", ["درخواست خرید نیست"], norm)
+
+    ask = asks_to_buy(sale_text)
+    trial = bool(vpn and (TRIAL_REQUEST_RE.search(sale_text) or ask and re.search(r"\bازمایشی\b", sale_text)))
+    ask = ask or trial
+    if re.search(r"(?:t\.me/|telegram\.me/|tg://)proxy\?", body, re.I) and not re.search(
+            r"مدلی|میخوام|میخام|\bدار(?:ی|ید|ین)\b|\bکسی\b", sale_text):
+        return LeadVerdict(0, "irrelevant", ["خودش پروکسی فرستاده"], norm)
     if herald_sales.addressed_elsewhere(norm) and not vpn_context:
         return LeadVerdict(0, "irrelevant", ["خطاب به شخص مشخص"], norm)
-    if PERSONAL_SERVICE_RE.search(norm) and not BUY_FIRST_RE.search(norm):
+    if PERSONAL_SERVICE_RE.search(norm) and not BUY_FIRST_RE.search(sale_text):
         return LeadVerdict(0, "irrelevant", ["دربارهٔ سرویس طرف گفتگو"], norm)
-    if vpn and len(norm) > 220 and not BUY_FIRST_RE.search(norm) and not OWN_CONNECTION_RE.search(norm):
-        return LeadVerdict(0, "seller", ["متن تبلیغاتی بلند"], norm)
-    if vpn and CHATTER_RE.search(norm) and not OWN_CONNECTION_RE.search(norm):
+    if CHATTER_RE.search(norm):
         return LeadVerdict(0, "irrelevant", ["گپ دربارهٔ فیلترشکن، نه درخواست"], norm)
-    if re.search(r"لینکدونی|استارلینک", norm) or not vpn and (OTHER_PRODUCT_RE.search(norm) or NOT_VPN_CONFIG_RE.search(norm)):
+
+    if vpn and len(norm) > 180 and LONG_AD_RE.search(norm) and not BUY_FIRST_RE.search(norm) and not (
+            OWN_CONNECTION_RE.search(norm)):
+        return LeadVerdict(0, "seller", ["متن تبلیغاتی بلند"], norm)
+
+    app_blocked = bool(APP_BLOCKED_RE.search(norm) and not re.search(r"\b(?:اکانت|ربات)\b", norm))
+    if not vpn and (NOT_VPN_CONFIG_RE.search(norm) or not app_blocked and OTHER_PRODUCT_RE.search(norm)):
         return LeadVerdict(0, "irrelevant", ["محصول دیگر"], norm)
 
     need = herald_sales.Need.from_text(norm)
     data_talk = not vpn and not vpn_context and bool(DATA_TALK_RE.search(norm))
     purchase_shape = not data_talk and bool(
-        need.gb and (need.days or asks_to_buy(norm) or herald_sales.PRICE.search(norm))
+        need.gb and (ask or herald_sales.PRICE.search(norm))
         or herald_sales.LOWEST.search(norm) and re.search(r"خرید|بخر|مبلغ|قیمت|پرداخت|چند", norm)
         or herald_sales.PREBUY_TRIAL.search(norm) and re.match(r"^(?:قبل(?: از)? خرید|تست قبل(?: از)? خرید)", norm)
-        or herald_sales.IS_URGENT.search(norm) and "ماهانه" in norm and asks_to_buy(norm)
-        or need.budget and need.days and asks_to_buy(norm)
+        or herald_sales.IS_URGENT.search(norm) and "ماهانه" in norm and ask
+        or need.budget and need.days and ask
         or herald_sales.PAYMENT_PROBLEM.search(norm) and "سرویس" in norm
-        or herald_sales.FREE.search(norm) and re.fullmatch(r"(?:رایگان|مجانی) (?:میخوام|میخام|میخواهم)[ ?.!]*", norm)
     )
-    # Without a VPN word only "what are you connected with?" is about connecting;
-    # "چی کار میکنه" and "ببینم چی جواب میده" are everyday talk.
-    asks_what_works = bool(WORKS_Q_RE.search(norm)) and (vpn or vpn_context or bool(CONNECTED_WITH_RE.search(norm)))
-    connectivity = bool(OWN_CONNECTION_RE.search(norm) or asks_what_works
-                        or vpn and CAPABILITY_QUESTION_RE.search(norm)
-                        or APP_BLOCKED_RE.search(norm) and asks_to_buy(norm)
-                        or herald_sales.QUALITY_TEST.search(norm) and asks_to_buy(norm)
-                        and re.search(r"کالاف|پابجی|گیم|وارزون|ایرانسل|همراه اول|رایتل", norm))
-    if not (vpn or vpn_context or purchase_shape or connectivity):
+    failure = (vpn or vpn_context) and CONNECTION_FAILURE_RE.search(norm)
+    connected_with = bool(CONNECTED_WITH_RE.search(norm))
+    capability = bool(vpn and CAPABILITY_QUESTION_RE.search(norm))
+    connectivity = bool(
+        failure or app_blocked or connected_with or capability
+        or vpn and WORKS_Q_RE.search(norm)
+        or ask and herald_sales.QUALITY_TEST.search(norm)
+        and re.search(r"کالاف|پابجی|گیم|وارزون|ایرانسل|همراه اول|رایتل", norm)
+    )
+    bare = bool(BARE_PRODUCT_RE.fullmatch(norm))
+    reply = vpn_context and REPLY_REQUEST_RE.fullmatch(norm)
+    free = bool(vpn and FREE_RE.search(sale_text))
+    if not (connectivity or purchase_shape or reply or vpn and (ask or bare)
+            or free and re.search(r"\b(?:باشه|هست|نیست)\b", sale_text)):
         return LeadVerdict(0, "irrelevant", ["درخواست مشخص دربارهٔ VPN یا پروکسی نیست"], norm)
 
-    ask = asks_to_buy(norm)
-    topic = vpn_sales_intent(norm, "خرید VPN" if vpn_context else "")
-    if vpn_context and not topic and REPLY_REQUEST_RE.fullmatch(norm):
-        topic = "buy" if herald_sales.LINK_REQUEST.search(norm) else "trial" if "تست" in norm else "price"
-    if topic in ("price", "value", "budget", "lowest", "buy", "trial", "ping") and not (
-        purchase_shape or vpn_context or ask or connectivity or "?" in norm or herald_sales.CHECKOUT.search(norm)
-    ):
-        topic = None
-    if topic in ("free", "proxy") and not (ask or vpn_context or purchase_shape or BARE_PRODUCT_RE.fullmatch(norm)):
-        topic = None
-    if PROXY_RE.search(norm) and herald_sales.ONLY_PROXY.search(norm) and (ask or norm.startswith("فقط ")):
+    topic = vpn_sales_intent(sale_text, "خرید VPN" if vpn_context else "")
+    proxy = PROXY_RE.search(sale_text)
+    if proxy and herald_sales.ONLY_PROXY.search(norm) and (ask or bare):
         return LeadVerdict(80, "proxy", ["درخواست فقط پروکسی"], norm)
-    if not topic and (connectivity or vpn and CAPABILITY_QUESTION_RE.search(norm)):
+    if ask and (topic == "device" and not capability or topic == "devices" and herald_sales.PAID_REQUEST.search(sale_text)):
         topic = "interest"
+    if connectivity and (not (ask or bare) or connected_with and not vpn):
+        if topic not in ("support", "support_check", "device", "devices", "ping"):
+            topic = "connect"
+    elif proxy and not VPN_RE.search(NOT_VPN_CONFIG_RE.sub(" ", sale_text)) and (ask or bare):
+        topic = "proxy"
+    elif ask and vpn and WHOLESALE_REQUEST_RE.search(sale_text) and topic not in (
+        herald_sales.RESELLER_TOPICS | herald_sales.SUPPLIER_TOPICS
+    ):
+        topic = "reseller"
+    elif trial:
+        topic = "trial"
+    elif (free or reply and FREE_RE.search(sale_text)) and topic != "trial":
+        topic = "free"
+    elif reply and not topic:
+        if herald_sales.TRIAL.search(norm):
+            topic = "trial"
+        elif herald_sales.PRICE.search(norm) or re.match(r"چند(?:ه)?[ ?!.]*$", norm):
+            topic = "price"
+        elif norm.startswith("لینک"):
+            topic = "buy"
     if not topic:
-        return LeadVerdict(0, "irrelevant", ["نیاز یا پرسش مشخصی در پیام نیست"], norm)
+        topic = "connect" if connectivity and (failure or not ask) else "interest"
     if topic in (herald_sales.RESELLER_TOPICS | herald_sales.SUPPLIER_TOPICS):
-        if not (ask or vpn_context or "?" in norm):
+        if not (ask or reply or "?" in norm):
             return LeadVerdict(0, "irrelevant", ["درخواست تأمین یا نمایندگی مطرح نشده"], norm)
         category = "reseller"
-    elif connectivity and topic == "interest":
-        category = "connectivity"
-        topic = "connect"
     else:
         category = LEAD_TOPIC_CATEGORIES.get(topic, "purchase")
-    score = 90 if ask else 75
-    if category == "connectivity" and not vpn:
-        score = 70
+    score = 90 if ask else 75 if failure and OWN_CONNECTION_RE.search(norm) else 70
     why = ["درخواست خرید یا راهنمایی"] if ask else ["نشانهٔ نیاز به سرویس"]
     return LeadVerdict(score, category, why, norm, topic)
 
