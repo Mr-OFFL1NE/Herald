@@ -206,6 +206,63 @@ CONNECTED_WITH = (
     "چه جوری وصلی انقدر راحت، با چی وصلی؟",
 )
 
+# Requests the first version of these rules dropped although the previous ruleset reported them.
+GLUED_AND_LOOSE_ASKS = (
+    "Vpnمیخوام واسه لپ تاپم",
+    "vpnمعرفی کنید برا آیپدم",
+    "بچه ها vpnمعرفی کنید لطفا",
+    "رفقا\u200c\u200cکانفیگ دارین؟",
+    "همگیفیلتر شکن قوی سراغ دارین؟",
+    "یه فیلترشکن خوب معرفی میکنی",
+    "کانفیگ مطمئن رو از کجا میخرید",
+    "کانفیگ دو ماهه چند میگیرین",
+    "از چه وی پی انی استفاده میکنین؟",
+    "رو لپ تاپ از چه وی پی ان استفاده میکنی؟",
+    "آیپی ثابت آلمان دارید یا فقط آیپی ثابت هس؟",
+    "اکسپرس میخوام",
+    "کانفیگگگگگ بفرستین واسه تبلتم",
+)
+
+LOOSE_COMPLAINTS = (
+    "وسط جلسه فیلتر شکنم قطع شد",
+    "از عصر وی پی انم قطع",
+    "کانفیگم سر کلاس قط میشه",
+    "رو تبلت وی پی انم روشن نمیشه",
+    "پروکسیم وصل نمیکنه دیگه",
+    "کانفیگم ضعیفه شبا",
+    "باپروکسیم وصل نمیشه تبلتم",
+    "تلگرام\u200cوفیلتر  شکنم وصل نمیشه",
+    "کانفیگم تموم شد وسط مسابقه",
+)
+
+LOOSE_CONNECTED_WITH = (
+    "با چی وصلی پس تو",
+    "رفقا با چی وصلییییییین",
+    "با چی وصلید امشب",
+    "تو خونه با چی وصل هستی",
+    "شماها با چه وصل هستین",
+    "تو با چی وصلی سارا جان",
+    "با چی وصلی شما، فیلترشکن یا پروکسی؟",
+    "تو با چی انقدر انلاینی",
+    "با چی وصل میشید آخه",
+    "با کدوم فیلترشکن میرید کال؟",
+    "شبا با چه وی پی انی میرید کال؟",
+)
+
+LONG_ADS = (
+    "🛍 فروشگاه ستاره، همراه همیشگی شما\n🚀 کانفیگ پرسرعت v2ray با تست رایگان برای همهٔ اپراتورها\n"
+    "💳 پرداخت آسان با درگاه و کارت بانکی، بدون معطلی و با پشتیبانی واقعی در تمام ساعات شبانه‌روز\n"
+    "👉 برای دریافت کانفیگ تست وارد ربات شوید و دکمهٔ شروع را بزنید",
+    "خدمات موبایل ستاره\nتعمیر گوشی و تبلت\nوی پی ان با پشتیبانی هر روزه\nنصب برنامه و انتقال اطلاعات\n"
+    "از قطعی خسته شدی؟\nبا کمترین قیمت، ماهانه و سه ماهه، تک کاربر و چند کاربر\n"
+    "کیفیت و سرعت را با خیال راحت به ما بسپارید\nجهت سفارش به آیدی زیر مراجعه کنید",
+    "چرا اینستاگرامت هر چند روز یک بار از دسترس خارج میشه؟ چون با VPN رایگان هر دقیقه آی‌پی عوض میکنی.\n"
+    "🛡 با ستاره همیشه یک آی‌پی ثابت و اختصاصی داری\n📌 ده‌ها کشور مختلف، بدون محدودیت سرعت\n"
+    "تست رایگان و خرید سریع:\n🤖 @example_bot",
+    "نیاز به کانفیگ سریع و پایدار داری؟ همین حالا میتونی از رباتمون بگیری\nبرای اینکه خیالت راحت باشه قبل از خرید "
+    "یک اکانت تست هم آماده کردیم تا سرعت و کیفیت رو روی خط خودت ببینی و بعد تصمیم بگیری ✅",
+)
+
 # -- messages the team must not be bothered with ----------------------------
 
 SELLERS = (
@@ -295,6 +352,10 @@ SMALL_TALK = (
     "فیلترشکن نمیخوام مرسی",
     "وی پی ان لازم ندارم",
     "گفتی پروکسی بدین منم فرستادم بلاکم کردی",
+    "بیکاری نشستی دنبال فیلترشکن میگردی",
+    "ببخش پیامتو ندیدم، کانفیگ من قطع شده بود",
+    "میترسم کانفیگم تموم شه",
+    "با فیلترشکن خوب وصلم",
 )
 
 UNRELATED = (
@@ -415,6 +476,18 @@ class LeadPatternTests(unittest.TestCase):
     def test_asking_how_others_connect_is_a_lead(self):
         self.assert_reported(CONNECTED_WITH)
 
+    def test_glued_words_and_loose_wording_are_still_leads(self):
+        self.assert_reported(GLUED_AND_LOOSE_ASKS)
+        self.assert_reported(LOOSE_COMPLAINTS, ("connectivity",))
+        self.assert_reported(LOOSE_CONNECTED_WITH)
+
+    def test_a_long_request_is_not_mistaken_for_an_ad(self):
+        self.assert_reported((
+            "سلام دوستان خوبید؟ من چند روزه درگیر نتم و هر برنامه‌ای که نصب کردم بعد از چند دقیقه از کار افتاد، هم رو وای فای "
+            "خونه هم رو ایرانسل. دو تا هم از دوستام گرفتم ولی بازم فایده نداشت و کارم مونده زمین. کسی فیلترشکن خوب سراغ داره که "
+            "برای کار روزانه مناسب باشه و زیاد گرون نباشه؟",
+        ))
+
     def test_a_request_scores_above_a_bare_complaint(self):
         request = herald.classify_lead("یه فیلترشکن خوب معرفی کنید")
         own = herald.classify_lead("فیلترشکنم وصل نمیشه")
@@ -430,6 +503,9 @@ class LeadPatternTests(unittest.TestCase):
 
     def test_clear_offers_are_labelled_seller(self):
         self.assert_ignored(SELLERS[:22], ("seller",))
+
+    def test_long_ads_are_labelled_seller(self):
+        self.assert_ignored(LONG_ADS, ("seller",))
 
     def test_bots_channel_footers_and_copied_jokes_are_ignored(self):
         self.assert_ignored(BOTS)
@@ -467,7 +543,7 @@ class LeadPatternTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertTrue(herald.vpn_subject(herald.normalize_lead_text(text)))
         for text in ("سلام", "فیلتر سیگار", "فیلتر عکس", "سایت فیلتر شده", "ساکسیفون", "کانفیگ مودم", "کنفرانس",
-                     "اینستا فیلترم کرد", "پروژه", "کافه", "علی اکسپرس"):
+                     "اینستا فیلترم کرد", "پست اکسپرس", "پروژه", "کافه", "علی اکسپرس"):
             with self.subTest(text=text):
                 self.assertFalse(herald.vpn_subject(herald.normalize_lead_text(text)))
 
