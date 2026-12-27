@@ -160,10 +160,11 @@ class AIPanel:
                 "settings:thinking": ("thinking", self.v_settings),
             }[action]
             enabled = not (await self.service.settings())[name]
-            await self.service.set_setting(name, enabled)
             if name == "enabled":
-                self.control._ai_new_on = enabled
-            elif name == "thinking":
+                await self.control.set_new_ai_enabled(enabled)
+            else:
+                await self.service.set_setting(name, enabled)
+            if name == "thinking":
                 self._connection = "آزمایش نشده"
             view = await screen()
             view.toast = f"{_on(enabled)} شد."

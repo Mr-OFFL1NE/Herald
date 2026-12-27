@@ -193,6 +193,8 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.get("ai_send_mode"), "auto")
         await self.press("ai:mode:suggest")
         self.assertEqual(await self.store.get("ai_send_mode"), "suggest")
+        await self.control.st.set("lead_ai", 1)
+        await self.control.st.set("lead_ai_auto", 1)
         for enabled in (True, False):
             home, rows, toast = await self.press("ai:toggle")
             self.assertIn("شد", toast.await_args.args[0])
@@ -200,6 +202,8 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"<b>{rows[0][1].text}</b>", home)
             self.assertEqual(self.control._ai_new_on, enabled)
             self.assertEqual(await self.store.get("ai_new_enabled"), str(int(enabled)))
+            self.assertEqual((self.control.st.get("lead_ai"), self.control.st.get("lead_ai_auto")),
+                             (0, 0) if enabled else (1, 1))
         row, = await self.store.q("SELECT state FROM ai_reply_reviews")
         self.assertEqual(row["state"], "ready")
 
