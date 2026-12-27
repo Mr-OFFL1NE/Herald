@@ -8930,7 +8930,7 @@ class Control:
         self.ai_local = ai_local_service if ai_local_service is not None else herald_ai_service.Service(
             store, key_path=None, base_url=local_url or herald_ai.BASE_URL, timeout=900,
             catalog_path=os.getenv("HERALD_VPN_CATALOG", "") or None, fixed_key=local_key or None,
-            model_override=local_model or None, pricing=zero, max_output_tokens=512,
+            model_override=local_model or None, pricing=zero,
             force_enabled=True, ignore_budget=True, use_cache=False, thinking_override=True,
         )
         self._ai_new_on = False

@@ -279,6 +279,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         payload, = self.client.payloads
         self.assertNotIn(TEST_KEY, json.dumps(payload))
         self.assertEqual(payload["venice_parameters"]["disable_thinking"], False)
+        self.assertEqual(payload["max_completion_tokens"], 4096)
         self.assertEqual(json.loads(payload["messages"][1]["content"]), {
             **LEAD, "conversation": history, "recent_responses": ["یه جواب"],
         })
@@ -289,6 +290,21 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         cache, = await self.store.q("SELECT * FROM ai_cache")
         self.assertEqual((cache["key"], cache["state"]), (payload["prompt_cache_key"], "active"))
         self.assertEqual((cache["last_used_at"], cache["expires_at"]), (NOW, NOW + 3600))
+
+    async def test_thinking_off_keeps_300_token_cap_and_explicit_override_wins(self):
+        await self.enable()
+        await self.service.set_setting("thinking", False)
+        await self.service.generate(**LEAD)
+        payload, = self.client.payloads
+        self.assertEqual(payload["max_completion_tokens"], 300)
+        capped = Service(
+            self.store, key_path=None, base_url="http://example.invalid", timeout=17,
+            client_factory=self.make_client, catalog_path=self.catalog_path, prompt_path=self.prompt_path,
+            fixed_key=TEST_KEY, max_output_tokens=777, now_fn=lambda: NOW,
+        )
+        await self.service.set_setting("thinking", True)
+        await capped.generate(**LEAD)
+        self.assertEqual(self.client.payloads[-1]["max_completion_tokens"], 777)
 
     async def test_no_reply_and_connection_sample(self):
         await self.enable()
@@ -479,7 +495,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         local = Service(
             self.store, base_url="http://local.invalid/v1", timeout=900,
             client_factory=self.make_client, catalog_path=self.catalog_path, prompt_path=self.prompt_path,
-            fixed_key="local-key", model_override="qwen3-next-80b", pricing=zero, max_output_tokens=512,
+            fixed_key="local-key", model_override="qwen3-next-80b", pricing=zero,
             force_enabled=True, ignore_budget=True, use_cache=False, thinking_override=True,
             now_fn=lambda: NOW,
         )
@@ -495,7 +511,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["model"], "qwen3-next-80b")
         self.assertNotIn("prompt_cache_key", payload)
         self.assertNotIn("cache_control", json.dumps(payload))
-        self.assertEqual(payload["max_completion_tokens"], 512)
+        self.assertEqual(payload["max_completion_tokens"], 4096)
         self.assertTrue(local.key_exists())
         self.assertEqual(await local.key(), "local-key")
         cache = await self.store.q("SELECT * FROM ai_cache")
