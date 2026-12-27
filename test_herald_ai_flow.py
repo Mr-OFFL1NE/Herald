@@ -65,9 +65,10 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         self.ai.settings.return_value = {"mode": mode}
         await self.control.refresh_ai_flags()
 
-    async def queue(self, *, report=True, message_id=1, business_id=None):
+    async def queue(self, *, report=True, message_id=1, business_id=None, sender_id=None):
         await self.store.queue_lead_v2(
-            group_id=self.group, msg_id=message_id, account_id=self.poster.account_id, sender_id=self.buyer,
+            group_id=self.group, msg_id=message_id, account_id=self.poster.account_id,
+            sender_id=self.buyer if sender_id is None else sender_id,
             sender_name="مشتری", sender_username=None, group_title="Test group",
             msg_link=f"https://t.me/example/{message_id}", body=self.incoming, category="buy", score=10,
             business_id=business_id,
@@ -132,6 +133,16 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
                          (0, "🤖 هوش مصنوعی", 0, "none", 1))
         self.assertEqual((row["draft"], row["body"], row["sender_id"]), (draft, draft, self.buyer))
         self.assertEqual((await self.job())["state"], "sent")
+
+    async def test_admin_sender_is_eligible_but_own_account_is_not(self):
+        await self.enable()
+        row = await self.queue(sender_id=self.cfg.admin_ids[0])
+        review = await self.review(row["id"])
+        await self.control.check_new_ai_lead(review)
+        self.mgr.own_ids.add(self.buyer)
+        own = await self.queue(message_id=2)
+        with self.assertRaisesRegex(herald_ai.AIError, "واجد شرایط"):
+            await self.control.check_new_ai_lead(await self.review(own["id"]))
 
     async def test_disabled_engine_keeps_legacy_queue(self):
         await self.control.refresh_ai_flags()
