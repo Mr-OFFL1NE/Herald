@@ -142,6 +142,10 @@ class ReplyTests(unittest.TestCase):
                 ai.read_key(path)
             with self.assertRaises(ai.AIError):
                 ai.write_key(path, "  \n")
+            with self.assertRaises(ai.AIError):
+                ai.write_key(path, "foo bar")
+            with self.assertRaises(ai.AIError):
+                ai.write_key(path, "x" * 501)
             self.assertFalse(path.exists())
             ai.write_key(path, "  fake-key  ")
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)

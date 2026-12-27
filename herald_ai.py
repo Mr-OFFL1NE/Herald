@@ -56,6 +56,8 @@ def read_key(path) -> str:
         raise AIError("خواندن فایل کلید API ممکن نشد.") from None
     if not value:
         raise AIError("کلید API خالی است.")
+    if len(value) > 500 or any(char.isspace() or ord(char) < 32 for char in value):
+        raise AIError("کلید API معتبر نیست.")
     return value
 
 
@@ -63,6 +65,8 @@ def write_key(path, value):
     value = value.strip() if isinstance(value, str) else ""
     if not value:
         raise AIError("کلید API خالی است.")
+    if len(value) > 500 or any(char.isspace() or ord(char) < 32 for char in value):
+        raise AIError("کلید API معتبر نیست.")
     temporary = None
     try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=Path(path).parent, delete=False) as file:
