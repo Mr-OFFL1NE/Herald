@@ -64,17 +64,26 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         self.ai.settings.return_value = {"mode": mode}
         await self.control.refresh_ai_flags()
 
-    async def queue(self, *, report=True, message_id=1):
+    async def queue(self, *, report=True, message_id=1, business_id=None):
         await self.store.queue_lead_v2(
             group_id=self.group, msg_id=message_id, account_id=self.poster.account_id, sender_id=self.buyer,
             sender_name="مشتری", sender_username=None, group_title="Test group",
             msg_link=f"https://t.me/example/{message_id}", body=self.incoming, category="buy", score=10,
+            business_id=business_id,
         )
         if report:
             await self.store.update_lead(self.group, message_id, report_msg_id=200)
             await self.store.mark_lead_reported(self.group, message_id, queue_ai=True)
             row, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE message_id=?", (message_id,))
             return row
+
+    async def business(self, *, enabled=1, lead_type="sale", mode="g", continued=1, template=None):
+        cursor = await self.store.ex(
+            "INSERT INTO lead_ai_businesses(name,matching_rules,facts,ai_enabled,lead_type,reply_mode,"
+            "continue_enabled,prompt_template) VALUES('Campaign','','',?,?,?,?,?)",
+            (enabled, lead_type, mode, continued, template),
+        )
+        return cursor.lastrowid
 
     async def cooperation(self):
         link = "https://t.me/cooperation_test"
@@ -160,6 +169,7 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.job())["state"], "suggested")
         self.ai.generate.assert_awaited_once_with(
             lead_type="sale", message_type="initial", message=self.incoming, conversation=[], recent_responses=[],
+            prompt_template=None,
         )
         self.control.lead_ai.suggest.assert_not_awaited()
         self.bot.send_message.assert_awaited_once()
@@ -179,6 +189,73 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.job())["state"], "no_reply")
         self.bot.send_message.assert_not_awaited()
         self.client.send_message.assert_not_awaited()
+
+    async def test_disabled_business_skips_service_and_delivery(self):
+        await self.enable("auto")
+        row = await self.queue(business_id=await self.business(enabled=0))
+        await self.control.make_queued_ai_review(row)
+        review, job = await self.review(row["id"]), await self.job()
+        self.assertEqual((review["state"], review["draft"]), ("no_reply", herald_ai.NO_REPLY))
+        self.assertEqual((job["state"], job["draft"], job["attempts"]), ("no_reply", herald_ai.NO_REPLY, 0))
+        self.ai.generate.assert_not_awaited()
+        self.bot.send_message.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+
+    async def test_followups_inherit_campaign_and_skip_when_continuation_is_disallowed(self):
+        await self.enable()
+        business_id = await self.business(continued=0, template="Campaign prompt")
+        row = await self.queue(business_id=business_id)
+        await self.control.make_queued_ai_review(row)
+        self.assertEqual(self.ai.generate.await_args.kwargs["prompt_template"], "Campaign prompt")
+        await self.control.on_ai_review(self.callback(await self.review(row["id"]), "send"))
+        self.ai.generate.reset_mock()
+        self.bot.send_message.reset_mock()
+        self.client.send_message.reset_mock()
+
+        for message_id, lead_type in ((2, "sale"), (3, "reseller")):
+            with self.subTest(lead_type=lead_type):
+                if lead_type == "reseller":
+                    await self.store.ex(
+                        "UPDATE lead_ai_businesses SET lead_type='reseller',continue_enabled=1 WHERE id=?",
+                        (business_id,),
+                    )
+                await self.poster._radar(
+                    self.group, SimpleNamespace(id=message_id, sender_id=self.buyer, message="یه هفته",
+                                                reply_to=SimpleNamespace(reply_to_msg_id=500)), None,
+                )
+                self.assertIsNone(await self.store.lead(self.group, message_id))
+                followup, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE message_id=?", (message_id,))
+                await self.control.make_queued_ai_review(followup)
+                review = await self.review(followup["id"])
+                job, = await self.store.q("SELECT * FROM ai_lead_jobs WHERE message_id=?", (message_id,))
+                self.assertEqual((review["state"], review["draft"]), ("no_reply", herald_ai.NO_REPLY))
+                self.assertEqual((job["state"], job["draft"], job["attempts"]), ("no_reply", herald_ai.NO_REPLY, 0))
+        self.ai.generate.assert_not_awaited()
+        self.bot.send_message.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+
+    async def test_sale_campaign_sends_automatically_in_private(self):
+        await self.enable("auto")
+        row = await self.queue(business_id=await self.business(mode="p", template="Private sale"))
+        await self.run_review_iteration()
+        self.client.send_message.assert_awaited_once_with(
+            self.private_peer, self.draft, link_preview=False, parse_mode=None,
+        )
+        self.assertEqual(self.ai.generate.await_args.kwargs["lead_type"], "sale")
+        self.assertEqual(self.ai.generate.await_args.kwargs["prompt_template"], "Private sale")
+        self.assertIsNone((await self.review(row["id"]))["outgoing_msg_id"])
+        await self.assert_ai_attribution(self.draft)
+
+    async def test_reseller_campaign_card_sends_privately_even_with_group_mode(self):
+        await self.enable()
+        row = await self.queue(business_id=await self.business(lead_type="reseller", mode="g"))
+        reply = "برای همکاری این کانال رو ببین https://t.me/RavensVPN"
+        self.ai.generate.return_value = self.result(reply)
+        await self.control.make_queued_ai_review(row)
+        self.assertEqual(self.ai.generate.await_args.kwargs["lead_type"], "reseller")
+        await self.control.on_ai_review(self.callback(await self.review(row["id"]), "send"))
+        self.client.send_message.assert_awaited_once_with(self.private_peer, reply, link_preview=False, parse_mode=None)
+        await self.assert_ai_attribution(reply)
 
     async def test_new_engine_keeps_dm_bridge_out_of_the_review_queue(self):
         await self.enable("auto")
@@ -341,7 +418,7 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         self.ai.generate.assert_awaited_with(
             lead_type="sale", message_type="reply", message="یه هفته",
             conversation=[{"role": "lead", "text": self.incoming}, {"role": "seller", "text": self.draft}],
-            recent_responses=[self.draft],
+            recent_responses=[self.draft], prompt_template=None,
         )
 
     async def test_cache_loop_skips_while_off(self):

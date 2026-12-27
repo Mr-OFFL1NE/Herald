@@ -10163,10 +10163,14 @@ class Control:
         return self.lead_ai.sendable(body)
 
     def ai_review_row_sendable(self, row: Any, body: str) -> bool:
-        if row["scope"].startswith("ai:") and row["sales_topic"] == "cooperation":
+        if self.new_ai_private_only(row):
             return bool(body and body.strip().casefold() != herald_ai.NO_REPLY.casefold()
                         and len(body) <= LeadAI.MAX_REPLY_LENGTH)
         return self.ai_review_sendable(body, bool(row["sales_topic"]))
+
+    @staticmethod
+    def new_ai_private_only(row: Any) -> bool:
+        return row["scope"].startswith("ai:") and row["sales_topic"] in ("cooperation", "reseller")
 
     def vpn_offer_is_current(self, topic: str, approach: str, version: str) -> bool:
         try:
@@ -10261,7 +10265,7 @@ class Control:
         return {"group_id": row["peer_id"], "msg_id": row["message_id"], "account_id": row["account_id"],
                 "sender_id": row["sender_id"], "sender_name": row["sender_name"],
                 "sender_username": row["sender_username"], "body": row["incoming"], "feedback": None, "ad_text_id": None,
-                "category": None}
+                "category": None, "business_id": None}
 
     async def make_queued_ai_review(self, row: Any) -> None:
         if self._ai_new_on:
@@ -10344,7 +10348,26 @@ class Control:
             return
         await self.show_queued_ai_review(row, draft, history_lines, offer, turn=len(prior) + 1)
 
-    async def generate_new_ai_review(self, row: Any, prior: list, *, poster=None, peer=None):
+    async def new_ai_review_settings(self, row: Any, lead: Any, root: int, prior: list):
+        business_id = lead["business_id"]
+        if business_id is None and root != row["id"]:
+            rows = await self.store.q(
+                "SELECT l.business_id FROM ai_reply_reviews r JOIN vpn_leads l "
+                "ON l.group_id=r.peer_id AND l.msg_id=r.message_id WHERE r.id=?", (root,),
+            )
+            if rows:
+                business_id = rows[0]["business_id"]
+        business = await self.store.lead_ai_business(business_id) if business_id is not None else None
+        cooperation = row["scope"] == "cooperation" or row["sales_topic"] == "cooperation"
+        lead_type = business["lead_type"] if business else ("reseller" if cooperation else "sale")
+        mode = business["reply_mode"] if business else ("p" if cooperation else "g")
+        template = (business["prompt_template"] or None) if business else None
+        skip = (business is not None and not business["ai_enabled"]) or (
+            bool(prior) and (lead_type == "reseller" or (business is not None and not business["continue_enabled"]))
+        )
+        return lead_type, "p" if lead_type == "reseller" else mode, template, skip
+
+    async def generate_new_ai_review(self, row: Any, prior: list, *, lead_type, prompt_template, poster=None, peer=None):
         conversation = []
         recent = []
         for turn in prior:
@@ -10373,7 +10396,7 @@ class Control:
                 (utcnow(), row["peer_id"], row["message_id"]),
             )
             result = await self.ai2.generate(
-                lead_type="reseller" if row["scope"] == "cooperation" or row["sales_topic"] == "cooperation" else "sale",
+                lead_type=lead_type, prompt_template=prompt_template,
                 message_type="reply" if prior else "initial", message=row["incoming"],
                 conversation=conversation, recent_responses=recent,
             )
@@ -10388,18 +10411,22 @@ class Control:
                 with suppress(asyncio.CancelledError):
                     await typing
 
-    async def save_new_ai_draft(self, row: Any, result: Any, root: int) -> Any:
-        no_reply = result.no_reply or result.reply.strip().casefold() == herald_ai.NO_REPLY.casefold()
-        # The topic preserves private-only cooperation delivery across prompt versions.
+    async def save_new_ai_draft(self, row: Any, result: Any, root: int, *, lead_type: str) -> Any:
+        no_reply = result is None or result.no_reply or result.reply.strip().casefold() == herald_ai.NO_REPLY.casefold()
+        model = None if result is None else result.model
+        version = None if result is None else result.prompt_version
+        # Preserve private delivery on approval while tracking cooperation sources separately.
         topic = "cooperation" if row["scope"] == "cooperation" or row["sales_topic"] == "cooperation" else None
+        if topic is None and lead_type == "reseller":
+            topic = "reseller"
         draft = herald_ai.NO_REPLY if no_reply else result.reply
         state = "no_reply" if no_reply else row["state"]
-        scope = "ai" if no_reply else f"ai:{result.prompt_version}"
+        scope = "ai" if no_reply else f"ai:{version}"
         with self.store._lock, self.store._conn:
             changed = self.store._conn.execute(
                 "UPDATE ai_reply_reviews SET state=?,scope=?,model=?,draft=?,sales_topic=?,conversation_id=? "
                 "WHERE id=? AND state=? AND draft IS ? AND manual_input_id IS ?",
-                (state, scope, result.model, draft, topic, root, row["id"], row["state"],
+                (state, scope, model, draft, topic, root, row["id"], row["state"],
                  row["draft"], row["manual_input_id"]),
             )
             if not changed.rowcount:
@@ -10407,14 +10434,14 @@ class Control:
             self.store._conn.execute(
                 "UPDATE ai_lead_jobs SET state=?,prompt_version=?,model=?,draft=?,error=NULL,updated_at=? "
                 "WHERE peer_id=? AND message_id=?",
-                ("no_reply" if no_reply else "suggested", result.prompt_version, result.model, draft,
+                ("no_reply" if no_reply else "suggested", version, model, draft,
                  utcnow(), row["peer_id"], row["message_id"]),
             )
-        return dict(row, state=state, scope=scope, model=result.model, draft=draft,
+        return dict(row, state=state, scope=scope, model=model, draft=draft,
                     sales_topic=topic, conversation_id=root)
 
     async def check_new_ai_lead(self, row: Any, *, verify: bool = False) -> Any:
-        reseller = row["scope"] == "cooperation" or row["sales_topic"] == "cooperation"
+        cooperation = row["scope"] == "cooperation" or row["sales_topic"] == "cooperation"
         sender = row["sender_id"]
         if verify:
             poster = self.mgr.poster(row["account_id"])
@@ -10424,7 +10451,7 @@ class Control:
             if (getattr(original, "sender_id", None) != sender or getattr(original, "out", False)
                     or (getattr(original, "message", "") or "")[:1500] != row["incoming"]
                     or getattr(getattr(original, "sender", None), "bot", False)
-                    or (reseller and forum_topic_id(original) != row["topic_id"])):
+                    or (cooperation and forum_topic_id(original) != row["topic_id"])):
                 raise herald_ai.AIError("پیام اصلی تغییر کرده یا در دسترس نیست.")
             account = await self.store.account(row["account_id"])
             if account is None or not account["enabled"] or account["removed_at"]:
@@ -10433,7 +10460,7 @@ class Control:
                 raise herald_ai.AIError(error)
         lead = await self.ai_review_lead(row)
         if lead is None or (lead["account_id"] or 1) != row["account_id"] or (
-            reseller and not await self.store.active_channel_source(row["peer_id"], row["account_id"], kind="cooperation")
+            cooperation and not await self.store.active_channel_source(row["peer_id"], row["account_id"], kind="cooperation")
         ):
             raise herald_ai.AIError("لید دیگر موجود نیست.")
         if (sender <= 0 or sender != lead["sender_id"] or sender in self.mgr.own_ids
@@ -10473,10 +10500,13 @@ class Control:
         try:
             lead = await self.check_new_ai_lead(row)
             root, prior = await self.store.ai_conversation(row)
+            lead_type, mode, template, skip = await self.new_ai_review_settings(row, lead, root, prior)
+            if skip:
+                await self.save_new_ai_draft(row, None, root, lead_type=lead_type)
+                return
             if len(prior) >= herald_sales.MAX_TURNS or any(turn["conversation_closed"] for turn in prior):
                 raise herald_ai.AIError("این گفت‌وگو بسته است.")
             auto = (await self.ai2.settings())["mode"] == "auto"
-            mode = "p" if row["scope"] == "cooperation" else "g"
             poster, peer = None, None
             if auto:
                 poster = self.mgr.poster(row["account_id"])
@@ -10490,8 +10520,10 @@ class Control:
                     peer = await poster.client.get_input_entity(peer_id)
                 else:
                     peer = await self.mgr._resolve_sender(poster.client, lead)
-            result = await self.generate_new_ai_review(row, prior, poster=poster, peer=peer)
-            saved = await self.save_new_ai_draft(row, result, root)
+            result = await self.generate_new_ai_review(
+                row, prior, lead_type=lead_type, prompt_template=template, poster=poster, peer=peer,
+            )
+            saved = await self.save_new_ai_draft(row, result, root, lead_type=lead_type)
             if saved is None or saved["state"] == "no_reply":
                 return
             if not auto:
@@ -10700,7 +10732,8 @@ class Control:
         if not body or len(body) > LeadAI.MAX_REPLY_LENGTH:
             await message.reply("یه متن کوتاه تا ۸۰۰ کاراکتر بفرست.")
             return
-        if row["kind"] != "dm" and row["sales_topic"] != "cooperation" and AD_LINK_RE.search(body):
+        if (row["kind"] != "dm" and row["sales_topic"] != "cooperation"
+                and not self.new_ai_private_only(row) and AD_LINK_RE.search(body)):
             await message.reply("برای گروه، جواب بدون لینک و @آیدی رو بفرست.")
             return
         changed = await self.store.ex(
@@ -10756,11 +10789,15 @@ class Control:
         try:
             root, prior = await self.store.ai_conversation(row)
             try:
-                result = await self.generate_new_ai_review(row, prior)
+                lead = await self.check_new_ai_lead(row)
+                lead_type, _, template, skip = await self.new_ai_review_settings(row, lead, root, prior)
+                result = None if skip else await self.generate_new_ai_review(
+                    row, prior, lead_type=lead_type, prompt_template=template,
+                )
             except herald_ai.AIError as exc:
                 await cq.answer(str(exc), show_alert=True)
                 return
-            saved = await self.save_new_ai_draft(row, result, root)
+            saved = await self.save_new_ai_draft(row, result, root, lead_type=lead_type)
             if saved is None:
                 await cq.answer("پیش‌نویس تغییر کرده. آخرین کارت رو بررسی کن.", show_alert=True)
                 return
@@ -10825,7 +10862,8 @@ class Control:
             if not self.ai_review_enabled() or not row["manual_body"]:
                 await cq.answer("این پیش‌نویس الان قابل ارسال نیست.", show_alert=True)
                 return
-            if row["kind"] != "dm" and row["sales_topic"] != "cooperation" and AD_LINK_RE.search(row["manual_body"]):
+            if (row["kind"] != "dm" and row["sales_topic"] != "cooperation"
+                    and not self.new_ai_private_only(row) and AD_LINK_RE.search(row["manual_body"])):
                 await cq.answer("برای گروه، جواب بدون لینک و @آیدی رو بفرست.", show_alert=True)
                 return
             if action == "sendexact" and not self.reusable_ai_example(row["manual_body"]):
@@ -10870,7 +10908,7 @@ class Control:
         sent_body = own_body if own_body is not None else row["manual_body"] if manual else row["draft"]
         chat_id, card_id = cq.message.chat.id, cq.message.message_id
         new_review = row["scope"].startswith("ai:")
-        reseller = new_review and row["sales_topic"] == "cooperation"
+        reseller = self.new_ai_private_only(row)
         if (not sent_body or sent_body.strip().casefold() == herald_ai.NO_REPLY.casefold()
                 or (new_review and not self._ai_new_on)):
             await cq.answer("این پیش‌نویس الان قابل ارسال نیست.", show_alert=True)
@@ -14038,7 +14076,7 @@ class Panel:
         view.toast = "بازپخش عین متن غیرفعال شد."
         return view
 
-    async def v_lead_ai_businesses(self, page: int = 0, notice: str = "") -> View:
+    async def v_lead_ai_businesses(self, page: int = 0, notice: str = "", *, show_ai: bool = True) -> View:
         businesses = await self.store.lead_ai_businesses()
         per = 6
         pages = max(1, -(-len(businesses) // per))
@@ -14053,7 +14091,10 @@ class Panel:
             lines += ["", _esc(notice)]
         rows = []
         for row in businesses[page * per:(page + 1) * per]:
-            rows.append([_b(f"🏢 {row['name']}", f"h:in:aibusiness:{row['id']}")])
+            heading = [_b(f"🏢 {row['name']}", f"h:in:aibusiness:{row['id']}")]
+            if show_ai:
+                heading.append(_b("🧠 هوش مصنوعی", f"ai:biz:{row['id']}"))
+            rows.append(heading)
             rows.append([
                 _b("🔎 عبارت‌ها" + (" ✅" if row["lead_terms"] else ""), f"h:in:aibizterms:{row['id']}"),
                 _b("💬 لحن" + (" ✅" if row["tone"] else ""), f"h:in:aibiztone:{row['id']}"),
@@ -14065,7 +14106,9 @@ class Panel:
         ))
 
     async def r_lead_ai_businesses(self, cq, args) -> View:
-        return await self.v_lead_ai_businesses(_arg(args, 0))
+        return await self.v_lead_ai_businesses(
+            _arg(args, 0), show_ai=self.c.ai_panel.is_business_owner(cq.message.chat, cq.from_user),
+        )
 
     async def r_lead_ai_test(self, cq, args) -> View:
         await self._answer(cq, "در حال تست API…")
@@ -14299,6 +14342,13 @@ class Panel:
             return View(toast="نامعتبر", alert=True)
         if base in herald_ai_panel.PROMPTS and not self.c._admin_pm(cq.message.chat, cq.from_user):
             return View(toast="دسترسی ندارید", alert=True)
+        if base == "ai_bizprompt":
+            if not self.c.ai_panel.is_business_owner(cq.message.chat, cq.from_user):
+                return View(toast="این بخش فقط برای مدیر اصلی است.", alert=True)
+            try:
+                business = await self.c.ai_panel.business(arg)
+            except herald_ai.AIError as error:
+                return View(toast=str(error), alert=True)
         now = ""
         if base in ("revans", "dmans") and cq.from_user.id != self.cfg.control_chat_id:
             return View(toast="این بخش فقط برای مدیر اصلی است.", alert=True)
@@ -14338,6 +14388,8 @@ class Panel:
         title, body = self.PROMPTS[base]
         if base in ("accountapi", "accname"):
             title += f" · {_esc(row['label'])} "
+        elif base == "ai_bizprompt":
+            title += f" · {_esc(business['name'])}"
         text = (
             f"{title}\n{_SEP}\n{body}{current}\n\n"
             f"<i>تا {fa(self.INPUT_TTL // 60)} دقیقه منتظر می‌مانم. "
@@ -14382,11 +14434,12 @@ class Panel:
         elif mode in ("leadapi", "leadmodel", "leadfacts"):
             view = await self.v_setcat("ai")
         elif mode in ("aibusiness", "aibizterms", "aibiztone"):
-            view = await self.v_lead_ai_businesses()
+            view = await self.r_lead_ai_businesses(cq, [])
         elif mode == "radar":
             view = await self.v_leads()
-        elif mode in herald_ai_panel.PROMPTS and self.c._admin_pm(cq.message.chat, cq.from_user):
-            view = await self.c.ai_panel.input_view(mode)
+        elif (mode in herald_ai_panel.PROMPTS and self.c._admin_pm(cq.message.chat, cq.from_user)
+              and (mode != "ai_bizprompt" or self.c.ai_panel.is_business_owner(cq.message.chat, cq.from_user))):
+            view = await self.c.ai_panel.input_view(mode, arg)
         else:
             view = await self.v_home()
         view.toast = "✖️ لغو شد"
@@ -14438,7 +14491,7 @@ class Panel:
         done: bool | str
         try:
             if ai_input:
-                view, done = await self.c.ai_panel.take_input(m, mode)
+                view, done = await self.c.ai_panel.take_input(m, mode, arg)
             else:
                 view, done = await takers[mode](m, arg)
         except Exception as e:  # noqa: BLE001
@@ -14559,13 +14612,14 @@ class Panel:
 
     async def _take_lead_ai_business(self, m: Message, arg: str) -> tuple[View, bool]:
         value = (m.text or "").strip()
+        show_ai = self.c.ai_panel.is_business_owner(getattr(m, "chat", None), getattr(m, "from_user", None))
         business_id = _arg([arg], 0)
         if value == "-" and business_id:
             changed = await self.store.disable_lead_ai_business(business_id)
             if changed:
                 self.c.clear_ai_drafts()
             notice = "کسب‌وکار غیرفعال شد." if changed else "این کسب‌وکار دیگر فعال نیست."
-            return await self.v_lead_ai_businesses(notice=notice), True
+            return await self.v_lead_ai_businesses(notice=notice, show_ai=show_ai), True
 
         parts = [line.strip() for line in value.split("\n", 2)]
         if len(parts) != 3 or not all(parts):
@@ -14577,7 +14631,7 @@ class Panel:
         if changed:
             self.c.clear_ai_drafts()
         notice = "کسب‌وکار ذخیره شد." if changed else "این کسب‌وکار دیگر فعال نیست."
-        return await self.v_lead_ai_businesses(notice=notice), True
+        return await self.v_lead_ai_businesses(notice=notice, show_ai=show_ai), True
 
     async def _take_lead_rule_field(self, m: Message, arg: str, field: str) -> tuple[View, bool]:
         value = (m.text or "").strip()
@@ -14589,11 +14643,12 @@ class Panel:
         elif field == "lead_terms" and lead_match_pattern(value) is None:
             return View("⚠️ حداقل یک عبارت با دو حرف یا بیشتر وارد کن."), False
         business_id = _arg([arg], 0)
+        show_ai = self.c.ai_panel.is_business_owner(getattr(m, "chat", None), getattr(m, "from_user", None))
         if not await self.store.set_lead_ai_business_field(business_id, field, value):
-            return await self.v_lead_ai_businesses(notice="این نوع لید دیگر فعال نیست."), True
+            return await self.v_lead_ai_businesses(notice="این نوع لید دیگر فعال نیست.", show_ai=show_ai), True
         self.c.clear_ai_drafts()
         notice = "تنظیم ذخیره شد." if value else "تنظیم پاک شد."
-        return await self.v_lead_ai_businesses(notice=notice), True
+        return await self.v_lead_ai_businesses(notice=notice, show_ai=show_ai), True
 
     async def _take_links(self, m: Message) -> tuple[View, bool]:
         links = find_group_links(Control._all_links(m))

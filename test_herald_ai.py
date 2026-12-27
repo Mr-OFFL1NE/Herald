@@ -268,6 +268,21 @@ class AIStoreTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.store.close)
         await ai.ensure_schema(self.store)
 
+    async def test_business_settings_migrate_existing_rows_and_keep_edits(self):
+        legacy = herald.Store(":memory:")
+        self.addCleanup(legacy.close)
+        await legacy.save_lead_ai_business(0, "Legacy", "Rules", "Facts")
+        await ai.ensure_schema(legacy)
+        business, = await legacy.lead_ai_businesses()
+        fields = ("name", "matching_rules", "facts", "ai_enabled", "lead_type", "reply_mode",
+                  "continue_enabled", "prompt_template")
+        self.assertEqual(tuple(business[field] for field in fields),
+                         ("Legacy", "Rules", "Facts", 1, "sale", "g", 1, None))
+        await legacy.ex("UPDATE lead_ai_businesses SET ai_enabled=0,prompt_template='Campaign prompt'")
+        await ai.ensure_schema(legacy)
+        business = await legacy.lead_ai_business(business["id"])
+        self.assertEqual((business["ai_enabled"], business["prompt_template"]), (0, "Campaign prompt"))
+
     async def test_claim_lead_deduplicates_between_accounts_and_updates_job(self):
         times = {"now_iso": "2026-12-27T10:00:00+00:00", "expires_iso": "2026-12-27T11:00:00+00:00"}
         claimed = await asyncio.gather(*(ai.claim_lead(self.store, 7, 9, account, **times) for account in (1, 2)))
@@ -325,6 +340,10 @@ class AIStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stale["state"], "stale")
         await ai.note_cache(self.store, "first-key", "m", first, now_epoch=1001)
         self.assertEqual(await ai.cache_due(self.store, 5000), [])
+        self.assertEqual(await ai.save_prompt(self.store, "دستور اول"), first)
+        await ai.note_cache(self.store, "first-key", "m", first, now_epoch=1002)
+        restored, = await ai.cache_due(self.store, 5000)
+        self.assertEqual((restored["key"], restored["state"]), ("first-key", "active"))
 
     async def test_cache_due_and_renewal(self):
         version = await ai.save_prompt(self.store, "دستور")

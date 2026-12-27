@@ -17,17 +17,22 @@ from herald_ai_service import MAX_TEMPLATE_BYTES
 
 log = logging.getLogger(__name__)
 
+_PROMPT_UPLOAD = ("<b>بارگذاری پرامپت</b>", "متن خام یا فایل <code>.txt</code> با UTF-8 تا ۲۰۰ کیلوبایت را بفرست.")
 PROMPTS = {
-    "ai_prompt": ("<b>بارگذاری پرامپت</b>", "متن خام یا فایل <code>.txt</code> با UTF-8 تا ۲۰۰ کیلوبایت را بفرست."),
+    "ai_prompt": _PROMPT_UPLOAD,
+    "ai_bizprompt": _PROMPT_UPLOAD,
     "ai_sample": ("<b>آزمایش پرامپت</b>", "یک پیام نمونهٔ مشتری را بفرست."),
     "ai_key": ("<b>کلید API</b>", "کلید Venice را در یک پیام بفرست."),
     "ai_model": ("<b>مدل</b>", "شناسهٔ مدل Venice را بفرست."),
     "ai_monthly_cap": ("<b>سقف ماهانه</b>", "مبلغ را به دلار بفرست. صفر یعنی بدون سقف."),
     "ai_daily_cap": ("<b>سقف روزانه</b>", "مبلغ را به دلار بفرست. صفر یعنی بدون سقف."),
 }
+_FILE_INPUTS = {"ai_prompt", "ai_bizprompt"}
 UNPUBLISHED_INPUTS = frozenset({"ai_key", "ai_model", "ai_monthly_cap", "ai_daily_cap"})
 
 _MODES = {"suggest": "پیشنهادی", "auto": "خودکار"}
+_LEAD_TYPES = {"sale": "فروش", "reseller": "همکاری"}
+_REPLY_MODES = {"g": "گروه", "p": "خصوصی"}
 _OUTCOMES = {
     "ready": "پیشنهادی", "suggested": "پیشنهادی", "no_reply": ai.NO_REPLY,
     "sent": "ارسال تأییدشده", "rejected": "ردشده", "failed": "خطا",
@@ -71,18 +76,33 @@ class AIPanel:
     def _error(self, text):
         return self.h.View(toast=text, alert=True)
 
+    def is_business_owner(self, chat, user):
+        return bool(chat is not None and user is not None
+                    and self.control._admin_pm(chat, user) and user.id == self.control.cfg.control_chat_id)
+
+    async def business(self, arg):
+        business_id = self.h._arg([arg], 0)
+        if 0 < business_id < 2**63:
+            business = await self.store.lead_ai_business(business_id)
+            if business is not None:
+                return business
+        raise ai.AIError("این کمپین دیگر فعال نیست.")
+
     async def on_callback(self, cq):
         panel = self.control.panel
         if not self.control._admin_pm(cq.message.chat, cq.from_user):
             await panel._answer(cq, "به این بخش دسترسی نداری.", True)
             return
         action = (cq.data or "").removeprefix("h:").removeprefix("ai:")
+        if action.startswith("biz:") and not self.is_business_owner(cq.message.chat, cq.from_user):
+            await panel._answer(cq, "این بخش فقط برای مدیر اصلی است.", True)
+            return
         key = (cq.message.chat.id, cq.from_user.id)
         confirmation = self._confirmation.pop(key, None)
         waiting = panel._waiting.get(key)
-        if waiting and waiting[0] in PROMPTS:
+        if waiting and waiting[0].partition(":")[0] in PROMPTS:
             panel._waiting.pop(key)
-        testing = action == "settings:test"
+        testing = action == "settings:test" or (action.startswith("biz:") and action.endswith(":test"))
         try:
             if testing:
                 await panel._answer(cq, "در حال آزمایش…")
@@ -100,6 +120,9 @@ class AIPanel:
     async def _route(self, cq, action, key, confirmation):
         if screen := self._screens.get(action):
             return await screen()
+        if action.startswith("biz:"):
+            _, arg, *parts = action.split(":")
+            return await self._business_action(cq, await self.business(arg), ":".join(parts))
         if action in ("mode:suggest", "mode:auto", "mode:auto!"):
             if action == "mode:auto":
                 self._confirmation[key] = time.monotonic() + self.control.panel.INPUT_TTL
@@ -131,8 +154,10 @@ class AIPanel:
             view = await screen()
             view.toast = f"{_on(enabled)} شد."
             return view
-        if action.startswith("input:") and action[6:] in PROMPTS:
-            return await self.control.panel.r_input(cq, [action[6:]])
+        if action.startswith("input:"):
+            mode = action[6:]
+            if mode in PROMPTS or mode.startswith("ai_bizprompt:"):
+                return await self.control.panel.r_input(cq, [mode])
         if action == "prompt:download":
             await self._send_document(cq, "herald_ai_prompt.txt", await self.service.template())
             return self.h.View(toast="فایل پرامپت آماده شد.")
@@ -163,6 +188,64 @@ class AIPanel:
             await self._send_document(cq, "herald_ai_history.md", await self._history_md())
             return self.h.View(toast="فایل تاریخچه آماده شد.")
         return self._error("این دکمه معتبر نیست.")
+
+    async def _business_action(self, cq, business, action):
+        business_id = business["id"]
+        route = f"ai:biz:{business_id}"
+        if not action:
+            return self.v_business(business)
+        if action == "prompt":
+            return self._view(
+                f"پرامپت · {self.h._esc(business['name'])}",
+                [f"قالب فعلی {self._business_prompt_label(business)}"],
+                [("پیش‌فرض", f"{route}:prompt:default"), ("بارگذاری اختصاصی", f"{route}:prompt:custom")],
+                [("بازگشت", route)],
+            )
+        if action == "prompt:custom":
+            return await self.control.panel.r_input(cq, ["ai_bizprompt", str(business_id)])
+        if action == "test":
+            sample = "سلام، برای فروش سرویس همکاری می‌کنید؟" if business["lead_type"] == "reseller" else None
+            result = await self._test(sample, prompt_template=business["prompt_template"], lead_type=business["lead_type"])
+            view = self.v_business(business)
+            view.text += "\n\n" + result
+            return view
+        if action == "prompt:default":
+            await self.service.set_business_template(business_id, None)
+        else:
+            updates = {
+                "on": ("ai_enabled", not business["ai_enabled"]),
+                "lead": ("lead_type", "reseller" if business["lead_type"] == "sale" else "sale"),
+                "mode": ("reply_mode", "p" if business["reply_mode"] == "g" else "g"),
+                "cont": ("continue_enabled", not business["continue_enabled"]),
+            }
+            if action not in updates:
+                return self._error("این دکمه معتبر نیست.")
+            await self.service.set_business_setting(business_id, *updates[action])
+        return self.v_business(await self.business(str(business_id)), toast="ذخیره شد.")
+
+    @staticmethod
+    def _business_prompt_label(business):
+        return "اختصاصی" if business["prompt_template"] else "پیش‌فرض"
+
+    def v_business(self, business, *, toast=""):
+        route = f"ai:biz:{business['id']}"
+        status = "فعال" if business["ai_enabled"] else "غیرفعال"
+        lead = _LEAD_TYPES[business["lead_type"]]
+        mode = _REPLY_MODES[business["reply_mode"]]
+        continued = _on(business["continue_enabled"])
+        prompt = self._business_prompt_label(business)
+        lines = [f"وضعیت {status}", f"نوع لید {lead}", f"محل پاسخ {mode}",
+                 f"ادامهٔ مکالمه {continued}", f"پرامپت {prompt}"]
+        if business["lead_type"] == "reseller":
+            lines[2] += " · پاسخ همکاری همیشه خصوصی است."
+        return self._view(
+            f"🧠 {self.h._esc(business['name'])}", lines,
+            [("غیرفعال‌کردن" if business["ai_enabled"] else "فعال‌کردن", f"{route}:on")],
+            [(f"نوع لید · {lead}", f"{route}:lead"), (f"محل پاسخ · {mode}", f"{route}:mode")],
+            [(f"ادامهٔ مکالمه · {continued}", f"{route}:cont")],
+            [(f"پرامپت · {prompt}", f"{route}:prompt"), ("آزمایش", f"{route}:test")],
+            [("بازگشت", "h:aibiz:0")], toast=toast,
+        )
 
     async def _send_document(self, cq, filename, text):
         await self.bot.send_document(cq.message.chat.id, self.h.BufferedInputFile(text.encode("utf-8"), filename))
@@ -391,17 +474,22 @@ class AIPanel:
             [("بازگشت", "ai:home")],
         )
 
-    async def input_view(self, mode):
+    async def input_view(self, mode, arg=""):
+        if mode == "ai_bizprompt":
+            try:
+                return self.v_business(await self.business(arg))
+            except ai.AIError:
+                return await self.control.panel.v_lead_ai_businesses()
         return await (self.v_prompt() if mode in ("ai_prompt", "ai_sample") else self.v_settings())
 
-    async def _test(self, sample=None):
+    async def _test(self, sample=None, **options):
         if sample is not None and ai.looks_like_injection(sample):
             return "نمونه پذیرفته نشد."
         try:
             if sample is None:
-                reply = await self.service.test_connection(force=True)
+                reply = await self.service.test_connection(force=True, **options)
             else:
-                reply = await self.service.test_connection(sample, force=True)
+                reply = await self.service.test_connection(sample, force=True, **options)
         except ai.AIError as error:
             self._connection = "ناموفق"
             return f"❌ {self.h._esc(str(error))}"
@@ -428,10 +516,12 @@ class AIPanel:
         except Exception:
             raise ai.AIError("خواندن فایل UTF-8 ممکن نشد.") from None
 
-    async def take_input(self, message, mode):
+    async def take_input(self, message, mode, arg=""):
         h = self.h
         if not self.control._admin_pm(message.chat, message.from_user) or mode not in PROMPTS:
             return h.View("به این بخش دسترسی نداری."), True
+        if mode == "ai_bizprompt" and not self.is_business_owner(message.chat, message.from_user):
+            return h.View("این بخش فقط برای مدیر اصلی است."), True
         text = message.text or ""
         try:
             if mode == "ai_key":
@@ -444,6 +534,9 @@ class AIPanel:
             elif mode == "ai_prompt":
                 await self.service.set_template(await self._prompt_text(message))
                 self._connection = "آزمایش نشده"
+            elif mode == "ai_bizprompt":
+                business = await self.business(arg)
+                await self.service.set_business_template(business["id"], await self._prompt_text(message))
             elif mode == "ai_sample":
                 if not text.strip():
                     raise ai.AIError("یک پیام متنی بفرست.")
@@ -459,7 +552,7 @@ class AIPanel:
                     self._connection = "آزمایش نشده"
         except ai.AIError as error:
             return h.View(f"❌ {h._esc(str(error))}"), False
-        view = await self.input_view(mode)
+        view = await self.input_view(mode, arg)
         view.text += "\n\n✅ ذخیره شد."
         return view, True
 
@@ -484,7 +577,7 @@ class AIAppDoor(herald_app.AppDoor):
             bot.app_document = None
 
     async def input(self, request):
-        if self._prompt() != "ai_prompt" or not request.get("file"):
+        if self._prompt() not in _FILE_INPUTS or not request.get("file"):
             return await super().input(request)
         name, encoded = request.get("filename", "prompt.txt"), request["file"]
         if not isinstance(name, str) or not isinstance(encoded, str):
@@ -508,5 +601,5 @@ class AIAppDoor(herald_app.AppDoor):
         prompt = response["input"]
         if prompt and prompt["mode"] in PROMPTS:
             mode = prompt["mode"]
-            prompt.update(secret=mode == "ai_key", single_line=mode in UNPUBLISHED_INPUTS, file=mode == "ai_prompt")
+            prompt.update(secret=mode == "ai_key", single_line=mode in UNPUBLISHED_INPUTS, file=mode in _FILE_INPUTS)
         return response

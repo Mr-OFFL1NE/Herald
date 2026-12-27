@@ -39,6 +39,7 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         settings = herald.Settings(self.store, self.cfg)
         await settings.load()
         self.bot = AsyncMock(spec=herald.Bot)
+        self.bot.download.side_effect = self.download
         self.client = AsyncMock()
         self.client.chat.return_value = {
             "id": "test-call",
@@ -53,6 +54,10 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
             self.bot, self.store, self.cfg, herald.Accounts(self.store, self.cfg, settings),
             ai_service=self.service,
         )
+
+    @staticmethod
+    async def download(message, *, destination):
+        destination.write_bytes(message._raw)
 
     async def press(self, data, user=None, chat=None):
         self.bot.edit_message_text.reset_mock()
@@ -200,9 +205,6 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         row, = await self.store.q("SELECT state FROM ai_cache")
         self.assertEqual(row["state"], "stale")
 
-        async def download(message, *, destination):
-            destination.write_bytes(message._raw)
-        self.bot.download.side_effect = download
         uploaded = "قالب فایل\r\n  \r\n".encode()
         await self.press("ai:input:ai_prompt")
         for metadata, body in ((("prompt.md", 2), b"xx"), (("prompt.txt", MAX_TEMPLATE_BYTES + 1), b"x"),
@@ -298,6 +300,75 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Legacy", markdown)
         self.assertNotIn("Old", markdown)
 
+    async def test_business_settings_render_toggle_and_require_owner(self):
+        await self.store.save_lead_ai_business(0, "Ravens <Campaign>", "rules", "facts")
+        route = "ai:biz:1"
+        _, rows, _ = await self.press("h:aibiz:0")
+        self.assertIn(("🧠 هوش مصنوعی", route), [(b.text, b.callback_data) for row in rows for b in row])
+        shown, rows, _ = await self.press(route)
+        for value in ("Ravens &lt;Campaign&gt;", "وضعیت فعال", "نوع لید فروش", "محل پاسخ گروه",
+                      "ادامهٔ مکالمه روشن", "پرامپت پیش‌فرض"):
+            self.assertIn(value, shown)
+        self.assertEqual(rows[-1][0].callback_data, "h:aibiz:0")
+
+        self.store.panel_admins[self.LIMITED] = frozenset({"leads"})
+        for user, chat in ((self.FULL_ADMIN, None), (self.LIMITED, None), (self.STRANGER, None),
+                           (self.OWNER, self.cfg.lead_chat_id)):
+            for action in (route, f"{route}:on", f"{route}:prompt:custom", "h:in:ai_bizprompt:1"):
+                with self.subTest(user=user, chat=chat, action=action):
+                    shown, _, _ = await self.press(action, user, chat)
+                    self.assertEqual(shown, "")
+                    self.assertIsNone(self.control.panel.waiting_for(chat or user, user))
+        denied = herald.Message(self.bot, 51, herald.TgChat(self.FULL_ADMIN), herald.TgUser(self.FULL_ADMIN),
+                                "Forged prompt")
+        view, done = await self.control.ai_panel.take_input(denied, "ai_bizprompt", "1")
+        self.assertTrue(done)
+        self.assertIn("فقط برای مدیر اصلی", view.text)
+        business = await self.store.lead_ai_business(1)
+        self.assertEqual(business["ai_enabled"], 1)
+        self.assertIsNone(business["prompt_template"])
+
+        for action in ("on", "lead", "mode", "cont"):
+            await self.press(f"{route}:{action}")
+        business = await self.store.lead_ai_business(1)
+        self.assertEqual((business["ai_enabled"], business["lead_type"], business["reply_mode"],
+                          business["continue_enabled"]), (0, "reseller", "p", 0))
+        shown, _, _ = await self.press(route)
+        for value in ("وضعیت غیرفعال", "نوع لید همکاری", "محل پاسخ خصوصی", "ادامهٔ مکالمه خاموش"):
+            self.assertIn(value, shown)
+
+    async def test_business_prompt_upload_test_replace_and_reset(self):
+        await self.store.save_lead_ai_business(0, "Campaign", "rules", "facts")
+        route = "ai:biz:1"
+        _, global_version = await self.service.system_prompt()
+        ai.write_key(self.key_path, self.SECRET)
+        await self.press(f"{route}:prompt")
+        await self.press(f"{route}:prompt:custom")
+        self.assertEqual(self.control.panel.waiting_for(self.OWNER, self.OWNER), "ai_bizprompt:1")
+        self.assertIn("❌", await self.enter(file=b"x", metadata=("bad.txt", MAX_TEMPLATE_BYTES + 1)))
+        self.assertIn("ذخیره شد", await self.enter("Campaign template"))
+        self.assertEqual((await self.store.lead_ai_business(1))["prompt_template"], "Campaign template")
+
+        shown, _, _ = await self.press(f"{route}:test")
+        self.assertIn("پاسخ آزمایشی", shown)
+        payload = self.client.chat.await_args.args[0]
+        self.assertTrue(payload["messages"][0]["content"][0]["text"].startswith("Campaign template"))
+        key = payload["prompt_cache_key"]
+        row, = await self.store.q("SELECT prompt_version,state FROM ai_cache WHERE key=?", (key,))
+        self.assertNotEqual(row["prompt_version"], global_version)
+        self.assertEqual(row["state"], "active")
+        self.assertEqual((await ai.active_prompt(self.store))["version"], global_version)
+
+        await self.press(f"{route}:prompt:custom")
+        raw = "قالب اختصاصی\r\n"
+        self.assertIn("ذخیره شد", await self.enter(file=raw.encode(), metadata=("prompt.txt", len(raw.encode()))))
+        self.assertEqual((await self.store.lead_ai_business(1))["prompt_template"], raw)
+        row, = await self.store.q("SELECT state FROM ai_cache WHERE key=?", (key,))
+        self.assertEqual(row["state"], "stale")
+        shown, _, _ = await self.press(f"{route}:prompt:default")
+        self.assertIn("پرامپت پیش‌فرض", shown)
+        self.assertIsNone((await self.store.lead_ai_business(1))["prompt_template"])
+
     async def test_limited_stranger_and_group_callbacks_are_denied(self):
         self.store.panel_admins[self.LIMITED] = frozenset({"leads", "power", "texts"})
         _, rows, _ = await self.press("h:home", self.LIMITED)
@@ -341,6 +412,11 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.service.template()).encode(), raw)
         download = (await press("ai:prompt:download"))["document"]
         self.assertEqual((download["filename"], base64.b64decode(download["data"])), ("herald_ai_prompt.txt", raw))
+        await self.store.save_lead_ai_business(0, "Campaign", "rules", "facts")
+        self.assertTrue((await press("ai:biz:1:prompt:custom"))["input"]["file"])
+        uploaded = await door.handle({"op": "input", "filename": "biz.txt", "file": base64.b64encode(raw).decode()})
+        self.assertIsNone(uploaded["input"])
+        self.assertEqual((await self.store.lead_ai_business(1))["prompt_template"].encode(), raw)
         export = (await press("ai:history:export"))["document"]
         self.assertEqual(export["filename"], "herald_ai_history.md")
         self.assertNotIn("document", door.state())

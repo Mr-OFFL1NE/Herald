@@ -370,7 +370,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.service.set_setting("enabled", True)
         ai.write_key(self.key_path, TEST_KEY)
         self.assertEqual(await self.service.renew_due(), [])
-
+        missing, = await self.store.q("SELECT state FROM ai_cache WHERE key='due-key'")
+        self.assertEqual(missing["state"], "stale")
         _, version = await self.service.system_prompt()
         await self.store.ex("UPDATE ai_cache SET state='active' WHERE key='due-key'")
         self.assertEqual(await self.service.renew_due(), [])
@@ -390,6 +391,55 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await self.service.renew_due(), [])
         self.assertEqual(self.client.payloads, [])
+
+    async def test_custom_prompt_has_its_own_usage_and_cache_and_renews(self):
+        await self.enable()
+        _, global_version = await self.service.system_prompt()
+        template = "Campaign for @Ravens_robot"
+        result = await self.service.generate(**LEAD, prompt_template=template)
+        request, = self.client.payloads
+        key = request["prompt_cache_key"]
+        version = result.prompt_version
+        self.assertNotEqual(version, global_version)
+        self.assertEqual((await ai.active_prompt(self.store))["version"], global_version)
+        prompt, = await self.store.q("SELECT body,active FROM ai_prompts WHERE version=?", (version,))
+        self.assertEqual((prompt["body"], prompt["active"]), (render_system_prompt(template, catalog()), 0))
+        self.assertEqual(request["messages"][0]["content"][0]["text"], prompt["body"])
+        cached, = await self.store.q("SELECT prompt_version,state FROM ai_cache WHERE key=?", (key,))
+        self.assertEqual(tuple(cached), (version, "active"))
+
+        await ai.note_cache(self.store, "other-model", "other-model", version, now_epoch=NOW)
+        self.assertEqual(await self.service.renew_due(now=NOW + 3300), [key])
+        renewal = self.client.payloads[-1]
+        self.assertEqual(renewal["prompt_cache_key"], key)
+        self.assertEqual(renewal["messages"][0], request["messages"][0])
+        self.assertEqual(renewal["max_completion_tokens"], 1)
+        usage = await self.store.q("SELECT prompt_version,purpose FROM ai_usage ORDER BY id")
+        self.assertEqual([tuple(row) for row in usage], [(version, "reply"), (version, "cache_renew")])
+
+    async def test_business_settings_reject_invalid_values(self):
+        await self.store.save_lead_ai_business(0, "Campaign", "rules", "facts")
+        for field, value in (("ai_enabled", 2), ("continue_enabled", "false"), ("lead_type", "unknown"),
+                             ("reply_mode", "auto"), ("enabled", 0)):
+            with self.subTest(field=field), self.assertRaises(ai.AIError):
+                await self.service.set_business_setting(1, field, value)
+        business = await self.store.lead_ai_business(1)
+        self.assertEqual((business["ai_enabled"], business["continue_enabled"], business["lead_type"],
+                          business["reply_mode"]), (1, 1, "sale", "g"))
+
+    async def test_business_edit_invalidates_cache_rendered_with_an_earlier_catalog(self):
+        await self.enable()
+        await self.store.save_lead_ai_business(0, "Campaign", "rules", "facts")
+        await self.service.set_business_template(1, "Campaign")
+        first = await self.service.generate(**LEAD, prompt_template="Campaign")
+        self.assertIsNone(await ai.active_prompt(self.store))
+        revised = catalog()
+        revised["plans"][0]["toman"] = 61000
+        self.write_catalog(revised)
+        await self.service.set_business_template(1, "Revised campaign")
+        cache, = await self.store.q("SELECT state FROM ai_cache WHERE prompt_version=?", (first.prompt_version,))
+        self.assertEqual(cache["state"], "stale")
+        self.assertEqual(await self.service.renew_due(now=NOW + 3300), [])
 
 
 if __name__ == "__main__":

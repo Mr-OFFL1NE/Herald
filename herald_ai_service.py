@@ -46,6 +46,11 @@ _CACHE_TTL_SECONDS = 3600
 MAX_TEMPLATE_BYTES = 200 * 1024
 
 
+def _validate_template(raw):
+    if not isinstance(raw, str) or not raw.strip() or len(raw.encode("utf-8")) > MAX_TEMPLATE_BYTES:
+        raise ai.AIError("قالب باید متن UTF-8 و حداکثر ۲۰۰ کیلوبایت باشد.")
+
+
 def _positive_int(value):
     return type(value) is int and value > 0
 
@@ -218,6 +223,46 @@ class Service:
         value = _parse_setting(key, value)
         await self.store.set(key, str(int(value)) if isinstance(value, bool) else str(value))
 
+    async def set_business_setting(self, business_id, field, value):
+        if field in ("ai_enabled", "continue_enabled"):
+            valid = type(value) in (bool, int) and value in (0, 1)
+        elif field == "lead_type":
+            valid = value in ("sale", "reseller")
+        elif field == "reply_mode":
+            valid = value in ("g", "p")
+        else:
+            valid = False
+        if not valid:
+            raise ai.AIError("مقدار تنظیم هوش مصنوعی معتبر نیست.")
+        changed = await self.store.ex(
+            f"UPDATE lead_ai_businesses SET {field}=? WHERE id=? AND enabled=1", (value, business_id),
+        )
+        if not changed.rowcount:
+            raise ai.AIError("این کمپین دیگر فعال نیست.")
+
+    async def set_business_template(self, business_id, raw):
+        if raw is not None:
+            _validate_template(raw)
+        async with self._request_lock:
+            with self.store._lock, self.store._conn:
+                business = self.store._conn.execute(
+                    "SELECT prompt_template FROM lead_ai_businesses WHERE id=? AND enabled=1", (business_id,),
+                ).fetchone()
+                if business is None:
+                    raise ai.AIError("این کمپین دیگر فعال نیست.")
+                previous = business["prompt_template"]
+                if previous == raw:
+                    return
+                self.store._conn.execute(
+                    "UPDATE lead_ai_businesses SET prompt_template=? WHERE id=?", (raw, business_id),
+                )
+                if previous:
+                    self.store._conn.execute(
+                        "UPDATE ai_cache SET state='stale' WHERE prompt_version IN "
+                        "(SELECT prompt_version FROM ai_business_prompt_versions WHERE template_sha256=?)",
+                        (hashlib.sha256(previous.encode()).hexdigest(),),
+                    )
+
     async def template(self) -> str:
         raw = await self.store.get("ai_prompt_template")
         if not raw:
@@ -248,8 +293,7 @@ class Service:
         return rendered, version
 
     async def set_template(self, raw: str) -> None:
-        if not raw.strip() or len(raw.encode("utf-8")) > MAX_TEMPLATE_BYTES:
-            raise ai.AIError("قالب باید متن UTF-8 و حداکثر ۲۰۰ کیلوبایت باشد.")
+        _validate_template(raw)
         catalog = self._catalog()
         try:
             previous = await self.template()
@@ -322,7 +366,7 @@ class Service:
         return response, usage, cost, elapsed, request_id
 
     async def generate(self, *, lead_type, message_type, message, conversation=(), recent_responses=(),
-                       now=None, force=False) -> GenerateResult:
+                       now=None, force=False, prompt_template=None) -> GenerateResult:
         async with self._request_lock:
             settings = await self.settings()
             if not (settings["enabled"] or force):
@@ -334,7 +378,11 @@ class Service:
             if ai.looks_like_injection(message):
                 return GenerateResult(ai.NO_REPLY, True, model, "", ai.parse_usage(None), 0.0, False, 0.0, None)
 
-            rendered, version = await self.system_prompt()
+            if prompt_template:
+                rendered = render_system_prompt(prompt_template, self._catalog())
+                version = await ai.ensure_prompt(self.store, rendered, template=prompt_template)
+            else:
+                rendered, version = await self.system_prompt()
             user_data = ai.build_user_payload(lead_type, message_type, message, conversation, recent_responses)
             payload = ai.build_payload(
                 model, rendered, user_data, thinking=settings["thinking"], prompt_version=version,
@@ -357,31 +405,41 @@ class Service:
                 settings = await self.settings()
                 if not (settings["enabled"] and settings["cache_enabled"] and settings["cache_renew"]):
                     break
+                version = row["prompt_version"]
+                cached = await self.store.q(
+                    "SELECT p.body FROM ai_cache c LEFT JOIN ai_prompts p ON p.version=c.prompt_version "
+                    "WHERE c.key=? AND c.prompt_version=? AND c.state='active'", (row["key"], version),
+                )
+                if not cached:
+                    continue
+                body = cached[0]["body"]
+                if body is None:
+                    await self.store.ex(
+                        "UPDATE ai_cache SET state='stale' WHERE key=? AND prompt_version=?",
+                        (row["key"], version),
+                    )
+                    continue
                 if row["model"] != settings["model"]:
                     continue
-                active = await ai.active_prompt(self.store)
-                if active is None or not await self._budget_allows(settings, day):
+                if not await self._budget_allows(settings, day):
                     break
                 try:
                     api_key = await self.key()
                 except ai.AIError:
                     break
-                version = active["version"]
-                if row["prompt_version"] != version:
-                    await self.store.ex(
-                        "UPDATE ai_cache SET state='stale' WHERE key=? AND prompt_version=?",
-                        (row["key"], row["prompt_version"]),
-                    )
-                    continue
 
                 payload = ai.build_payload(
-                    row["model"], active["body"], ".", thinking=False, max_output_tokens=1, prompt_version=version,
+                    row["model"], body, ".", thinking=False, max_output_tokens=1, prompt_version=version,
                 )
                 payload["prompt_cache_key"] = row["key"]
                 await self._request(api_key, payload, version, purpose="cache_renew", epoch=epoch, day=day)
                 renewed.append(row["key"])
         return renewed
 
-    async def test_connection(self, sample_message="سلام، قیمت کانفیگ ۳۰ گیگ چنده؟", *, force=False) -> str:
-        result = await self.generate(lead_type="sale", message_type="initial", message=sample_message, force=force)
+    async def test_connection(self, sample_message="سلام، قیمت کانفیگ ۳۰ گیگ چنده؟", *,
+                              force=False, prompt_template=None, lead_type="sale") -> str:
+        result = await self.generate(
+            lead_type=lead_type, message_type="initial", message=sample_message, force=force,
+            prompt_template=prompt_template,
+        )
         return result.reply

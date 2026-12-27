@@ -304,11 +304,25 @@ async def ensure_schema(store):
             active INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)""",
         """CREATE TABLE IF NOT EXISTS ai_prompt_templates (
             version TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS ai_business_prompt_versions (
+            template_sha256 TEXT NOT NULL, prompt_version TEXT NOT NULL,
+            PRIMARY KEY (template_sha256, prompt_version))""",
         """CREATE TABLE IF NOT EXISTS ai_cache (
             key TEXT PRIMARY KEY, prompt_version TEXT NOT NULL, model TEXT NOT NULL,
             last_used_at REAL NOT NULL, expires_at REAL NOT NULL, state TEXT NOT NULL)""",
     ):
         await store.ex(sql)
+    with store._lock, store._conn:
+        columns = {row["name"] for row in store._conn.execute("PRAGMA table_info(lead_ai_businesses)")}
+        for column, declaration in (
+            ("ai_enabled", "INTEGER NOT NULL DEFAULT 1"),
+            ("lead_type", "TEXT NOT NULL DEFAULT 'sale'"),
+            ("reply_mode", "TEXT NOT NULL DEFAULT 'g'"),
+            ("continue_enabled", "INTEGER NOT NULL DEFAULT 1"),
+            ("prompt_template", "TEXT"),
+        ):
+            if column not in columns:
+                store._conn.execute(f"ALTER TABLE lead_ai_businesses ADD COLUMN {column} {declaration}")
 
 
 async def claim_lead(store, peer_id, message_id, account_id, *, now_iso, expires_iso) -> bool:
@@ -359,6 +373,25 @@ async def budget_allows(store, daily_cap, monthly_cap, day, month) -> bool:
     )
 
 
+async def ensure_prompt(store, body, *, template=None) -> str:
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    version = digest[:12]
+    with store._lock, store._conn:
+        store._conn.execute(
+            "INSERT OR IGNORE INTO ai_prompts(version,body,sha256,active,created_at) VALUES(?,?,?,0,?)",
+            (version, body, digest, _utcnow()),
+        )
+        row = store._conn.execute("SELECT sha256 FROM ai_prompts WHERE version=?", (version,)).fetchone()
+        if row["sha256"] != digest:
+            raise AIError("شناسهٔ نسخهٔ پرامپت تکراری است.")
+        if template is not None:
+            store._conn.execute(
+                "INSERT OR IGNORE INTO ai_business_prompt_versions(template_sha256,prompt_version) VALUES(?,?)",
+                (hashlib.sha256(template.encode()).hexdigest(), version),
+            )
+    return version
+
+
 async def save_prompt(store, body, *, template=None, previous_template=None) -> str:
     digest = hashlib.sha256(body.encode()).hexdigest()
     version = digest[:12]
@@ -399,11 +432,12 @@ async def active_prompt(store):
 async def note_cache(store, key, model, prompt_version, *, now_epoch, ttl_seconds=3600):
     await store.ex(
         "INSERT INTO ai_cache(key,prompt_version,model,last_used_at,expires_at,state) "
-        "VALUES(?,?,?,?,?,CASE WHEN EXISTS (SELECT 1 FROM ai_prompts WHERE active=1 AND version<>?) "
+        "VALUES(?,?,?,?,?,CASE WHEN EXISTS (SELECT 1 FROM ai_cache WHERE prompt_version=? AND state='stale') "
+        "AND NOT EXISTS (SELECT 1 FROM ai_prompts WHERE version=? AND active=1) "
         "THEN 'stale' ELSE 'active' END) "
         "ON CONFLICT(key) DO UPDATE SET prompt_version=excluded.prompt_version,model=excluded.model,"
         "last_used_at=excluded.last_used_at,expires_at=excluded.expires_at,state=excluded.state",
-        (key, prompt_version, model, now_epoch, now_epoch + ttl_seconds, prompt_version),
+        (key, prompt_version, model, now_epoch, now_epoch + ttl_seconds, prompt_version, prompt_version),
     )
 
 
