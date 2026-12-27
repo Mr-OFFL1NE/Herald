@@ -197,6 +197,7 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
                 await self.mgr.retry_pending_leads_loop()
         row, = await self.store.q("SELECT * FROM ai_reply_reviews")
         self.assertEqual(row["state"], "queued")
+        self.assertIn("💬 پیام جدید (بدون ریپلای)", self.bot.send_message.await_args.args[1])
 
     async def test_suggest_claims_one_lead_across_accounts_and_shows_card(self):
         await self.enable()
@@ -454,17 +455,33 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         row = await self.queue()
         await self.control.make_queued_ai_review(row)
         await self.control.on_ai_review(self.callback(await self.review(row["id"]), "send"))
+        await self.enable("auto")
+        self.bot.send_message.reset_mock()
+        self.client.send_message.reset_mock()
+        self.client.send_message.return_value = SimpleNamespace(id=501)
+        self.client.get_messages.return_value.message = "یه هفته"
+        reply = "برای یک هفته می‌تونی اول از تست استفاده کنی و بعد بستهٔ مناسب رو انتخاب کنی."
+        self.ai.generate.return_value = self.result(reply)
         await self.poster._radar(
             self.group, SimpleNamespace(id=2, sender_id=self.buyer, message="یه هفته",
                                         reply_to=SimpleNamespace(reply_to_msg_id=500)), None,
         )
         followup, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE message_id=2")
-        await self.control.make_queued_ai_review(followup)
+        await self.run_review_iteration()
         self.ai.generate.assert_awaited_with(
             lead_type="sale", message_type="reply", message="یه هفته",
             conversation=[{"role": "lead", "text": self.incoming}, {"role": "seller", "text": self.draft}],
             recent_responses=[self.draft], prompt_template=None,
         )
+        self.assertEqual((await self.review(followup["id"]))["state"], "sent")
+        self.client.send_message.assert_awaited_once_with(
+            self.group, reply, reply_to=2, link_preview=False, parse_mode=None,
+        )
+        self.bot.send_message.assert_awaited_once()
+        notice = self.bot.send_message.await_args
+        self.assertEqual((notice.args[0], notice.kwargs["reply_to"]), (self.cfg.lead_chat_id, 200))
+        for part in ("یه هفته", reply, f"↩️ ریپلای روی پیام هرالد: «{self.draft}»"):
+            self.assertIn(part, notice.args[1])
 
     async def test_cache_loop_skips_while_off(self):
         with patch("herald.asyncio.sleep", side_effect=[None, asyncio.CancelledError]) as sleep:
