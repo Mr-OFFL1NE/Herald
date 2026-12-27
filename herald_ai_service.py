@@ -24,6 +24,8 @@ SERVICE_DEFAULTS = {
     "ai_thinking": "0",
     "ai_monthly_cap": "5",
     "ai_daily_cap": "0.5",
+    "ai_cache_enabled": "1",
+    "ai_cache_renew": "1",
 }
 _SETTING_KEYS = {
     "enabled": "ai_new_enabled",
@@ -32,6 +34,8 @@ _SETTING_KEYS = {
     "thinking": "ai_thinking",
     "monthly_cap": "ai_monthly_cap",
     "daily_cap": "ai_daily_cap",
+    "cache_enabled": "ai_cache_enabled",
+    "cache_renew": "ai_cache_renew",
 }
 _HANDLES = {"Ravens_robot": "paid_bot", "JarvisVPN_Robot": "free_bot", "RavensVPN": "channel"}
 _HANDLE_PATTERN = re.compile(r"\b(?:Ravens_robot|JarvisVPN_Robot|RavensVPN)\b")
@@ -39,6 +43,7 @@ _TRIAL_BULLETS = re.compile(r"^- حجم یک گیگ(\r?\n)- اعتبار سه س
 _PRICE_BLOCK = re.compile(r"^## قیمت ۳۰ روزه اقتصادی(?=\r?$).*?(?=^## قوانین اعلام قیمت\r?$)", re.M | re.S)
 _PROMPT_PATH = Path(__file__).with_name("herald_ai_prompt.txt")
 _CACHE_TTL_SECONDS = 3600
+MAX_TEMPLATE_BYTES = 200 * 1024
 
 
 def _positive_int(value):
@@ -151,7 +156,7 @@ def render_system_prompt(raw: str, catalog: dict | None) -> str:
 
 
 def _parse_setting(key, value):
-    if key in ("ai_new_enabled", "ai_thinking"):
+    if key in ("ai_new_enabled", "ai_thinking", "ai_cache_enabled", "ai_cache_renew"):
         if type(value) in (bool, int, str) and value in (0, 1, "0", "1"):
             return value in (1, "1")
     elif key == "ai_send_mode":
@@ -224,8 +229,7 @@ class Service:
             raise ai.AIError("قالب پرامپت خالی است.")
         return raw
 
-    async def system_prompt(self) -> tuple[str, str]:
-        raw = await self.template()
+    def _catalog(self):
         catalog = None
         if self.catalog_path is not None:
             try:
@@ -233,12 +237,31 @@ class Service:
             except ai.AIError:
                 # The rendered fallback prevents quoting unconfirmed prices.
                 pass
-        rendered = render_system_prompt(raw, catalog)
+        return catalog
+
+    async def system_prompt(self) -> tuple[str, str]:
+        rendered = render_system_prompt(await self.template(), self._catalog())
         version = hashlib.sha256(rendered.encode("utf-8")).hexdigest()[:12]
         active = await ai.active_prompt(self.store)
         if active is None or active["version"] != version:
             await ai.save_prompt(self.store, rendered)
         return rendered, version
+
+    async def set_template(self, raw: str) -> None:
+        if not raw.strip() or len(raw.encode("utf-8")) > MAX_TEMPLATE_BYTES:
+            raise ai.AIError("قالب باید متن UTF-8 و حداکثر ۲۰۰ کیلوبایت باشد.")
+        catalog = self._catalog()
+        try:
+            previous = await self.template()
+        except ai.AIError:
+            previous = None
+        snapshot = None
+        if previous is not None and previous != raw:
+            rendered = render_system_prompt(previous, catalog)
+            snapshot = (hashlib.sha256(rendered.encode("utf-8")).hexdigest()[:12], previous)
+        await ai.save_prompt(
+            self.store, render_system_prompt(raw, catalog), template=raw, previous_template=snapshot,
+        )
 
     async def key(self) -> str:
         return ai.read_key(self.key_path)
@@ -292,16 +315,17 @@ class Service:
             )
         if response.get("error"):
             raise ai.AIError("درخواست API ناموفق بود.")
-        await ai.note_cache(
-            self.store, payload["prompt_cache_key"], model, version, now_epoch=epoch, ttl_seconds=_CACHE_TTL_SECONDS,
-        )
+        if "prompt_cache_key" in payload:
+            await ai.note_cache(
+                self.store, payload["prompt_cache_key"], model, version, now_epoch=epoch, ttl_seconds=_CACHE_TTL_SECONDS,
+            )
         return response, usage, cost, elapsed, request_id
 
     async def generate(self, *, lead_type, message_type, message, conversation=(), recent_responses=(),
-                       now=None) -> GenerateResult:
+                       now=None, force=False) -> GenerateResult:
         async with self._request_lock:
             settings = await self.settings()
-            if not settings["enabled"]:
+            if not (settings["enabled"] or force):
                 raise ai.AIError("هوش مصنوعی خاموش است.")
             epoch, day = self._request_date(now)
             if not await self._budget_allows(settings, day):
@@ -314,6 +338,7 @@ class Service:
             user_data = ai.build_user_payload(lead_type, message_type, message, conversation, recent_responses)
             payload = ai.build_payload(
                 model, rendered, user_data, thinking=settings["thinking"], prompt_version=version,
+                cache=settings["cache_enabled"],
             )
             api_key = await self.key()
             response, usage, cost, elapsed, request_id = await self._request(
@@ -330,8 +355,10 @@ class Service:
             epoch, day = self._request_date(now)
             for row in await ai.cache_due(self.store, epoch):
                 settings = await self.settings()
-                if not settings["enabled"]:
+                if not (settings["enabled"] and settings["cache_enabled"] and settings["cache_renew"]):
                     break
+                if row["model"] != settings["model"]:
+                    continue
                 active = await ai.active_prompt(self.store)
                 if active is None or not await self._budget_allows(settings, day):
                     break
@@ -355,6 +382,6 @@ class Service:
                 renewed.append(row["key"])
         return renewed
 
-    async def test_connection(self, sample_message="سلام، قیمت کانفیگ ۳۰ گیگ چنده؟") -> str:
-        result = await self.generate(lead_type="sale", message_type="initial", message=sample_message)
+    async def test_connection(self, sample_message="سلام، قیمت کانفیگ ۳۰ گیگ چنده؟", *, force=False) -> str:
+        result = await self.generate(lead_type="sale", message_type="initial", message=sample_message, force=force)
         return result.reply

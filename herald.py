@@ -78,6 +78,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 import herald_ai
+import herald_ai_panel
 import herald_ai_service
 import herald_app
 import herald_buyers
@@ -8021,6 +8022,7 @@ class Bot:
         self.client = client
         self.username: str | None = None
         self.app: herald_app.Screen | None = None  # messages of the chat shown in the Jarvis app
+        self.app_document: BufferedInputFile | None = None
 
     def _in_app(self, chat_id: int) -> bool:
         return self.app is not None and chat_id == herald_app.CHAT_ID
@@ -8104,6 +8106,9 @@ class Bot:
         return sent.id
 
     async def send_document(self, chat_id: int, document: Any, caption: str | None = None) -> None:
+        if self._in_app(chat_id) and isinstance(document, BufferedInputFile):
+            self.app_document = document
+            return
         if isinstance(document, FSInputFile):  # streamed from disk, never loaded whole into RAM
             await self._call(self.client.send_file(chat_id, str(document.path), caption=caption, force_document=True))
             return
@@ -8932,6 +8937,7 @@ class Control:
         for p in mgr.posters.values():
             p.notify = self.say
         self.panel = Panel(self)
+        self.ai_panel = herald_ai_panel.AIPanel(self)
         self._register()
 
     async def say(self, text: str, reply_markup=None, chat_id: int | None = None) -> bool:
@@ -9300,6 +9306,8 @@ class Control:
             ("aa:", self.on_admin_answer),
             ("vf:", self.on_lead_feedback),
             ("ld:", self.on_lead_action),
+            ("ai:", self.ai_panel.on_callback),
+            ("h:ai:", self.ai_panel.on_callback),  # Jarvis uses the app's h: callback transport
             ("h:", p.on_callback),
             ("", p.on_stale),  # buttons left over from an old panel
         ]
@@ -9374,7 +9382,7 @@ class Control:
                 return
             secret_input = _looks_like_api_credentials(getattr(event.message, "message", "") or "")
             pending = self.panel._waiting.get((event.chat_id, event.sender_id))
-            api_prompt = pending and pending[0].startswith("accountapi:")
+            api_prompt = pending and pending[0].partition(":")[0] in ("accountapi", "ai_key")
             if (event.is_private and event.sender_id not in self.cfg.admin_ids
                     and event.sender_id not in self.store.panel_admins and not secret_input
                     and not (getattr(event.message, "message", "") or "").startswith(self.INVITE_COMMAND)):
@@ -10349,13 +10357,15 @@ class Control:
             if poster is not None:
                 await asyncio.sleep(random.uniform(2, 4))
                 request = functions.messages.SetTypingRequest(peer, tl_types.SendMessageTypingAction())
-                await poster.client(request)
+                with suppress(Exception):
+                    await poster.client(request)
                 started = time.monotonic()
 
                 async def keep_typing():
                     while True:
                         await asyncio.sleep(3)
-                        await poster.client(request)
+                        with suppress(Exception):
+                            await poster.client(request)
 
                 typing = asyncio.create_task(keep_typing())
             await self.store.ex(
@@ -12478,6 +12488,7 @@ class Panel:
             [_b("📡 کانال‌های منبع", "h:sources:0"), _b("🤝 گروه‌های همکاری", "h:cgroups:0")],
             [_b("🔎 سرنخ‌ها", "h:leads"), _b("🕐 ساعات پیک", "h:peak")],
             [_b("📊 آمار", "h:stats"), _b("⚙️ تنظیمات", "h:set")],
+            [_b("🧠 مدیریت هوش مصنوعی", "ai:home")],
             [_b("📊 خریداران ریون و منبع", "h:buyers")],
             [_b("👤 اکانت‌ها", "h:accs"), _b("👮 ادمین‌ها", "h:admins")],
             [_b("❓ راهنما", "h:help")],
@@ -14153,6 +14164,7 @@ class Panel:
     # -- typed input: "send me a text / link / voice" --------------------
 
     PROMPTS = {
+        **herald_ai_panel.PROMPTS,
         "revans": ("✍️ <b>جواب خودم</b>", "جوابت را بنویس. قبل از ارسال یک بار نشانت می‌دهم."),
         "dmans": ("↩️ <b>جواب پیام خصوصی</b>", "متن جواب را بفرست. از همان اکانتی که پیام گرفته ارسال می‌شود."),
         "coopgroup": ("🤝 <b>افزودن گروه همکاری</b>",
@@ -14236,7 +14248,7 @@ class Panel:
     UNPUBLISHED_INPUTS = frozenset({
         "accountapi", "acc_phone", "acc_qr_phone", "acc_email", "acc_email_code", "acc_code", "acc_pass",
         "join", "source", "coopgroup", "leadapi", "leadmodel", "tedl",
-    })
+    }) | herald_ai_panel.UNPUBLISHED_INPUTS
 
     def waiting_for(self, chat_id: int, user_id: int) -> str | None:
         """The open prompt in this chat, if it has not run out."""
@@ -14285,6 +14297,8 @@ class Panel:
         base, _, arg = mode.partition(":")
         if base not in self.PROMPTS:
             return View(toast="نامعتبر", alert=True)
+        if base in herald_ai_panel.PROMPTS and not self.c._admin_pm(cq.message.chat, cq.from_user):
+            return View(toast="دسترسی ندارید", alert=True)
         now = ""
         if base in ("revans", "dmans") and cq.from_user.id != self.cfg.control_chat_id:
             return View(toast="این بخش فقط برای مدیر اصلی است.", alert=True)
@@ -14371,6 +14385,8 @@ class Panel:
             view = await self.v_lead_ai_businesses()
         elif mode == "radar":
             view = await self.v_leads()
+        elif mode in herald_ai_panel.PROMPTS and self.c._admin_pm(cq.message.chat, cq.from_user):
+            view = await self.c.ai_panel.input_view(mode)
         else:
             view = await self.v_home()
         view.toast = "✖️ لغو شد"
@@ -14414,15 +14430,19 @@ class Panel:
             "acc_code": lambda m, a: self._take_code(m),
             "acc_pass": lambda m, a: self._take_password(m),
         }
-        if mode not in takers:
+        ai_input = mode in herald_ai_panel.PROMPTS
+        if mode not in takers and not ai_input:
             return
         if mode.startswith("acc_"):  # an answer being checked must not expire
             waiting = self._waiting[key] = (full_mode, time.monotonic() + self.INPUT_TTL, prompt_id)
         done: bool | str
         try:
-            view, done = await takers[mode](m, arg)
+            if ai_input:
+                view, done = await self.c.ai_panel.take_input(m, mode)
+            else:
+                view, done = await takers[mode](m, arg)
         except Exception as e:  # noqa: BLE001
-            if mode == "accountapi":
+            if mode == "accountapi" or ai_input:
                 log.warning("API panel input failed (%s)", type(e).__name__)
                 view, done = View("❌ بررسی تنظیمات API کامل نشد.", _kb([_b(*HOME_BTN)])), True
             else:
@@ -15631,7 +15651,9 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
         )
     ]
     if app_socket := os.getenv("HERALD_APP_SOCKET", "").strip():
-        door = herald_app.AppDoor(control, SimpleNamespace(TgUser=TgUser, TgChat=TgChat, Message=Message, CallbackQuery=CallbackQuery))
+        door = herald_ai_panel.AIAppDoor(
+            control, SimpleNamespace(TgUser=TgUser, TgChat=TgChat, Message=Message, CallbackQuery=CallbackQuery),
+        )
         services.append(asyncio.create_task(_app_door(door, app_socket)))
     try:
         await asyncio.gather(*services)

@@ -1,0 +1,512 @@
+"""Owner screens for Herald AI, using the shared Control and Panel adapters."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import logging
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import herald_ai as ai
+import herald_app
+from herald_ai_service import MAX_TEMPLATE_BYTES
+
+log = logging.getLogger(__name__)
+
+PROMPTS = {
+    "ai_prompt": ("<b>بارگذاری پرامپت</b>", "متن خام یا فایل <code>.txt</code> با UTF-8 تا ۲۰۰ کیلوبایت را بفرست."),
+    "ai_sample": ("<b>آزمایش پرامپت</b>", "یک پیام نمونهٔ مشتری را بفرست."),
+    "ai_key": ("<b>کلید API</b>", "کلید Venice را در یک پیام بفرست."),
+    "ai_model": ("<b>مدل</b>", "شناسهٔ مدل Venice را بفرست."),
+    "ai_monthly_cap": ("<b>سقف ماهانه</b>", "مبلغ را به دلار بفرست. صفر یعنی بدون سقف."),
+    "ai_daily_cap": ("<b>سقف روزانه</b>", "مبلغ را به دلار بفرست. صفر یعنی بدون سقف."),
+}
+UNPUBLISHED_INPUTS = frozenset({"ai_key", "ai_model", "ai_monthly_cap", "ai_daily_cap"})
+
+_MODES = {"suggest": "پیشنهادی", "auto": "خودکار"}
+_OUTCOMES = {
+    "ready": "پیشنهادی", "suggested": "پیشنهادی", "no_reply": ai.NO_REPLY,
+    "sent": "ارسال تأییدشده", "rejected": "ردشده", "failed": "خطا",
+    "uncertain": "ارسال نامشخص", "expired": "منقضی", "obsolete": "بسته", "sending": "در حال ارسال",
+    "queued": "در صف",
+}
+_RECENT_DAYS = 30
+_PAGE_SIZE = 5
+
+
+def _on(enabled):
+    return "روشن" if enabled else "خاموش"
+
+
+def _saving(actual, estimate):
+    return 100 * (estimate - actual) / estimate if estimate else 0
+
+
+class AIPanel:
+    def __init__(self, control):
+        self.control = control
+        self.store = control.store
+        self.service = control.ai2
+        self.bot = control.bot
+        self.h = sys.modules[type(control).__module__]
+        self._confirmation = {}
+        self._connection = "آزمایش نشده"
+        self._screens = {
+            "home": self.v_home, "mode": self.v_mode, "prompt": self.v_prompt,
+            "cache": self.v_cache, "history": self.v_history, "settings": self.v_settings,
+        }
+
+    def _view(self, title, lines, *rows, toast=""):
+        h = self.h
+        return h.View(
+            "\n".join([f"<b>{title}</b>", h._SEP, *lines]),
+            h._kb(*[[h._b(label, route) for label, route in row] for row in rows]),
+            toast=toast,
+        )
+
+    def _error(self, text):
+        return self.h.View(toast=text, alert=True)
+
+    async def on_callback(self, cq):
+        panel = self.control.panel
+        if not self.control._admin_pm(cq.message.chat, cq.from_user):
+            await panel._answer(cq, "به این بخش دسترسی نداری.", True)
+            return
+        action = (cq.data or "").removeprefix("h:").removeprefix("ai:")
+        key = (cq.message.chat.id, cq.from_user.id)
+        confirmation = self._confirmation.pop(key, None)
+        waiting = panel._waiting.get(key)
+        if waiting and waiting[0] in PROMPTS:
+            panel._waiting.pop(key)
+        testing = action == "settings:test"
+        try:
+            if testing:
+                await panel._answer(cq, "در حال آزمایش…")
+            view = await self._route(cq, action, key, confirmation)
+            if view.text:
+                await panel._show(cq, view)
+        except ai.AIError as error:
+            view = self._error(str(error))
+        except Exception as error:
+            log.warning("AI panel callback failed (%s)", type(error).__name__)
+            view = self._error("خطا در اجرای درخواست.")
+        if not testing or view.toast:
+            await panel._answer(cq, view.toast, view.alert)
+
+    async def _route(self, cq, action, key, confirmation):
+        if screen := self._screens.get(action):
+            return await screen()
+        if action in ("mode:suggest", "mode:auto", "mode:auto!"):
+            if action == "mode:auto":
+                self._confirmation[key] = time.monotonic() + self.control.panel.INPUT_TTL
+                return self._view(
+                    "تأیید حالت خودکار",
+                    ["پاسخ‌های واجد شرایط بدون تأیید دستی برای مشتری ارسال می‌شوند."],
+                    [("تأیید حالت خودکار", "ai:mode:auto!"), ("بازگشت", "ai:mode")],
+                )
+            if action == "mode:auto!":
+                if confirmation is None or time.monotonic() > confirmation:
+                    return self._error("ابتدا حالت خودکار را انتخاب و تأیید کن.")
+            await self.service.set_setting("mode", "auto" if action.endswith("!") else "suggest")
+            view = await self.v_mode()
+            view.toast = "حالت پاسخ‌دهی ذخیره شد."
+            return view
+        if action in ("toggle", "cache:toggle", "cache:renew", "settings:thinking"):
+            name, screen = {
+                "toggle": ("enabled", self.v_home),
+                "cache:toggle": ("cache_enabled", self.v_cache),
+                "cache:renew": ("cache_renew", self.v_cache),
+                "settings:thinking": ("thinking", self.v_settings),
+            }[action]
+            enabled = not (await self.service.settings())[name]
+            await self.service.set_setting(name, enabled)
+            if name == "enabled":
+                self.control._ai_new_on = enabled
+            elif name == "thinking":
+                self._connection = "آزمایش نشده"
+            view = await screen()
+            view.toast = f"{_on(enabled)} شد."
+            return view
+        if action.startswith("input:") and action[6:] in PROMPTS:
+            return await self.control.panel.r_input(cq, [action[6:]])
+        if action == "prompt:download":
+            await self._send_document(cq, "herald_ai_prompt.txt", await self.service.template())
+            return self.h.View(toast="فایل پرامپت آماده شد.")
+        if action == "prompt:previous":
+            try:
+                current = await self.service.template()
+            except ai.AIError:
+                current = ""
+            rows = await self.store.q(
+                "SELECT body FROM ai_prompt_templates WHERE body<>? ORDER BY rowid DESC LIMIT 1", (current,),
+            )
+            if not rows:
+                return self._error("نسخهٔ قبلی وجود ندارد.")
+            await self.service.set_template(rows[0]["body"])
+            self._connection = "آزمایش نشده"
+            view = await self.v_prompt()
+            view.toast = "نسخهٔ قبلی فعال شد."
+            return view
+        if action == "settings:test":
+            result = await self._test()
+            view = await self.v_settings()
+            view.text += "\n\n" + result
+            return view
+        if action.startswith(("history:list:", "history:no_reply:")):
+            _, kind, page = action.split(":", 2)
+            return await self.v_reviews(kind, int(page) if page.isascii() and page.isdecimal() and len(page) <= 9 else 0)
+        if action == "history:export":
+            await self._send_document(cq, "herald_ai_history.md", await self._history_md())
+            return self.h.View(toast="فایل تاریخچه آماده شد.")
+        return self._error("این دکمه معتبر نیست.")
+
+    async def _send_document(self, cq, filename, text):
+        await self.bot.send_document(cq.message.chat.id, self.h.BufferedInputFile(text.encode("utf-8"), filename))
+
+    def _key_status(self):
+        return "ذخیره شده" if self.service.key_exists() else "ثبت نشده"
+
+    async def _today_lines(self, day):
+        fa = self.h.fa
+        # Review decisions can close a card while its original job still says "suggested".
+        day_start = datetime.fromisoformat(day)
+        start = day_start.replace(tzinfo=timezone(timedelta(hours=self.store.tz_offset)))
+        end = start + timedelta(days=1)
+        rows = await self.store.q(
+            "SELECT COALESCE((SELECT r.state FROM ai_reply_reviews r "
+            "WHERE r.peer_id=j.peer_id AND r.message_id=j.message_id AND r.account_id=j.account_id "
+            "AND r.scope LIKE 'ai%' AND r.state IN ('ready','sent','rejected','failed','uncertain','no_reply',"
+            "'obsolete','expired') ORDER BY r.id DESC LIMIT 1),j.state) AS state,COUNT(*) AS n "
+            "FROM ai_lead_jobs j WHERE julianday(j.created_at)>=julianday(?) AND julianday(j.created_at)<julianday(?) "
+            "GROUP BY 1", (start.isoformat(), end.isoformat()),
+        )
+        counts = {row["state"]: row["n"] for row in rows}
+        return [
+            "<b>لیدهای امروز</b>",
+            f"دریافت‌شده {fa(sum(counts.values()))} · پیشنهادی {fa(counts.get('suggested', 0) + counts.get('ready', 0))}",
+            f"NO_REPLY {fa(counts.get('no_reply', 0))} · ارسال تأییدشده {fa(counts.get('sent', 0))}",
+            f"ردشده {fa(counts.get('rejected', 0))} · خطا {fa(counts.get('failed', 0) + counts.get('uncertain', 0))}",
+        ]
+
+    async def _buyers_line(self):
+        fa = self.h.fa
+        rows = await self.store.admin_performance()
+        total = sum(row["buyers"] for row in rows)
+        buyers = next((row["buyers"] for row in rows if row["admin_id"] == 0), 0)
+        return f"خریداران هوش مصنوعی {fa(buyers)} · سهم از خریداران منتسب {fa(100 * buyers / total if total else 0, 1)}٪"
+
+    async def _usage(self, *, day=None):
+        if day is None:
+            since = datetime.fromtimestamp(self.service.now_fn(), timezone.utc) - timedelta(hours=24)
+            where, value = "julianday(created_at)>=julianday(?)", since.isoformat()
+        else:
+            where, value = "day=?", day
+        row, = await self.store.q(
+            "SELECT COUNT(*) AS requests, COALESCE(SUM(prompt_tokens),0) AS input, "
+            "COALESCE(SUM(completion_tokens),0) AS output, COALESCE(SUM(cache_read_tokens),0) AS reads, "
+            "COALESCE(SUM(cache_write_5m_tokens+cache_write_1h_tokens),0) AS writes, "
+            f"COALESCE(SUM(cost_usd),0.0) AS cost FROM ai_usage WHERE {where}", (value,),
+        )
+        estimate = ai.cost_usd(row["input"], row["output"], 0, 0, 0)
+        return row, estimate, _saving(row["cost"], estimate)
+
+    async def _cache_status(self, settings):
+        try:
+            _, version = await self.service.system_prompt()
+        except ai.AIError:
+            version = None
+        if not settings["cache_enabled"]:
+            return version, "خاموش", None
+        if version is None:
+            return version, "پرامپت در دسترس نیست", None
+        rows = await self.store.q(
+            "SELECT state,expires_at FROM ai_cache WHERE model=? AND prompt_version=? "
+            "ORDER BY last_used_at DESC LIMIT 1", (settings["model"], version),
+        )
+        if not rows:
+            return version, "هنوز ایجاد نشده", None
+        row = rows[0]
+        expiry = row["expires_at"]
+        if row["state"] != "active":
+            return version, "نامعتبر", expiry
+        left = expiry - self.service.now_fn()
+        if left <= 0:
+            return version, "منقضی", expiry
+        minutes = self.h.fa(max(1, int(left / 60)))
+        return version, f"فعال · {minutes} دقیقه مانده", expiry
+
+    async def v_home(self):
+        h = self.h
+        settings = await self.service.settings()
+        day = self.store.local_day()
+        _, savings_base, savings = await self._usage(day=day)
+        daily, monthly = await ai.spend(self.store, day, day[:7])
+        _, cache, _ = await self._cache_status(settings)
+        return self._view(
+            "🧠 مدیریت هوش مصنوعی",
+            [
+                f"مدل <code>{h._esc(settings['model'])}</code>",
+                f"وضعیت {_on(settings['enabled'])} · حالت {_MODES[settings['mode']]}",
+                f"کلید API {self._key_status()} · اتصال {self._connection}",
+                "", *await self._today_lines(day), "",
+                f"کش {cache} · صرفه‌جویی امروز {h.fa(savings, 1) + '٪' if savings_base else '—'}",
+                f"هزینهٔ امروز ${h.fa(daily, 6)} · ماه ${h.fa(monthly, 6)}",
+                await self._buyers_line(),
+            ],
+            [("حالت پاسخ‌دهی", "ai:mode"), ("روشن/خاموش", "ai:toggle")],
+            [("پرامپت", "ai:prompt"), ("کش و هزینه", "ai:cache")],
+            [("تاریخچه", "ai:history"), ("تنظیمات", "ai:settings")],
+            [("بروزرسانی", "ai:home"), ("بازگشت", "h:home")],
+        )
+
+    async def v_mode(self):
+        current = (await self.service.settings())["mode"]
+        return self._view(
+            "حالت پاسخ‌دهی", [f"حالت فعلی {_MODES[current]}"],
+            [(("✅ " if mode == current else "") + label, f"ai:mode:{mode}") for mode, label in _MODES.items()],
+            [("بازگشت", "ai:home")],
+        )
+
+    async def v_prompt(self):
+        fa = self.h.fa
+        try:
+            raw = await self.service.template()
+            rendered, version = await self.service.system_prompt()
+        except ai.AIError as error:
+            lines = [self.h._esc(str(error))]
+        else:
+            size = len(raw.encode("utf-8"))
+            tokens = (len(rendered.encode("utf-8")) + 3) // 4
+            lines = [f"نسخهٔ فعال <code>{version}</code>", f"اندازهٔ قالب {fa(size)} بایت",
+                     f"تخمین توکن پرامپت رندرشده {fa(tokens)}"]
+        return self._view(
+            "پرامپت", lines,
+            [("دانلود", "ai:prompt:download"), ("بارگذاری", "ai:input:ai_prompt")],
+            [("آزمایش", "ai:input:ai_sample"), ("نسخهٔ قبلی", "ai:prompt:previous")],
+            [("بازگشت", "ai:home")],
+        )
+
+    async def v_cache(self):
+        h = self.h
+        settings = await self.service.settings()
+        version, cache, expires = await self._cache_status(settings)
+        usage, estimate, savings = await self._usage()
+        expiry = "—"
+        if expires is not None:
+            local = timezone(timedelta(hours=self.store.tz_offset))
+            expiry = h.fa(datetime.fromtimestamp(expires, local).strftime("%Y-%m-%d %H:%M"))
+        return self._view(
+            "کش و هزینه",
+            [
+                f"مدل <code>{h._esc(settings['model'])}</code> · نسخهٔ پرامپت <code>{version or '—'}</code>",
+                f"کش {cache} · انقضا {expiry}", f"تمدید خودکار {_on(settings['cache_renew'])}",
+                "", "<b>۲۴ ساعت اخیر</b>",
+                f"درخواست‌ها {h.fa(usage['requests'])}",
+                f"توکن خوانده‌شده از کش {h.fa(usage['reads'])} · نوشته‌شده {h.fa(usage['writes'])}",
+                f"هزینهٔ واقعی ${h.fa(usage['cost'], 6)} · تخمین بدون کش ${h.fa(estimate, 6)}",
+                f"صرفه‌جویی {h.fa(savings, 1) + '٪' if estimate else '—'}",
+            ],
+            [(f"کش: {_on(settings['cache_enabled'])}", "ai:cache:toggle"),
+             (f"تمدید: {_on(settings['cache_renew'])}", "ai:cache:renew")],
+            [("بازگشت", "ai:home")],
+        )
+
+    async def v_history(self):
+        return self._view(
+            "تاریخچه", [*await self._today_lines(self.store.local_day()), "", await self._buyers_line()],
+            [("بررسی‌های اخیر", "ai:history:list:0"), ("NO_REPLY", "ai:history:no_reply:0")],
+            [("خروجی Markdown", "ai:history:export")],
+            [("بازگشت", "ai:home")],
+        )
+
+    def _review_filter(self, no_reply=False):
+        since = datetime.fromtimestamp(self.service.now_fn(), timezone.utc) - timedelta(days=_RECENT_DAYS)
+        where = "scope LIKE 'ai%' AND julianday(COALESCE(reviewed_at,created_at))>=julianday(?)"
+        if no_reply:
+            where += " AND (state='no_reply' OR TRIM(draft)='NO_REPLY' COLLATE NOCASE)"
+        return where, (since.isoformat(),)
+
+    async def v_reviews(self, kind, page):
+        h = self.h
+        no_reply = kind == "no_reply"
+        where, params = self._review_filter(no_reply)
+        total, = await self.store.q(f"SELECT COUNT(*) FROM ai_reply_reviews WHERE {where}", params)
+        pages = max(1, (total[0] + _PAGE_SIZE - 1) // _PAGE_SIZE)
+        page = min(page, pages - 1)
+        rows = await self.store.q(
+            "SELECT id,state,incoming,draft,COALESCE(reviewed_at,created_at) AS time "
+            f"FROM ai_reply_reviews WHERE {where} ORDER BY time DESC,id DESC LIMIT ? OFFSET ?",
+            (*params, _PAGE_SIZE, page * _PAGE_SIZE),
+        )
+        lines = [f"{h.fa(_RECENT_DAYS)} روز اخیر · صفحهٔ {h.fa(page + 1)} از {h.fa(pages)}"]
+        if not rows:
+            lines.append("موردی ثبت نشده.")
+        for row in rows:
+            state = _OUTCOMES.get(row["state"], "نامشخص")
+            lines += ["", f"<b>#{h.fa(row['id'])} · {state}</b> · {h._esc(row['time'][:16].replace('T', ' '))}",
+                      f"پیام: {h._esc((row['incoming'] or '')[:180])}"]
+            if row["draft"] and not no_reply:
+                lines.append(f"پیش‌نویس: {h._esc(row['draft'][:180])}")
+        route = f"ai:history:{kind}"
+        pager = []
+        if page > 0:
+            pager.append(("« قبلی", f"{route}:{page - 1}"))
+        if page + 1 < pages:
+            pager.append(("بعدی »", f"{route}:{page + 1}"))
+        return self._view("NO_REPLY" if no_reply else "بررسی‌های اخیر", lines, pager, [("بازگشت", "ai:history")])
+
+    async def _history_md(self):
+        where, params = self._review_filter()
+        rows = await self.store.q(
+            "SELECT id,incoming,draft,state,feedback,sent_body,created_at,reviewed_at "
+            f"FROM ai_reply_reviews WHERE {where} ORDER BY COALESCE(reviewed_at,created_at) DESC,id DESC", params,
+        )
+        lines = [f"# تاریخچهٔ هوش مصنوعی · {_RECENT_DAYS} روز اخیر", ""]
+        for row in rows:
+            decision = " / ".join(value for value in (row["state"], row["feedback"]) if value)
+            lines += [f"## #{row['id']}", "", f"- زمان دریافت: {row['created_at']}",
+                      f"- زمان تصمیم: {row['reviewed_at'] or '—'}", f"- تصمیم: {decision}", ""]
+            for label, field in (("پیام ورودی", "incoming"), ("پیش‌نویس", "draft"), ("متن ارسال‌شده", "sent_body")):
+                lines += [f"### {label}", "", *("    " + line for line in (row[field] or "—").splitlines()), ""]
+        return "\n".join(lines)
+
+    async def v_settings(self):
+        h = self.h
+        settings = await self.service.settings()
+        monthly, daily = settings["monthly_cap"], settings["daily_cap"]
+        return self._view(
+            "تنظیمات هوش مصنوعی",
+            [
+                f"مدل <code>{h._esc(settings['model'])}</code>", f"کلید API {self._key_status()}",
+                f"سقف ماهانه ${h.fa(monthly, 2) if monthly else '—'} · روزانه ${h.fa(daily, 2) if daily else '—'}",
+                f"تفکر {_on(settings['thinking'])} · اتصال {self._connection}",
+            ],
+            [("کلید API", "ai:input:ai_key"), ("مدل", "ai:input:ai_model")],
+            [("سقف ماهانه", "ai:input:ai_monthly_cap"), ("سقف روزانه", "ai:input:ai_daily_cap")],
+            [("تفکر روشن/خاموش", "ai:settings:thinking"), ("تست اتصال", "ai:settings:test")],
+            [("بازگشت", "ai:home")],
+        )
+
+    async def input_view(self, mode):
+        return await (self.v_prompt() if mode in ("ai_prompt", "ai_sample") else self.v_settings())
+
+    async def _test(self, sample=None):
+        if sample is not None and ai.looks_like_injection(sample):
+            return "نمونه پذیرفته نشد."
+        try:
+            if sample is None:
+                reply = await self.service.test_connection(force=True)
+            else:
+                reply = await self.service.test_connection(sample, force=True)
+        except ai.AIError as error:
+            self._connection = "ناموفق"
+            return f"❌ {self.h._esc(str(error))}"
+        self._connection = "موفق"
+        return f"پاسخ آزمایشی\n<blockquote>{self.h._esc(reply)}</blockquote>"
+
+    async def _prompt_text(self, message):
+        if message.image is None:
+            return message.text or ""
+        filename, size = message.image
+        if not filename.lower().endswith(".txt") or not 0 < size <= MAX_TEMPLATE_BYTES:
+            raise ai.AIError("فایل باید .txt و حداکثر ۲۰۰ کیلوبایت باشد.")
+        try:
+            with TemporaryDirectory() as folder:
+                path = Path(folder) / "prompt.txt"
+                await self.bot.download(message, destination=path)
+                with path.open("rb") as file:
+                    raw = file.read(MAX_TEMPLATE_BYTES + 1)
+                if len(raw) > MAX_TEMPLATE_BYTES:
+                    raise ai.AIError("فایل باید حداکثر ۲۰۰ کیلوبایت باشد.")
+                return raw.decode("utf-8")
+        except ai.AIError:
+            raise
+        except Exception:
+            raise ai.AIError("خواندن فایل UTF-8 ممکن نشد.") from None
+
+    async def take_input(self, message, mode):
+        h = self.h
+        if not self.control._admin_pm(message.chat, message.from_user) or mode not in PROMPTS:
+            return h.View("به این بخش دسترسی نداری."), True
+        text = message.text or ""
+        try:
+            if mode == "ai_key":
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+                ai.write_key(self.service.key_path, text)
+                self._connection = "آزمایش نشده"
+            elif mode == "ai_prompt":
+                await self.service.set_template(await self._prompt_text(message))
+                self._connection = "آزمایش نشده"
+            elif mode == "ai_sample":
+                if not text.strip():
+                    raise ai.AIError("یک پیام متنی بفرست.")
+                result = await self._test(text)
+                view = await self.v_prompt()
+                view.text += "\n\n" + result
+                return view, True
+            else:
+                if mode.endswith("_cap"):
+                    text = text.replace("٫", ".")
+                await self.service.set_setting(mode[3:], text)
+                if mode == "ai_model":
+                    self._connection = "آزمایش نشده"
+        except ai.AIError as error:
+            return h.View(f"❌ {h._esc(str(error))}"), False
+        view = await self.input_view(mode)
+        view.text += "\n\n✅ ذخیره شد."
+        return view, True
+
+
+class AIAppDoor(herald_app.AppDoor):
+    """Adapt AI callbacks and file transfers to the Jarvis panel protocol."""
+
+    async def press(self, data, message_id):
+        if data.startswith("ai:"):
+            data = "h:" + data
+        bot = self.control.bot
+        bot.app_document = None
+        try:
+            response = await super().press(data, message_id)
+            if document := bot.app_document:
+                response["document"] = {
+                    "filename": document.filename,
+                    "data": base64.b64encode(document.data).decode("ascii"),
+                }
+            return response
+        finally:
+            bot.app_document = None
+
+    async def input(self, request):
+        if self._prompt() != "ai_prompt" or not request.get("file"):
+            return await super().input(request)
+        name, encoded = request.get("filename", "prompt.txt"), request["file"]
+        if not isinstance(name, str) or not isinstance(encoded, str):
+            raise herald_app.BadRequest("bad file")
+        if len(encoded) > 4 * ((MAX_TEMPLATE_BYTES + 2) // 3):
+            raise herald_app.BadRequest("bad file size")
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            raise herald_app.BadRequest("bad file") from None
+        self.screen.begin()
+        message = self.types.Message(
+            self.control.bot, 0, self.types.TgChat(herald_app.CHAT_ID), self.owner,
+            raw=raw, image=(name, len(raw)),
+        )
+        await self.control.feed_message(message)
+        return self.state()
+
+    def state(self):
+        response = super().state()
+        prompt = response["input"]
+        if prompt and prompt["mode"] in PROMPTS:
+            mode = prompt["mode"]
+            prompt.update(secret=mode == "ai_key", single_line=mode in UNPUBLISHED_INPUTS, file=mode == "ai_prompt")
+        return response

@@ -191,21 +191,26 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_settings_defaults_invalid_stored_values_and_valid_updates(self):
         expected = {"enabled": False, "mode": "suggest", "model": ai.DEFAULT_MODEL,
-                    "thinking": False, "monthly_cap": 5.0, "daily_cap": 0.5}
+                    "thinking": False, "monthly_cap": 5.0, "daily_cap": 0.5,
+                    "cache_enabled": True, "cache_renew": True}
         self.assertEqual(await self.service.settings(), expected)
         for key, value in (("ai_new_enabled", "yes"), ("ai_send_mode", "live"), ("ai_model", " "),
-                           ("ai_thinking", "3"), ("ai_monthly_cap", "nan"), ("ai_daily_cap", "-1")):
+                           ("ai_thinking", "3"), ("ai_monthly_cap", "nan"), ("ai_daily_cap", "-1"),
+                           ("ai_cache_enabled", "no"), ("ai_cache_renew", "2")):
             await self.store.set(key, value)
         self.assertEqual(await self.service.settings(), expected)
 
         for key, value in (("ai_new_enabled", "1"), ("mode", "auto"), ("model", " custom-model "),
-                           ("thinking", True), ("ai_monthly_cap", 0), ("daily_cap", "1.25")):
+                           ("thinking", True), ("ai_monthly_cap", 0), ("daily_cap", "1.25"),
+                           ("cache_enabled", False), ("ai_cache_renew", 0)):
             await self.service.set_setting(key, value)
         current = await self.service.settings()
         self.assertEqual(current, {"enabled": True, "mode": "auto", "model": "custom-model",
-                                   "thinking": True, "monthly_cap": 0.0, "daily_cap": 1.25})
+                                   "thinking": True, "monthly_cap": 0.0, "daily_cap": 1.25,
+                                   "cache_enabled": False, "cache_renew": False})
         for key, value in (("enabled", "off"), ("mode", "live"), ("model", "x" * 121), ("model", ""),
-                           ("thinking", []), ("daily_cap", float("inf")), ("monthly_cap", -1), ("unknown", 0)):
+                           ("thinking", []), ("daily_cap", float("inf")), ("monthly_cap", -1),
+                           ("cache_enabled", "off"), ("cache_renew", 2), ("unknown", 0)):
             with self.subTest(key=key, value=value), self.assertRaises(ai.AIError):
                 await self.service.set_setting(key, value)
         self.assertEqual(await self.service.settings(), current)

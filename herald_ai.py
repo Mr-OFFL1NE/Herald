@@ -120,21 +120,22 @@ def parse_usage(usage, used_ttl="1h") -> dict:
 
 
 def build_payload(model, system_text, user_data, *, thinking=False, max_output_tokens=300,
-                  prompt_version="", ttl="1h") -> dict:
+                  prompt_version="", ttl="1h", cache=True) -> dict:
+    system_block = {"type": "text", "text": system_text}
     payload = {
         "model": model,
         "messages": [
-            {"role": "system", "content": [
-                {"type": "text", "text": system_text, "cache_control": {"type": "ephemeral", "ttl": ttl}},
-            ]},
+            {"role": "system", "content": [system_block]},
             {"role": "user", "content": user_data if isinstance(user_data, str) else json.dumps(
                 user_data, ensure_ascii=False)},
         ],
         "max_completion_tokens": max_output_tokens,
         "stream": False,
-        "prompt_cache_key": hashlib.sha256(f"venice|{model}|{prompt_version}".encode()).hexdigest()[:32],
         "venice_parameters": {"include_venice_system_prompt": False, "disable_thinking": not thinking},
     }
+    if cache:
+        system_block["cache_control"] = {"type": "ephemeral", "ttl": ttl}
+        payload["prompt_cache_key"] = hashlib.sha256(f"venice|{model}|{prompt_version}".encode()).hexdigest()[:32]
     if not thinking:
         payload["reasoning"] = {"enabled": False}
     return payload
@@ -301,6 +302,8 @@ async def ensure_schema(store):
         """CREATE TABLE IF NOT EXISTS ai_prompts (
             version TEXT PRIMARY KEY, body TEXT NOT NULL, sha256 TEXT NOT NULL,
             active INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS ai_prompt_templates (
+            version TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL)""",
         """CREATE TABLE IF NOT EXISTS ai_cache (
             key TEXT PRIMARY KEY, prompt_version TEXT NOT NULL, model TEXT NOT NULL,
             last_used_at REAL NOT NULL, expires_at REAL NOT NULL, state TEXT NOT NULL)""",
@@ -356,7 +359,7 @@ async def budget_allows(store, daily_cap, monthly_cap, day, month) -> bool:
     )
 
 
-async def save_prompt(store, body) -> str:
+async def save_prompt(store, body, *, template=None, previous_template=None) -> str:
     digest = hashlib.sha256(body.encode()).hexdigest()
     version = digest[:12]
     with store._lock, store._conn:
@@ -369,6 +372,22 @@ async def save_prompt(store, body) -> str:
             raise AIError("شناسهٔ نسخهٔ پرامپت تکراری است.")
         store._conn.execute("UPDATE ai_prompts SET active=0 WHERE active=1 AND version<>?", (version,))
         store._conn.execute("UPDATE ai_cache SET state='stale' WHERE prompt_version<>?", (version,))
+        if template is not None:
+            latest = store._conn.execute(
+                "SELECT body FROM ai_prompt_templates ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            snapshots = []
+            if previous_template is not None and (latest is None or latest["body"] != previous_template[1]):
+                snapshots.append(previous_template)
+            snapshots.append((version, template))
+            store._conn.executemany(
+                "INSERT INTO ai_prompt_templates(version,body,created_at) VALUES(?,?,?)",
+                [(revision, raw, _utcnow()) for revision, raw in snapshots],
+            )
+            store._conn.execute(
+                "INSERT INTO settings(key,value) VALUES('ai_prompt_template',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (template,),
+            )
     return version
 
 
