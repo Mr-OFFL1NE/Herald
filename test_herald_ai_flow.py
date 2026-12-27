@@ -40,7 +40,14 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
             validate_draft=lambda body: None,
         )
         self.mgr = herald.Accounts(self.store, self.cfg, self.settings)
-        self.control = herald.Control(self.bot, self.store, self.cfg, self.mgr, ai_service=self.ai)
+        self.local_ai = SimpleNamespace(
+            settings=AsyncMock(return_value={"mode": "suggest"}),
+            generate=AsyncMock(return_value=self.result("پاسخ لوکال")),
+            renew_due=AsyncMock(),
+            validate_draft=lambda body: None,
+        )
+        self.control = herald.Control(self.bot, self.store, self.cfg, self.mgr,
+                                      ai_service=self.ai, ai_local_service=self.local_ai)
         self.control.lead_ai.suggest = AsyncMock(return_value=("old", self.draft))
         account = await self.store.add_account("test", enabled=1)
         await self.store.upsert_group(self.group, "Test group", None, 10, account)
@@ -151,6 +158,24 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.control._make_ai_draft(cq, {})
         self.control.lead_ai.suggest.assert_not_awaited()
         self.assertTrue(cq.answer.await_args.kwargs["show_alert"])
+
+    async def test_local_model_uses_same_new_prompt_flow_when_new_engine_is_off(self):
+        await self.store.set("ai_local_new", "1")
+        await self.store.set("ai_new_enabled", "0")
+        await self.settings.set("lead_ai", 1)
+        await self.settings.set("lead_ai_auto", 1)
+        await self.control.refresh_ai_flags()
+        self.assertTrue(self.control._ai_local_on)
+        row = await self.queue()
+        waited = await self.run_review_iteration()
+        self.assertTrue(waited)
+        self.local_ai.generate.assert_awaited_once()
+        self.ai.generate.assert_not_awaited()
+        review = await self.review(row["id"])
+        self.assertEqual((review["state"], review["draft"], review["model"]), ("ready", "پاسخ لوکال", "test-model"))
+        await self.store.set("ai_local_new", "0")
+        await self.control.refresh_ai_flags()
+        self.assertFalse(self.control._ai_local_on)
 
     async def test_disabled_engine_keeps_legacy_queue(self):
         await self.control.refresh_ai_flags()
