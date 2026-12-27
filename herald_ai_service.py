@@ -441,7 +441,7 @@ class Service:
             payload = ai.build_payload(
                 model, rendered, user_data, thinking=settings["thinking"], prompt_version=version,
                 cache=settings["cache_enabled"],
-                max_output_tokens=self.max_output_tokens or 300,
+                max_output_tokens=self.max_output_tokens or (4096 if settings["thinking"] else 300),
             )
             api_key = await self.key()
             response, usage, cost, elapsed, request_id = await self._request(
