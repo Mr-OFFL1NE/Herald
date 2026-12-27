@@ -222,8 +222,10 @@ class GenerateResult:
 
 
 class Service:
-    def __init__(self, store, *, key_path, base_url=ai.BASE_URL, timeout=90, now_fn=None,
-                 client_factory=None, catalog_path=None, prompt_path=None):
+    def __init__(self, store, *, key_path=None, base_url=ai.BASE_URL, timeout=90, now_fn=None,
+                 client_factory=None, catalog_path=None, prompt_path=None, fixed_key=None,
+                 model_override=None, pricing=None, max_output_tokens=None, force_enabled=False,
+                 ignore_budget=False, use_cache=True, thinking_override=None):
         self.store = store
         self.key_path = key_path
         self.base_url = base_url
@@ -232,6 +234,14 @@ class Service:
         self.client_factory = client_factory
         self.catalog_path = catalog_path
         self.prompt_path = _PROMPT_PATH if prompt_path is None else Path(prompt_path)
+        self.fixed_key = fixed_key
+        self.model_override = model_override
+        self.pricing = pricing
+        self.max_output_tokens = max_output_tokens
+        self.force_enabled = force_enabled
+        self.ignore_budget = ignore_budget
+        self.use_cache = use_cache
+        self.thinking_override = thinking_override
         self._request_lock = asyncio.Lock()
 
     async def settings(self) -> dict:
@@ -243,6 +253,13 @@ class Service:
                 settings[name] = _parse_setting(key, value)
             except ai.AIError:
                 settings[name] = _parse_setting(key, default)
+        if self.model_override:
+            settings["model"] = self.model_override
+        if self.thinking_override is not None:
+            settings["thinking"] = bool(self.thinking_override)
+        if not self.use_cache:
+            settings["cache_enabled"] = False
+            settings["cache_renew"] = False
         return settings
 
     async def set_setting(self, name, value):
@@ -335,9 +352,17 @@ class Service:
         )
 
     async def key(self) -> str:
+        if self.fixed_key:
+            return self.fixed_key
+        if self.key_path is None:
+            raise ai.AIError("کلید API ثبت نشده است.")
         return ai.read_key(self.key_path)
 
     def key_exists(self) -> bool:
+        if self.fixed_key:
+            return True
+        if self.key_path is None:
+            return False
         try:
             ai.read_key(self.key_path)
         except ai.AIError:
@@ -377,7 +402,7 @@ class Service:
         usage = ai.parse_usage(response.get("usage"))
         cost = ai.cost_usd(
             usage["prompt_tokens"], usage["completion_tokens"], usage["cache_read_tokens"],
-            usage["cache_write_5m_tokens"], usage["cache_write_1h_tokens"],
+            usage["cache_write_5m_tokens"], usage["cache_write_1h_tokens"], pricing=self.pricing,
         )
         if "usage" in response or purpose == "cache_renew":
             await ai.record_usage(
@@ -396,10 +421,10 @@ class Service:
                        now=None, force=False, prompt_template=None) -> GenerateResult:
         async with self._request_lock:
             settings = await self.settings()
-            if not (settings["enabled"] or force):
+            if not (settings["enabled"] or force or self.force_enabled):
                 raise ai.AIError("هوش مصنوعی خاموش است.")
             epoch, day = self._request_date(now)
-            if not await self._budget_allows(settings, day):
+            if not self.ignore_budget and not await self._budget_allows(settings, day):
                 raise ai.AIError("سقف هزینهٔ هوش مصنوعی پر شده است.")
             model = settings["model"]
             if ai.looks_like_injection(message):
@@ -416,6 +441,7 @@ class Service:
             payload = ai.build_payload(
                 model, rendered, user_data, thinking=settings["thinking"], prompt_version=version,
                 cache=settings["cache_enabled"],
+                max_output_tokens=self.max_output_tokens or 300,
             )
             api_key = await self.key()
             response, usage, cost, elapsed, request_id = await self._request(

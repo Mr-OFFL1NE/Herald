@@ -8903,7 +8903,8 @@ def lead_ai_business_facts(business: Any) -> str:
 
 
 class Control:
-    def __init__(self, bot: Bot, store: Store, cfg: Config, mgr: Accounts, *, ai_service=None) -> None:
+    def __init__(self, bot: Bot, store: Store, cfg: Config, mgr: Accounts, *, ai_service=None,
+                 ai_local_service=None) -> None:
         self.bot = bot
         self.store = store
         self.cfg = cfg
@@ -8920,7 +8921,20 @@ class Control:
             base_url=os.getenv("HERALD_AI_BASE_URL") or herald_ai.BASE_URL,
             catalog_path=os.getenv("HERALD_VPN_CATALOG", "") or None,
         )
+        local_url = os.getenv("LEAD_AI_BASE_URL", "").strip()
+        local_model = os.getenv("LEAD_AI_MODEL", "").strip()
+        local_key = os.getenv("LEAD_AI_API_KEY", "").strip()
+        self._ai_local_ready = ai_local_service is not None or bool(local_url and local_model and local_key)
+        zero = {"input": 0.0, "output": 0.0, "cache_read": 0.0,
+                "cache_write_5m": 0.0, "cache_write_1h": 0.0}
+        self.ai_local = ai_local_service if ai_local_service is not None else herald_ai_service.Service(
+            store, key_path=None, base_url=local_url or herald_ai.BASE_URL, timeout=900,
+            catalog_path=os.getenv("HERALD_VPN_CATALOG", "") or None, fixed_key=local_key or None,
+            model_override=local_model or None, pricing=zero, max_output_tokens=512,
+            force_enabled=True, ignore_budget=True, use_cache=False, thinking_override=True,
+        )
         self._ai_new_on = False
+        self._ai_local_on = False
         self._ai_regenerating: set[int] = set()
         catalog = os.getenv("HERALD_VPN_CATALOG", "").strip()
         self.vpn_desk = herald_sales.SalesDesk(catalog) if catalog else None
@@ -10034,7 +10048,7 @@ class Control:
                 or is_seller_offer(normalize_lead_text(lead["body"] or "")))
 
     async def _ai_reply_unavailable(self, lead: Any, *, new_engine: bool = False) -> str:
-        if not (self._ai_new_on if new_engine else self.st.get("lead_ai")):
+        if not (self.ai_flow_enabled() if new_engine else self.st.get("lead_ai")):
             return "پیشنهاد هوش مصنوعی خاموش است."
         if lead["feedback"] == "irrelevant" or self._lead_is_seller(lead) or not (lead["body"] or "").strip():
             return "این سرنخ برای پیشنهاد پاسخ آماده نیست."
@@ -10048,12 +10062,22 @@ class Control:
         self._ai_settings_revision += 1
         self._ai_drafts.clear()
 
+    def ai_flow_enabled(self) -> bool:
+        return bool(self._ai_new_on or self._ai_local_on)
+
+    def ai_engine(self):
+        return self.ai_local if self._ai_local_on and not self._ai_new_on else self.ai2
+
     def ai_review_enabled(self) -> bool:
         return bool(self.cfg.control_chat_id and (
-            self._ai_new_on or (self.st.get("lead_ai") and self.st.get("lead_ai_auto"))))
+            self.ai_flow_enabled() or (self.st.get("lead_ai") and self.st.get("lead_ai_auto"))))
 
     async def refresh_ai_flags(self) -> None:
         self._ai_new_on = await self.store.get("ai_new_enabled", "0") == "1"
+        self._ai_local_on = bool(
+            not self._ai_new_on and self._ai_local_ready
+            and await self.store.get("ai_local_new", "0") == "1"
+            and self.st.get("lead_ai") and self.st.get("lead_ai_auto"))
 
     async def set_new_ai_enabled(self, enabled: bool) -> None:
         """New engine and legacy local model never run together; remember legacy values to restore."""
@@ -10072,7 +10096,7 @@ class Control:
                 if value in ("0", "1"):
                     await self.st.set(key, int(value))
         await self.ai2.set_setting("enabled", enabled)
-        self._ai_new_on = enabled
+        await self.refresh_ai_flags()
 
     async def ai_cache_loop(self) -> None:
         while True:
@@ -10287,7 +10311,7 @@ class Control:
                 "category": None, "business_id": None}
 
     async def make_queued_ai_review(self, row: Any) -> None:
-        if self._ai_new_on:
+        if self.ai_flow_enabled():
             if row["kind"] == "lead":
                 await self.make_new_ai_review(row)
             return
@@ -10414,7 +10438,7 @@ class Control:
                 "UPDATE ai_lead_jobs SET attempts=attempts+1,updated_at=? WHERE peer_id=? AND message_id=?",
                 (utcnow(), row["peer_id"], row["message_id"]),
             )
-            result = await self.ai2.generate(
+            result = await self.ai_engine().generate(
                 lead_type=lead_type, prompt_template=prompt_template,
                 message_type="reply" if prior else "initial", message=row["incoming"],
                 conversation=conversation, recent_responses=recent,
@@ -10484,7 +10508,7 @@ class Control:
             raise herald_ai.AIError("لید دیگر موجود نیست.")
         if sender <= 0 or sender != lead["sender_id"] or sender in self.mgr.own_ids:
             raise herald_ai.AIError("فرستنده برای پاسخ هوش مصنوعی واجد شرایط نیست.")
-        if not self._ai_new_on or await self.store.get("ai_new_enabled", "0") != "1":
+        if not self.ai_flow_enabled():
             raise herald_ai.AIError("هوش مصنوعی خاموش است.")
         if error := await self._ai_reply_unavailable(lead, new_engine=True):
             raise herald_ai.AIError(error)
@@ -10524,7 +10548,7 @@ class Control:
                 return
             if len(prior) >= herald_sales.MAX_TURNS or any(turn["conversation_closed"] for turn in prior):
                 raise herald_ai.AIError("این گفت‌وگو بسته است.")
-            auto = (await self.ai2.settings())["mode"] == "auto"
+            auto = (await self.ai_engine().settings())["mode"] == "auto"
             poster, peer = None, None
             if auto:
                 poster = self.mgr.poster(row["account_id"])
@@ -10551,7 +10575,7 @@ class Control:
             body = saved["draft"]
             if not self.ai_review_row_sendable(saved, body):
                 raise herald_ai.AIError("متن پیشنهادی قابل ارسال نیست.")
-            self.ai2.validate_draft(body)
+            self.ai_engine().validate_draft(body)
             lead = await self.check_new_ai_lead(saved, verify=True)
             _, prior = await self.store.ai_conversation(saved)
             if (len(prior) >= herald_sales.MAX_TURNS
@@ -10604,7 +10628,7 @@ class Control:
 
     def ai_review_buttons(self, row: Any, *, sendable: bool, limited: bool = False) -> list:
         review_id = row["id"]
-        if self._ai_new_on and not limited and row["scope"].startswith("ai:"):
+        if self.ai_flow_enabled() and not limited and row["scope"].startswith("ai:"):
             actions = [_b("❌ رد", f"ar:reject:{review_id}")]
             if sendable:
                 actions.insert(0, _b("✅ ارسال", f"ar:send:{review_id}"))
@@ -10675,7 +10699,7 @@ class Control:
             new_engine = False
             try:
                 await self.refresh_ai_flags()
-                new_engine = self._ai_new_on
+                new_engine = self.ai_flow_enabled()
                 if self.ai_review_enabled() and (new_engine or not self.lead_ai._lock.locked()):
                     intake = "kind='lead'" if new_engine else "scope NOT LIKE 'ai:%' AND scope<>'ai'"
                     queued = await self.store.q(
@@ -10799,7 +10823,7 @@ class Control:
 
     async def regenerate_ai_review(self, cq: CallbackQuery, row: Any) -> None:
         review_id = row["id"]
-        if (not self._ai_new_on or not row["scope"].startswith("ai:")
+        if (not self.ai_flow_enabled() or not row["scope"].startswith("ai:")
                 or row["state"] not in ("ready", "queued") or row["manual_body"]
                 or review_id in self._ai_regenerating):
             await cq.answer("این پیش‌نویس قابل تولید مجدد نیست.", show_alert=True)
@@ -10929,7 +10953,7 @@ class Control:
         new_review = row["scope"].startswith("ai:")
         reseller = self.new_ai_private_only(row)
         if (not sent_body or sent_body.strip().casefold() == herald_ai.NO_REPLY.casefold()
-                or (new_review and not self._ai_new_on)):
+                or (new_review and not self.ai_flow_enabled())):
             await cq.answer("این پیش‌نویس الان قابل ارسال نیست.", show_alert=True)
             return None
         if not new_review and not own and (LeadAI.has_model_commentary(sent_body or "") or (
@@ -10963,7 +10987,7 @@ class Control:
                 return None
         if new_review and not own:
             try:
-                self.ai2.validate_draft(sent_body or "")
+                self.ai_engine().validate_draft(sent_body or "")
             except herald_ai.AIError as error:
                 await cq.answer(str(error), show_alert=True)
                 return None
@@ -11129,7 +11153,7 @@ class Control:
 
     async def _make_ai_draft(self, cq: CallbackQuery, lead: Any, ad_id: int | None = None,
                              business_id: int | None = None) -> None:
-        if self._ai_new_on:
+        if self.ai_flow_enabled():
             await cq.answer("هوش مصنوعی جدید فعال است و پیشنهاد از مسیر خودکار/کمپین ساخته می‌شود.", show_alert=True)
             return
         if error := await self._ai_reply_unavailable(lead):
@@ -14139,9 +14163,9 @@ class Panel:
 
     async def r_lead_ai_test(self, cq, args) -> View:
         await self._answer(cq, "در حال تست API…")
-        if self.c._ai_new_on:
+        if self.c.ai_flow_enabled():
             try:
-                reply = await self.c.ai2.test_connection(force=True)
+                reply = await self.c.ai_engine().test_connection(force=True)
                 result = f"✅ مدل جدید پاسخ داد.\n<blockquote>{_esc(reply)}</blockquote>"
             except herald_ai.AIError as e:
                 result = f"❌ {_esc(str(e))}"

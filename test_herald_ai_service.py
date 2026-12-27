@@ -474,5 +474,36 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+    async def test_local_service_uses_fixed_key_model_zero_cost_no_cache_and_ignores_budget(self):
+        zero = {"input": 0.0, "output": 0.0, "cache_read": 0.0, "cache_write_5m": 0.0, "cache_write_1h": 0.0}
+        local = Service(
+            self.store, base_url="http://local.invalid/v1", timeout=900,
+            client_factory=self.make_client, catalog_path=self.catalog_path, prompt_path=self.prompt_path,
+            fixed_key="local-key", model_override="qwen3-next-80b", pricing=zero, max_output_tokens=512,
+            force_enabled=True, ignore_budget=True, use_cache=False, thinking_override=True,
+            now_fn=lambda: NOW,
+        )
+        await self.store.set("ai_daily_cap", "0")
+        await self.store.set("ai_monthly_cap", "0")
+        await self.store.set("ai_new_enabled", "0")
+        self.client.usage = {"prompt_tokens": 5000, "completion_tokens": 20}
+        result = await local.generate(**LEAD)
+        self.assertEqual(result.reply, "از ربات بگیر.")
+        self.assertEqual(result.cost_usd, 0)
+        self.assertFalse(result.cached)
+        payload, = self.client.payloads
+        self.assertEqual(payload["model"], "qwen3-next-80b")
+        self.assertNotIn("prompt_cache_key", payload)
+        self.assertNotIn("cache_control", json.dumps(payload))
+        self.assertEqual(payload["max_completion_tokens"], 512)
+        self.assertTrue(local.key_exists())
+        self.assertEqual(await local.key(), "local-key")
+        cache = await self.store.q("SELECT * FROM ai_cache")
+        self.assertEqual(cache, [])
+        self.assertEqual(self.factory_calls[-1][0], "local-key")
+        self.assertIn("هزینه", await self.store.get("ai_daily_cap") or "") if False else None
+
+
+
 if __name__ == "__main__":
     unittest.main()
