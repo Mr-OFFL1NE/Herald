@@ -10055,6 +10055,25 @@ class Control:
     async def refresh_ai_flags(self) -> None:
         self._ai_new_on = await self.store.get("ai_new_enabled", "0") == "1"
 
+    async def set_new_ai_enabled(self, enabled: bool) -> None:
+        """New engine and legacy local model never run together; remember legacy values to restore."""
+        if enabled:
+            if self.st.get("lead_ai") or self.st.get("lead_ai_auto"):
+                await self.store.set("ai_legacy_lead_ai", str(self.st.get("lead_ai")))
+                await self.store.set("ai_legacy_lead_ai_auto", str(self.st.get("lead_ai_auto")))
+                if self.st.get("lead_ai"):
+                    await self.st.set("lead_ai", 0)
+                if self.st.get("lead_ai_auto"):
+                    await self.st.set("lead_ai_auto", 0)
+                self.clear_ai_drafts()
+        else:
+            for stored, key in (("ai_legacy_lead_ai", "lead_ai"), ("ai_legacy_lead_ai_auto", "lead_ai_auto")):
+                value = await self.store.get(stored)
+                if value in ("0", "1"):
+                    await self.st.set(key, int(value))
+        await self.ai2.set_setting("enabled", enabled)
+        self._ai_new_on = enabled
+
     async def ai_cache_loop(self) -> None:
         while True:
             await asyncio.sleep(60)
@@ -11110,6 +11129,9 @@ class Control:
 
     async def _make_ai_draft(self, cq: CallbackQuery, lead: Any, ad_id: int | None = None,
                              business_id: int | None = None) -> None:
+        if self._ai_new_on:
+            await cq.answer("هوش مصنوعی جدید فعال است و پیشنهاد از مسیر خودکار/کمپین ساخته می‌شود.", show_alert=True)
+            return
         if error := await self._ai_reply_unavailable(lead):
             await cq.answer(error, show_alert=True)
             return
@@ -12915,7 +12937,6 @@ class Panel:
         kb = _kb(
             [_b(f"💬 پاسخ‌های آماده ({fa(len(templates))})", "h:tpls")],
             [_b(f"🤖 پیشنهاد هوش مصنوعی: {self.fmt('lead_ai')}", "h:setc:ai")],
-            [_b("📈 جذب کاربر", "h:conversion")],
             [switch("lead_proxy", "🔌", "پروکسی"), switch("lead_free", "🆓", "رایگان")],
             [_b(f"🤖 جواب خودکار به رایگان‌ها: {'روشن ✅' if self.st.get('free_reply') else 'خاموش'}", "h:setc:free")],
             [_b("🧪 تست رادار", "h:in:radar"), _b("⚙️ تنظیمات سرنخ", "h:setc:lead")],
@@ -13949,7 +13970,6 @@ class Panel:
             rows.insert(-1, [_b("🔗 آدرس API", "h:in:leadapi"), _b("🧠 نام مدل", "h:in:leadmodel")])
             rows.insert(-1, [_b("🏢 کسب‌وکارها", "h:aibiz:0"), _b("📋 قواعد مشترک", "h:in:leadfacts")])
             rows.insert(-1, [_b("🧪 تست API", "h:aitest"), _b("✍️ جواب‌های ذخیره‌شده", "h:aiex:0")])
-            rows.insert(-1, [_b("📈 جذب کاربر", "h:conversion")])
         if cat in ("lead", "free", "ai"):
             rows.append([_b("🔙 سرنخ‌ها", "h:leads"), _b(*HOME_BTN)])
         else:
@@ -13987,7 +14007,8 @@ class Panel:
             lines += [f"افراد معرفی‌شده · {fa(referred)}", f"ثبت‌نام تازه · <b>{fa(joined)}</b> · نرخ جذب {rate}",
                       outcome, f"آخرین همگام‌سازی · {ago(observed)}"]
         lines += ["", "ثبت‌نام تازه با شناسهٔ تلگرام، تا ۷ روز بعد از معرفی ثبت‌شده تطبیق داده می‌شه."]
-        return View("\n".join(lines), _kb([_b("🔄 به‌روزرسانی", "h:conversion")], [_b("🔙 سرنخ‌ها", "h:leads")]))
+        return View("\n".join(lines), _kb([_b("🔄 به‌روزرسانی", "h:conversion")],
+                                                     [_b("🔙 خریداران ریون", "h:buyers"), _b(*HOME_BTN)]))
 
     async def r_conversion(self, cq, args) -> View:
         return await self.v_conversion()
@@ -13996,7 +14017,7 @@ class Panel:
 
     async def v_buyers(self) -> View:
         """Raven's buyers next to what Herald knows about them. Only reads, on both sides."""
-        kb = _kb([_b("🔄 بروزرسانی", "h:buyers"), _b(*HOME_BTN)])
+        kb = _kb([_b("📈 جذب کاربر", "h:conversion"), _b("🔄 بروزرسانی", "h:buyers")], [_b(*HOME_BTN)])
         lines = ["📊 <b>خریداران ریون و منبع</b>", _SEP]
         try:
             payments = await asyncio.to_thread(herald_buyers.raven_payments)
@@ -14118,6 +14139,15 @@ class Panel:
 
     async def r_lead_ai_test(self, cq, args) -> View:
         await self._answer(cq, "در حال تست API…")
+        if self.c._ai_new_on:
+            try:
+                reply = await self.c.ai2.test_connection(force=True)
+                result = f"✅ مدل جدید پاسخ داد.\n<blockquote>{_esc(reply)}</blockquote>"
+            except herald_ai.AIError as e:
+                result = f"❌ {_esc(str(e))}"
+            view = await self.v_setcat("ai")
+            view.text += f"\n\n{result}"
+            return view
         try:
             if self.c.vpn_desk:
                 question = "سلام، قیمت اشتراک ۳۰ گیگ Raven چقدره؟"
@@ -15651,6 +15681,8 @@ async def _serve(cfg: Config, store: Store, st: Settings, mgr: Accounts) -> None
     bot.username = getattr(await bot_client.get_me(), "username", None)
     control = Control(bot, store, cfg, mgr)
     await control.refresh_ai_flags()
+    if control._ai_new_on:
+        await control.set_new_ai_enabled(True)
     bot_client.add_event_handler(control.on_tg_message, events.NewMessage(incoming=True))
     bot_client.add_event_handler(control.on_tg_callback, events.CallbackQuery())
 

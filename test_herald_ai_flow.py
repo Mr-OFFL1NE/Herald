@@ -144,6 +144,14 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(herald_ai.AIError, "واجد شرایط"):
             await self.control.check_new_ai_lead(await self.review(own["id"]))
 
+    async def test_legacy_manual_ai_button_never_calls_local_model_when_new_engine_on(self):
+        await self.enable()
+        self.control.lead_ai.suggest.reset_mock()
+        cq = SimpleNamespace(answer=AsyncMock(), message=SimpleNamespace(reply=AsyncMock()))
+        await self.control._make_ai_draft(cq, {})
+        self.control.lead_ai.suggest.assert_not_awaited()
+        self.assertTrue(cq.answer.await_args.kwargs["show_alert"])
+
     async def test_disabled_engine_keeps_legacy_queue(self):
         await self.control.refresh_ai_flags()
         self.assertFalse(self.control.ai_review_enabled())
