@@ -1,0 +1,352 @@
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from telethon.errors import UserPrivacyRestrictedError
+from telethon.tl import types
+
+import herald
+import herald_ai
+from herald_ai_service import GenerateResult
+
+
+class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
+    group = -1000000001234
+    buyer = 123
+    incoming = "قیمت کانفیگ چنده؟"
+    draft = "برای چند روز می‌خوای؟"
+
+    async def asyncSetUp(self):
+        env = patch.dict("os.environ", {"HERALD_VPN_CATALOG": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = herald.Store(":memory:")
+        self.addCleanup(self.store.close)
+        await herald_ai.ensure_schema(self.store)
+        self.cfg = herald.Config()
+        self.cfg.control_chat_id = 10
+        self.cfg.admin_ids = [10]
+        self.settings = herald.Settings(self.store, self.cfg)
+        await self.settings.load()
+        await self.settings.set("lead_ai", 0)
+        await self.settings.set("lead_ai_auto", 0)
+        self.bot = AsyncMock()
+        self.bot.send_message.return_value = SimpleNamespace(message_id=300)
+        self.ai = SimpleNamespace(
+            settings=AsyncMock(return_value={"mode": "suggest"}),
+            generate=AsyncMock(return_value=self.result(self.draft)),
+            renew_due=AsyncMock(),
+        )
+        self.mgr = herald.Accounts(self.store, self.cfg, self.settings)
+        self.control = herald.Control(self.bot, self.store, self.cfg, self.mgr, ai_service=self.ai)
+        self.control.lead_ai.suggest = AsyncMock(return_value=("old", self.draft))
+        account = await self.store.add_account("test", enabled=1)
+        await self.store.upsert_group(self.group, "Test group", None, 10, account)
+        self.store.vpn_ok.add(self.group)
+        self.client = AsyncMock()
+        self.private_peer = types.InputPeerUser(self.buyer, 321)
+        self.group_peer = types.InputPeerChannel(1234, 321)
+        self.client.get_input_entity.side_effect = lambda peer: self.group_peer if peer == self.group else self.private_peer
+        self.client.get_messages.return_value = SimpleNamespace(sender_id=self.buyer, message=self.incoming, out=False)
+        self.client.send_message.return_value = SimpleNamespace(id=500)
+        self.poster = herald.Poster(self.client, self.store, self.cfg, self.settings, account)
+        self.poster.online = True
+        self.poster.typing_sleep = AsyncMock()
+        self.mgr.posters[account] = self.poster
+
+    @staticmethod
+    def result(body, *, version="v1", model="test-model"):
+        return GenerateResult(body, body == herald_ai.NO_REPLY, model, version, {}, 0, False, 0, None)
+
+    async def enable(self, mode="suggest"):
+        await self.store.set("ai_new_enabled", "1")
+        self.ai.settings.return_value = {"mode": mode}
+        await self.control.refresh_ai_flags()
+
+    async def queue(self, *, report=True, message_id=1):
+        await self.store.queue_lead_v2(
+            group_id=self.group, msg_id=message_id, account_id=self.poster.account_id, sender_id=self.buyer,
+            sender_name="مشتری", sender_username=None, group_title="Test group",
+            msg_link=f"https://t.me/example/{message_id}", body=self.incoming, category="buy", score=10,
+        )
+        if report:
+            await self.store.update_lead(self.group, message_id, report_msg_id=200)
+            await self.store.mark_lead_reported(self.group, message_id, queue_ai=True)
+            row, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE message_id=?", (message_id,))
+            return row
+
+    async def cooperation(self):
+        link = "https://t.me/cooperation_test"
+        await self.store.add_channel_sources([link], kind="cooperation")
+        source, = await self.store.channel_sources(kind="cooperation")
+        await self.store.activate_channel_source(source, self.group, "Cooperation", self.poster.account_id)
+        source = await self.store.active_channel_source(self.group, self.poster.account_id, kind="cooperation")
+        await self.store.record_cooperation_lead(source, 1, self.buyer, "مشتری", None, self.incoming, f"{link}/1", None)
+        row, = await self.store.q("SELECT * FROM ai_reply_reviews")
+        return row
+
+    async def review(self, review_id):
+        row, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (review_id,))
+        return row
+
+    async def job(self):
+        row, = await self.store.q("SELECT * FROM ai_lead_jobs")
+        return row
+
+    async def run_review_iteration(self):
+        waited_to_read = False
+
+        async def sleep(delay):
+            nonlocal waited_to_read
+            if delay == 2:
+                raise asyncio.CancelledError
+            if waited_to_read:
+                await asyncio.Event().wait()
+            waited_to_read = True
+
+        with patch("herald.random.uniform", return_value=3), patch("herald.asyncio.sleep", side_effect=sleep) as waits:
+            with self.assertRaises(asyncio.CancelledError):
+                await self.control.ai_review_loop()
+        return waits
+
+    def callback(self, row, action):
+        return SimpleNamespace(
+            data=f"ar:{action}:{row['id']}", from_user=herald.TgUser(10, "Owner"), answer=AsyncMock(),
+            message=SimpleNamespace(chat=herald.TgChat(10, "private"), message_id=row["admin_msg_id"]),
+        )
+
+    async def assert_ai_attribution(self, draft):
+        row, = await self.store.q("SELECT * FROM admin_answers")
+        self.assertEqual((row["admin_id"], row["admin_name"], row["own"], row["learning"], row["ok"]),
+                         (0, "🤖 هوش مصنوعی", 0, "none", 1))
+        self.assertEqual((row["draft"], row["body"], row["sender_id"]), (draft, draft, self.buyer))
+        self.assertEqual((await self.job())["state"], "sent")
+
+    async def test_disabled_engine_keeps_legacy_queue(self):
+        await self.control.refresh_ai_flags()
+        self.assertFalse(self.control.ai_review_enabled())
+        await self.settings.set("lead_ai", 1)
+        await self.settings.set("lead_ai_auto", 1)
+        row = await self.queue()
+        await self.control.make_queued_ai_review(row)
+        review = await self.review(row["id"])
+        self.assertEqual((review["state"], review["model"], review["scope"]), ("ready", "old", "general"))
+        self.control.lead_ai.suggest.assert_awaited_once()
+        self.ai.generate.assert_not_awaited()
+
+    async def test_retry_reports_queues_with_new_engine_only(self):
+        await self.enable()
+        await self.queue(report=False)
+        with patch("herald.asyncio.sleep", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.mgr.retry_pending_leads_loop()
+        row, = await self.store.q("SELECT * FROM ai_reply_reviews")
+        self.assertEqual(row["state"], "queued")
+
+    async def test_suggest_claims_one_lead_across_accounts_and_shows_card(self):
+        await self.enable()
+        row = await self.queue()
+        duplicate = await self.store.ex(
+            "INSERT INTO ai_reply_reviews(kind,account_id,peer_id,message_id,sender_id,incoming,created_at) "
+            "VALUES('lead',2,?,?,?,?,?)", (self.group, 1, self.buyer, self.incoming, herald.utcnow()),
+        )
+        await self.control.make_queued_ai_review(row)
+        await self.control.make_queued_ai_review(await self.review(duplicate.lastrowid))
+        review = await self.review(row["id"])
+        self.assertEqual((review["state"], review["draft"], review["scope"], review["conversation_id"]),
+                         ("ready", self.draft, "ai:v1", row["id"]))
+        self.assertEqual((await self.review(duplicate.lastrowid))["state"], "obsolete")
+        self.assertEqual((await self.job())["state"], "suggested")
+        self.ai.generate.assert_awaited_once_with(
+            lead_type="sale", message_type="initial", message=self.incoming, conversation=[], recent_responses=[],
+        )
+        self.control.lead_ai.suggest.assert_not_awaited()
+        self.bot.send_message.assert_awaited_once()
+        buttons = self.bot.send_message.call_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual([button.text for line in buttons for button in line],
+                         ["✅ ارسال", "❌ رد", "✏️ ویرایش و ارسال", "🔄 تولید مجدد", "🔗 مشاهده پیام اصلی"])
+        self.client.send_message.assert_not_awaited()
+
+    async def test_no_reply_sets_terminal_state_without_card(self):
+        await self.enable()
+        row = await self.queue()
+        self.ai.generate.return_value = self.result(herald_ai.NO_REPLY)
+        await self.control.make_queued_ai_review(row)
+        review = await self.review(row["id"])
+        self.assertEqual((review["state"], review["draft"], review["scope"], review["model"]),
+                         ("no_reply", herald_ai.NO_REPLY, "ai", "test-model"))
+        self.assertEqual((await self.job())["state"], "no_reply")
+        self.bot.send_message.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+
+    async def test_new_engine_keeps_dm_bridge_out_of_the_review_queue(self):
+        await self.enable("auto")
+        await self.settings.set("lead_ai", 1)
+        await self.settings.set("lead_ai_auto", 1)
+        event = SimpleNamespace(
+            get_sender=AsyncMock(return_value=types.User(self.buyer, first_name="Buyer")),
+            message=SimpleNamespace(id=1, message=self.incoming),
+        )
+        await self.control.on_dm(event, self.poster.account_id)
+        self.assertEqual(await self.store.q("SELECT * FROM ai_reply_reviews"), [])
+        self.bot.send_message.assert_awaited_once()
+        self.ai.generate.assert_not_awaited()
+
+    async def test_api_error_fails_once_in_both_modes(self):
+        for message_id, mode in enumerate(("suggest", "auto"), 1):
+            with self.subTest(mode=mode):
+                await self.enable(mode)
+                row = await self.queue(message_id=message_id)
+                self.ai.generate.side_effect = herald_ai.AIError("API failed")
+                self.bot.send_message.reset_mock()
+                await self.run_review_iteration()
+                await self.run_review_iteration()
+                self.assertEqual((await self.review(row["id"]))["state"], "failed")
+                job, = await self.store.q("SELECT * FROM ai_lead_jobs WHERE message_id=?", (message_id,))
+                self.assertEqual((job["state"], job["error"], job["attempts"]), ("failed", "API failed", 1))
+                self.bot.send_message.assert_awaited_once()
+                self.assertIn("API failed", self.bot.send_message.call_args.args[1])
+                self.client.send_message.assert_not_awaited()
+
+    async def test_auto_types_during_generation_and_sends_once(self):
+        await self.enable("auto")
+        row = await self.queue()
+        repeated_typing = asyncio.Event()
+
+        async def typing(request):
+            self.assertEqual(request.peer, self.group_peer)
+            if self.client.await_count == 2:
+                repeated_typing.set()
+
+        async def generate(**_):
+            self.assertEqual(self.client.await_count, 1)
+            await repeated_typing.wait()
+            return self.result(self.draft)
+
+        async def sleep(delay):
+            if repeated_typing.is_set() and delay == 3:
+                await asyncio.Event().wait()
+            if delay == 2:
+                raise asyncio.CancelledError
+
+        self.ai.generate.side_effect = generate
+        self.client.side_effect = typing
+        with patch("herald.random.uniform", return_value=3), patch("herald.asyncio.sleep", side_effect=sleep) as waits:
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(self.control.ai_review_loop(), timeout=1)
+        self.assertEqual(waits.await_args_list[0].args, (3,))
+        self.assertTrue(repeated_typing.is_set())
+        self.poster.typing_sleep.assert_awaited_once()
+        self.assertGreater(self.poster.typing_sleep.call_args.args[0], 0)
+        self.client.send_message.assert_awaited_once_with(
+            self.group, self.draft, reply_to=1, link_preview=False, parse_mode=None,
+        )
+        review = await self.review(row["id"])
+        self.assertEqual((review["state"], review["sent_body"], review["reviewer_id"], review["outgoing_msg_id"]),
+                         ("sent", self.draft, 0, 500))
+        await self.assert_ai_attribution(self.draft)
+        reply, = await self.store.lead_replies(self.group, 1)
+        self.assertEqual((reply["actor_id"], reply["ok"]), (0, 1))
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_auto_reseller_private_failure_never_falls_back(self):
+        await self.enable("auto")
+        row = await self.cooperation()
+        reply = "برای همکاری این کانال رو ببین https://t.me/RavensVPN"
+        self.ai.generate.return_value = self.result(reply)
+        self.client.send_message.side_effect = UserPrivacyRestrictedError(request=None)
+        await self.run_review_iteration()
+        self.client.send_message.assert_awaited_once_with(self.private_peer, reply, link_preview=False, parse_mode=None)
+        self.assertEqual(self.ai.generate.call_args.kwargs["lead_type"], "reseller")
+        self.assertEqual((await self.review(row["id"]))["state"], "failed")
+        self.assertEqual((await self.job())["state"], "failed")
+        self.assertEqual(await self.store.q("SELECT * FROM admin_answers"), [])
+        self.bot.send_message.assert_awaited_once()
+
+    async def test_suggest_approval_attributes_the_model_once(self):
+        await self.enable()
+        row = await self.queue()
+        await self.control.make_queued_ai_review(row)
+        row = await self.review(row["id"])
+        self.control.publish_admin_answer = AsyncMock()
+        await self.control.on_ai_review(self.callback(row, "send"))
+        await self.control.on_ai_review(self.callback(row, "send"))
+        self.client.send_message.assert_awaited_once()
+        await self.assert_ai_attribution(self.draft)
+        self.control.publish_admin_answer.assert_not_awaited()
+
+    async def test_regeneration_updates_card_without_sending(self):
+        await self.enable()
+        row = await self.queue()
+        await self.control.make_queued_ai_review(row)
+        row = await self.review(row["id"])
+        reply = "حجم مورد نیازت چقدره؟"
+        self.ai.generate.return_value = self.result(reply, version="v2", model="new-model")
+        await self.control.on_ai_review(self.callback(row, "regen"))
+        updated = await self.review(row["id"])
+        self.assertEqual((updated["state"], updated["draft"], updated["model"], updated["scope"]),
+                         ("ready", reply, "new-model", "ai:v2"))
+        self.assertEqual((await self.job())["attempts"], 2)
+        self.bot.edit_message_text.assert_awaited_once()
+        self.assertIn(reply, self.bot.edit_message_text.call_args.args[0])
+        self.client.send_message.assert_not_awaited()
+
+    async def test_regeneration_failure_keeps_draft_and_no_reply_closes_card(self):
+        await self.enable()
+        row = await self.queue()
+        await self.control.make_queued_ai_review(row)
+        row = await self.review(row["id"])
+        callback = self.callback(row, "regen")
+        self.ai.generate.side_effect = herald_ai.AIError("API failed")
+        await self.control.on_ai_review(callback)
+        callback.answer.assert_awaited_once_with("API failed", show_alert=True)
+        self.assertEqual((await self.review(row["id"]))["draft"], row["draft"])
+        self.ai.generate.side_effect = None
+        self.ai.generate.return_value = self.result(herald_ai.NO_REPLY)
+        await self.control.on_ai_review(self.callback(row, "regen"))
+        saved = await self.review(row["id"])
+        self.assertEqual(saved["state"], "no_reply")
+        self.assertEqual((await self.job())["attempts"], 3)
+        self.assertIsNone(self.bot.edit_message_text.call_args.kwargs["reply_markup"])
+        self.client.send_message.assert_not_awaited()
+
+    async def test_auto_rechecks_for_a_prior_reply_after_generation(self):
+        await self.enable("auto")
+        row = await self.queue()
+
+        async def generate(**_):
+            await self.store.log_reply(self.group, 1, actor_id=10, actor_name="Owner", mode="g",
+                                       template_id=None, body="Already sent", ok=True, error=None)
+            return self.result(self.draft)
+
+        self.ai.generate.side_effect = generate
+        await self.run_review_iteration()
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual((await self.review(row["id"]))["state"], "failed")
+        self.assertEqual((await self.job())["state"], "failed")
+        self.bot.send_message.assert_awaited_once()
+
+    async def test_group_followup_uses_sent_turns_without_legacy_settings(self):
+        await self.enable()
+        row = await self.queue()
+        await self.control.make_queued_ai_review(row)
+        await self.control.on_ai_review(self.callback(await self.review(row["id"]), "send"))
+        await self.poster._radar(
+            self.group, SimpleNamespace(id=2, sender_id=self.buyer, message="یه هفته",
+                                        reply_to=SimpleNamespace(reply_to_msg_id=500)), None,
+        )
+        followup, = await self.store.q("SELECT * FROM ai_reply_reviews WHERE message_id=2")
+        await self.control.make_queued_ai_review(followup)
+        self.ai.generate.assert_awaited_with(
+            lead_type="sale", message_type="reply", message="یه هفته",
+            conversation=[{"role": "lead", "text": self.incoming}, {"role": "seller", "text": self.draft}],
+            recent_responses=[self.draft],
+        )
+
+    async def test_cache_loop_skips_while_off(self):
+        with patch("herald.asyncio.sleep", side_effect=[None, asyncio.CancelledError]) as sleep:
+            with self.assertRaises(asyncio.CancelledError):
+                await self.control.ai_cache_loop()
+        self.assertEqual([call.args for call in sleep.await_args_list], [(60,), (60,)])
+        self.ai.renew_due.assert_not_awaited()
