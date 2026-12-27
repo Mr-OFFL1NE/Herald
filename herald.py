@@ -1358,6 +1358,8 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("ai_reply_reviews", "manual_by", "INTEGER"),
     ("ai_reply_reviews", "manual_input_id", "INTEGER"),
     ("ai_reply_reviews", "sent_body", "TEXT"),
+    ("ai_reply_reviews", "report_incoming", "TEXT"),
+    ("ai_reply_reviews", "continuation_msg_id", "INTEGER"),
     ("ai_reply_reviews", "purchase_priority", "INTEGER NOT NULL DEFAULT 0"),
     ("ai_reply_reviews", "topic_id", "INTEGER"),
     ("ai_reply_reviews", "group_title", "TEXT"),
@@ -1397,6 +1399,7 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("vpn_leads", "reply_mode", "TEXT"),
     ("vpn_leads", "ad_text_id", "INTEGER"),
     ("vpn_leads", "business_id", "INTEGER"),
+    ("vpn_leads", "is_reply", "INTEGER NOT NULL DEFAULT 0"),
     ("lead_ai_businesses", "lead_terms", "TEXT"),
     ("lead_ai_businesses", "tone", "TEXT"),
     ("vpn_lead_candidates", "sender_id", "INTEGER"),
@@ -1688,11 +1691,12 @@ class Store:
     async def queue_lead_v2(self, **f: Any) -> None:
         await self.ex(
             "INSERT OR IGNORE INTO vpn_leads(group_id,msg_id,report_text,status,fmt,account_id,"
-            "sender_id,sender_name,sender_username,group_title,msg_link,body,category,score,created_at,ad_text_id,business_id,purchase_priority) "
-            "VALUES(?,?,'','pending',2,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "sender_id,sender_name,sender_username,group_title,msg_link,body,category,score,created_at,"
+            "ad_text_id,business_id,purchase_priority,is_reply) VALUES(?,?,'','pending',2,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (f["group_id"], f["msg_id"], f["account_id"], f["sender_id"], f["sender_name"],
              f["sender_username"], f["group_title"], f["msg_link"], f["body"], f["category"],
-             f["score"], utcnow(), f.get("ad_text_id"), f.get("business_id"), f.get("purchase_priority", 0)),
+             f["score"], utcnow(), f.get("ad_text_id"), f.get("business_id"), f.get("purchase_priority", 0),
+             int(bool(f.get("is_reply")))),
         )
 
     async def lead(self, group_id: int, msg_id: int) -> sqlite3.Row | None:
@@ -2815,12 +2819,12 @@ class Store:
             source = f"{source.rsplit('/', 1)[0]}/{message_id}" if source and "/" in source else None
             saved = self._conn.execute(
                 "INSERT OR IGNORE INTO ai_reply_reviews(kind,account_id,peer_id,message_id,sender_id,"
-                "sender_name,sender_username,incoming,source_url,created_at,conversation_id,in_reply_to,purchase_priority) "
-                "SELECT 'lead',?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM ai_reply_reviews "
+                "sender_name,sender_username,incoming,source_url,created_at,conversation_id,in_reply_to,purchase_priority,report_incoming) "
+                "SELECT 'lead',?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM ai_reply_reviews "
                 "WHERE conversation_id=? AND message_id>?)",
                 (account_id, group_id, message_id, sender_id, previous["sender_name"], previous["sender_username"],
                  incoming[:1500], source, utcnow(), conversation_id, reply_to, herald_sales.PRIORITIES.get(topic, 0),
-                 conversation_id, message_id),
+                 incoming if len(incoming) > 1500 else None, conversation_id, message_id),
             )
             # A reply without a known topic («اره») does not replace an earlier one still waiting for an answer.
             if saved.rowcount and topic:
@@ -2829,6 +2833,21 @@ class Store:
                     "AND state IN ('queued','ready')", (conversation_id, message_id),
                 )
             return True
+
+    def ai_group_reply_indicator(self, row: Any) -> str:
+        if row["in_reply_to"]:
+            root = row["conversation_id"] or row["id"]
+            parent = self._query(
+                "SELECT COALESCE(sent_body,draft) AS body FROM ai_reply_reviews WHERE kind='lead' "
+                "AND account_id=? AND peer_id=? AND outgoing_msg_id=? AND state='sent' "
+                "AND (id=? OR conversation_id=?) LIMIT 1",
+                (row["account_id"], row["peer_id"], row["in_reply_to"], root, root),
+            )
+            return buyer_reply_indicator(True, parent[0]["body"] if parent else None)
+        return buyer_reply_indicator(bool(self._query(
+            "SELECT 1 FROM vpn_leads WHERE group_id=? AND msg_id=? AND (is_reply=1 OR ad_text_id IS NOT NULL)",
+            (row["peer_id"], row["message_id"]),
+        )))
 
     async def ai_conversation(self, row: Any) -> tuple[int, list[sqlite3.Row]]:
         root = row["conversation_id"]
@@ -4082,6 +4101,27 @@ def delivery_error_text(error: str, prefix: str) -> str:
     return f"⚠️ {error}" if error == SEND_UNCERTAIN else f"{prefix}{error}"
 
 
+def buyer_reply_indicator(is_reply: bool, parent: str | None = None) -> str:
+    if parent:
+        return f"↩️ ریپلای روی پیام هرالد: «{parent}»"
+    return "↩️ ریپلای روی یک پیام قبلی" if is_reply else "💬 پیام جدید (بدون ریپلای)"
+
+
+TELEGRAM_MESSAGE_LIMIT = 4096
+
+
+def telegram_text_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def fit_telegram_text(text: str, limit: int) -> str:
+    if telegram_text_length(text) <= limit:
+        return text
+    if limit <= 0:
+        return ""
+    return text.encode("utf-16-le")[:2 * (limit - 1)].decode("utf-16-le", "ignore") + "…"
+
+
 def render_lead(row: Any, replies: Any = (), account: str | None = None, extra: str = "", tz: float = 3.5) -> str:
     icon, label = LEAD_CATEGORY.get(row["category"], ("🔎", "سرنخ"))
     body = (row["body"] or "").strip()
@@ -4102,8 +4142,10 @@ def render_lead(row: Any, replies: Any = (), account: str | None = None, extra: 
     meta_line = "  ·  ".join(filter(None, [f"🤖 {_esc(account)}" if account else "", f"🕐 {when}" if when else ""]))
     priority = row["purchase_priority"] if "purchase_priority" in row.keys() else 0
     priority_label = " · اولویت فروش بالا" if priority >= 35 else ""
+    is_reply = any(key in row.keys() and row[key] for key in ("is_reply", "ad_text_id"))
     lines = [
         f"{icon} <b>{label}</b>  ·  امتیاز رادار {row['score']}{priority_label}",
+        buyer_reply_indicator(is_reply),
         f"<blockquote>{_esc(body)}</blockquote>",
         f"👤 {who}",
         f"👥 {_esc(row['group_title'])}",
@@ -4114,24 +4156,50 @@ def render_lead(row: Any, replies: Any = (), account: str | None = None, extra: 
         lines.append(f"🏢 {_esc(row['business_name'])}")
     lines.append(f'🔗 <a href="{html.escape(row["msg_link"] or "", quote=True)}">مشاهده پیام در گروه</a>')
 
-    status = []
+    if row["feedback"] or replies or extra:
+        lines.append("┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈")
     if row["feedback"]:
         line = f"📝 {FEEDBACK_LABELS.get(row['feedback'], row['feedback'])}"
         if row["feedback_by"]:
             line += f" — {_esc(row['feedback_by'])}"
-        status.append(line)
-    for r in replies[-3:]:
+        lines.append(line)
+    # Budget against decoded text, so HTML escaping does not cost reply space.
+    base = "\n".join([*lines, extra] if extra else lines)
+    room = TELEGRAM_MESSAGE_LIMIT - telegram_text_length(html.unescape(re.sub(r"<[^>]*>", "", base)))
+    reply_lines = []
+    for r in reversed(replies[-3:]):
         where = "پیوی" if r["mode"] == "p" else "گروه"
-        text = " ".join((r["body"] or "").split())
-        text = text if len(text) <= 60 else text[:59] + "…"
-        status.append(f"💬 پاسخ در {where}: «{_esc(text)}» — {_esc(r['actor_name'] or '')}")
-    if status or extra:
-        lines.append("┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈")
-        lines += status
-        if extra:
-            lines.append(extra)
+        body = r["body"] or ""
+        actor = r["actor_name"] or ""
+        prefix, suffix = f"💬 پاسخ در {where}: «", f"» — {actor}"
+        overhead = telegram_text_length(f"\n{prefix}{suffix}")
+        available = room - overhead
+        if available < 1 or (reply_lines and telegram_text_length(body) > available):
+            break
+        body = fit_telegram_text(body, available)
+        reply_lines.append(prefix + _esc(body) + _esc(suffix))
+        room -= overhead + telegram_text_length(body)
+    lines.extend(reversed(reply_lines))
+    if extra:
+        lines.append(extra)
     return "\n".join(lines)
 
+
+def render_lead_continuation(row: Any, indicator: str, actor: str | None) -> str:
+    buyer = row["sender_name"] or "کاربر"
+    source = f"\n\n{row['source_url']}" if row["source_url"] else ""
+    incoming = row["report_incoming"] or row["incoming"]
+    reply = row["sent_body"] or row["draft"]
+    heading = "🔔 ادامهٔ گفت‌وگوی لید\n"
+    buyer_label = f"\n👤 {buyer}\n"
+    reply_label = "\n\n💬 پاسخ ارسال‌شده" + (f" — {actor}" if actor else "") + "\n"
+    room = TELEGRAM_MESSAGE_LIMIT - telegram_text_length(heading + buyer_label + reply_label + source)
+    if telegram_text_length(indicator + incoming + reply) > room:
+        indicator = buyer_reply_indicator(True)
+    room -= telegram_text_length(indicator)
+    reply = fit_telegram_text(reply, room - 1)
+    incoming = fit_telegram_text(incoming, room - telegram_text_length(reply))
+    return heading + indicator + buyer_label + incoming + reply_label + reply + source
 
 # ==========================================================================
 # 5. POSTER
@@ -4714,6 +4782,7 @@ class Poster:
                     group_title=str(title or chat_id)[:120], msg_link=link,
                     body=body[:1500], category=verdict.category, score=verdict.score,
                     ad_text_id=ad_text_id, business_id=business_id, purchase_priority=priority,
+                    is_reply=bool(reply_id and not topic_header),
                 )
                 await self.store.bump_stat("lead_reported")
             if auto_text:
@@ -9688,13 +9757,54 @@ class Control:
 
     async def _refresh_lead_report(self, gid: int, mid: int) -> None:
         """The report in the management group says who answered, so nobody answers twice."""
-        lead = await self.store.lead(gid, mid)
-        if lead is None or not lead["report_msg_id"] or (lead["fmt"] or 1) < 2:
-            return
         try:
-            await self._redraw_lead(self.cfg.lead_chat_id, lead["report_msg_id"], gid, mid)
+            lead = await self.store.lead(gid, mid)
+            if lead is not None and lead["report_msg_id"] and (lead["fmt"] or 1) >= 2:
+                await self._redraw_lead(self.cfg.lead_chat_id, lead["report_msg_id"], gid, mid)
+            await self._post_lead_continuation(gid, mid)
         except Exception:
             log.warning("could not refresh a lead report", exc_info=True)
+
+    async def _post_lead_continuation(self, gid: int, mid: int) -> None:
+        rows = await self.store.q(
+            "SELECT r.*, l.report_msg_id FROM ai_reply_reviews r "
+            "LEFT JOIN ai_reply_reviews root ON root.id=r.conversation_id "
+            "LEFT JOIN vpn_leads l ON l.group_id=root.peer_id AND l.msg_id=root.message_id "
+            "WHERE r.kind='lead' AND r.peer_id=? AND r.message_id=? AND r.state='sent' "
+            "AND r.in_reply_to IS NOT NULL AND r.conversation_id<>r.id "
+            "AND r.continuation_msg_id IS NULL AND COALESCE(r.sent_body,r.draft,'')<>'' ORDER BY r.id LIMIT 1",
+            (gid, mid),
+        )
+        if not rows:
+            return
+        row = rows[0]
+        replies = await self.store.lead_replies(gid, mid)
+        actor = replies[-1]["actor_name"] if replies else None
+        text = render_lead_continuation(row, self.store.ai_group_reply_indicator(row), actor)
+        # Claim before awaiting Telegram. Zero also records an unknown send outcome.
+        claimed = await self.store.ex(
+            "UPDATE ai_reply_reviews SET continuation_msg_id=0 WHERE id=? AND state='sent' "
+            "AND NOT EXISTS (SELECT 1 FROM ai_reply_reviews WHERE kind='lead' AND peer_id=? "
+            "AND message_id=? AND continuation_msg_id IS NOT NULL)",
+            (row["id"], gid, mid),
+        )
+        if not claimed.rowcount:
+            return
+        reply_to = row["report_msg_id"]
+        try:
+            try:
+                sent = await self.bot.send_message(self.cfg.lead_chat_id, text, reply_to=reply_to)
+            except (RPCError, TelegramBadRequest) as error:
+                if not reply_to or send_outcome_unknown(error) or not re.search(
+                    r"TOPIC|MSG_?ID|MESSAGE_?ID|REPLY", f"{type(error).__name__} {error}", re.I,
+                ):
+                    raise
+                sent = await self.bot.send_message(self.cfg.lead_chat_id, text)
+        except Exception as error:
+            if not send_outcome_unknown(error):
+                await self.store.ex("UPDATE ai_reply_reviews SET continuation_msg_id=NULL WHERE id=?", (row["id"],))
+            raise
+        await self.store.ex("UPDATE ai_reply_reviews SET continuation_msg_id=? WHERE id=?", (sent.message_id, row["id"]))
 
     async def _review_of(self, answer: Any) -> Any:
         rows = await self.store.q("SELECT * FROM ai_reply_reviews WHERE id=?", (answer["review_id"],))
@@ -9702,12 +9812,13 @@ class Control:
 
     ANSWERS_TOPIC = "👮 جواب ادمین‌ها"
 
-    async def publish_admin_answer(self, answer: Any, card: int | None, reply_to: int | None = None) -> None:
+    async def publish_admin_answer(self, answer: Any, card: int | None, reply_to: int | None = None,
+                                   *, announce: bool = True) -> None:
         """Show an admin's answer on the owner's card and announce it in the management group."""
         group = self.cfg.lead_chat_id != self.cfg.control_chat_id
         if card or reply_to or not group:
             card = await self.show_admin_answer(answer, card, reply_to)
-        group_msg = await self.announce_admin_answer(answer) if group else None
+        group_msg = await self.announce_admin_answer(answer) if group and announce else None
         await self.store.ex("UPDATE admin_answers SET card_msg_id=?,group_msg_id=? WHERE id=?",
                             (card, group_msg, answer["id"]))
 
@@ -10272,9 +10383,12 @@ class Control:
             topic = f" · تاپیک <code>{row['topic_id']}</code>" if row["topic_id"] else ""
             context = f"👥 {group}{topic}\n"
         link = f' · <a href="{_esc(row["source_url"])}">پیام اصلی</a>' if row["source_url"] else ""
+        indicator = ""
+        if row["kind"] == "lead":
+            indicator = _esc(fit_telegram_text(self.store.ai_group_reply_indicator(row), 300)) + "\n"
         return (f"🤖 <b>پیش‌نویس {title}</b>{link}\n{context}"
                 f"👤 {name}{handle} · <code>{row['sender_id']}</code> · {_esc(self.mgr.label(row['account_id']))}\n"
-                f"<blockquote>{_esc(row['incoming'][:850])}</blockquote>")
+                f"{indicator}<blockquote>{_esc(row['incoming'][:850])}</blockquote>")
 
     async def _approved_group_reply_mode(self, account_id: int, chat_id: int, *, verify: bool = False) -> str:
         group = await self.store.group(chat_id)
@@ -11090,7 +11204,9 @@ class Control:
                 body=sent_body, own=int(own_body is not None), mode="dm" if row["kind"] == "dm" else sent_mode,
                 ok=int(not error), error=error or None,
             )
-            await self.publish_admin_answer(answer, row["admin_msg_id"])
+            continuation = (not error and row["kind"] == "lead" and row["in_reply_to"]
+                            and row["conversation_id"] and row["conversation_id"] != row["id"])
+            await self.publish_admin_answer(answer, row["admin_msg_id"], announce=not continuation)
         elif new_review and not own and not error:
             await self.record_new_ai_answer(row, sent_body, sent_mode)
         if row["kind"] == "lead" and not error:
