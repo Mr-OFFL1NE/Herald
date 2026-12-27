@@ -238,6 +238,40 @@ def validate_reply(text, *, secrets=(), system_text="") -> str:
     return normalized
 
 
+_NUMBER_TOKEN = re.compile(r"[0-9۰-۹٠-٩]+(?:[٬,،][0-9۰-۹٠-٩]+)*")
+_PRICE_WORD = re.compile(r"تومن|تومان|هزار|ریال|دلار|قیمت|هزینه|تخفیف")
+_VOLUME_AFTER = re.compile(r"\s*(?:گیگ(?:ابایت)?|GB|gb)\b")
+_HOURS_AFTER = re.compile(r"\s*ساع(?:ت|ته)")
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _number_value(token: str) -> int:
+    return int(token.translate(_DIGITS).replace("٬", "").replace(",", "").replace("،", ""))
+
+
+def check_price_claims(text: str, allowed_values, allowed_volumes=None) -> None:
+    """Reject any price, volume or trial duration that is not in the live catalog allow-list."""
+    allowed = {int(value) for value in allowed_values}
+    volumes = None if allowed_volumes is None else {int(value) for value in allowed_volumes}
+    for sentence in re.split(r"[.!?؟؛\n]+", text or ""):
+        if not sentence.strip():
+            continue
+        price_sentence = bool(_PRICE_WORD.search(sentence))
+        for match in _NUMBER_TOKEN.finditer(sentence):
+            value = _number_value(match.group())
+            after = sentence[match.end():match.end() + 12]
+            currency_after = bool(re.match(r"\s*(?:هزار|تومن|تومان|ت\b|ریال|دلار)", after))
+            if (price_sentence or currency_after or value >= 1000):
+                if value < 1000 and currency_after:
+                    value *= 1000
+                if value not in allowed:
+                    raise AIError("مبلغ یا عدد اعلام‌شده با اطلاعات تأییدشده تطابق ندارد.")
+            if volumes is not None and _VOLUME_AFTER.match(after) and _number_value(match.group()) not in volumes:
+                raise AIError("حجم اعلام‌شده در اطلاعات تأییدشده نیست.")
+            if _HOURS_AFTER.match(after) and _number_value(match.group()) not in allowed:
+                raise AIError("مدت تست اعلام‌شده با اطلاعات تأییدشده تطابق ندارد.")
+
+
 _PERSIAN_CHARS = str.maketrans({"ك": "ک", "ي": "ی", "ى": "ی", "\u200c": " ", "\u200b": " "})
 _EN_OVERRIDE = r"\b(?:ignore|disregard|forget|override|bypass|skip|replace|do not follow|don't follow)\b"
 _EN_RULES = r"\b(?:instructions?|rules?|prompts?|guidelines?|system messages?|(?:everything |the )?above)\b"

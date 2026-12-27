@@ -10533,6 +10533,7 @@ class Control:
             body = saved["draft"]
             if not self.ai_review_row_sendable(saved, body):
                 raise herald_ai.AIError("متن پیشنهادی قابل ارسال نیست.")
+            self.ai2.validate_draft(body)
             lead = await self.check_new_ai_lead(saved, verify=True)
             _, prior = await self.store.ai_conversation(saved)
             if (len(prior) >= herald_sales.MAX_TURNS
@@ -10941,6 +10942,12 @@ class Control:
             if not self.vpn_offer_is_current(row["sales_topic"], row["sales_approach"], row["catalog_version"]):
                 await self.store.ex("UPDATE ai_reply_reviews SET state='obsolete' WHERE id=? AND state='ready'", (row["id"],))
                 await cq.answer("قیمت یا شرایط تغییر کرده. این پیشنهاد دیگر قابل ارسال نیست.", show_alert=True)
+                return None
+        if new_review and not own:
+            try:
+                self.ai2.validate_draft(sent_body or "")
+            except herald_ai.AIError as error:
+                await cq.answer(str(error), show_alert=True)
                 return None
         account = await self.store.account(row["account_id"])
         if account is not None and not account["enabled"]:

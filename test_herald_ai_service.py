@@ -442,5 +442,37 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.service.renew_due(now=NOW + 3300), [])
 
 
+    async def test_wrong_price_is_rejected_and_stale_draft_is_rechecked(self):
+        await self.enable()
+        self.client.reply = "۱۰ گیگش ۴۵ تومن"
+        with self.assertRaises(ai.AIError):
+            await self.service.generate(**LEAD)
+        ledger, = await self.store.q("SELECT purpose FROM ai_usage")
+        self.assertEqual(ledger["purpose"], "reply")
+        self.client.reply = "۱۰ گیگش ۴۷ تومن"
+        result = await self.service.generate(**LEAD)
+        self.assertEqual(result.reply, "۱۰ گیگش ۴۷ تومن")
+        self.service.validate_draft(result.reply)
+        revised = catalog()
+        revised["plans"][2]["toman"] = 48000
+        revised["plans"][0]["toman"] = 120000
+        self.write_catalog(revised)
+        with self.assertRaises(ai.AIError):
+            self.service.validate_draft(result.reply)
+        self.write_catalog(catalog())
+        with self.assertRaises(ai.AIError):
+            self.service.validate_draft("۱۰ گیگش ۴۸ تومن")
+
+    async def test_missing_catalog_blocks_any_price_statement(self):
+        await self.enable()
+        self.catalog_path.write_text("broken", encoding="utf-8")
+        self.client.reply = "۱۰ گیگش ۴۷ تومن"
+        with self.assertRaises(ai.AIError):
+            await self.service.generate(**LEAD)
+        self.client.reply = "از ربات بگیر"
+        self.assertEqual((await self.service.generate(**LEAD)).reply, "از ربات بگیر")
+
+
+
 if __name__ == "__main__":
     unittest.main()

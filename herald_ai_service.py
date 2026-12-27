@@ -160,6 +160,33 @@ def render_system_prompt(raw: str, catalog: dict | None) -> str:
     return rendered if replacements else rendered + newline * 2 + prices
 
 
+def price_allowlist(catalog):
+    """Numbers the model may state: catalog prices/volumes plus fixed policy numbers."""
+    values = {1, 7, 24, 25}
+    volumes = {1}
+    if not _valid_catalog(catalog):
+        return values, volumes
+    for plan in catalog["plans"]:
+        values.update((plan["gb"], plan["days"], plan["toman"]))
+        volumes.add(plan["gb"])
+    trial = catalog.get("trial")
+    if isinstance(trial, dict) and all(_positive_int(trial.get(key)) for key in ("gb", "hours")):
+        values.update((trial["gb"], trial["hours"]))
+        volumes.add(trial["gb"])
+    custom = catalog.get("custom")
+    if isinstance(custom, dict):
+        first, last, max_gb = (custom.get(key) for key in ("min_days", "max_days", "max_gb"))
+        if all(map(_positive_int, (first, last, max_gb))) and first <= last:
+            values.update(range(first, last + 1))
+            volumes.update(range(1, max_gb + 1))
+            prices = custom.get("prices")
+            if isinstance(prices, list):
+                for week in prices:
+                    if isinstance(week, list):
+                        values.update(amount for amount in week if _positive_int(amount))
+    return values, volumes
+
+
 def _parse_setting(key, value):
     if key in ("ai_new_enabled", "ai_thinking", "ai_cache_enabled", "ai_cache_renew"):
         if type(value) in (bool, int, str) and value in (0, 1, "0", "1"):
@@ -379,10 +406,12 @@ class Service:
                 return GenerateResult(ai.NO_REPLY, True, model, "", ai.parse_usage(None), 0.0, False, 0.0, None)
 
             if prompt_template:
-                rendered = render_system_prompt(prompt_template, self._catalog())
+                catalog = self._catalog()
+                rendered = render_system_prompt(prompt_template, catalog)
                 version = await ai.ensure_prompt(self.store, rendered, template=prompt_template)
             else:
                 rendered, version = await self.system_prompt()
+                catalog = self._catalog()
             user_data = ai.build_user_payload(lead_type, message_type, message, conversation, recent_responses)
             payload = ai.build_payload(
                 model, rendered, user_data, thinking=settings["thinking"], prompt_version=version,
@@ -394,8 +423,18 @@ class Service:
             )
         reply, _ = ai.extract_reply(response)
         reply = ai.validate_reply(reply, secrets=(api_key,), system_text=rendered)
+        if reply != ai.NO_REPLY:
+            allowed, volumes = price_allowlist(catalog)
+            ai.check_price_claims(reply, allowed, volumes)
         return GenerateResult(reply, reply == ai.NO_REPLY, model, version, usage, cost,
                               usage["cache_read_tokens"] > 0, elapsed, request_id)
+
+    def validate_draft(self, body):
+        """Re-check a stored draft against the current catalog before any send."""
+        if not body or not isinstance(body, str) or body.strip().casefold() == ai.NO_REPLY.casefold():
+            return
+        allowed, volumes = price_allowlist(self._catalog())
+        ai.check_price_claims(body, allowed, volumes)
 
     async def renew_due(self, now=None) -> list[str]:
         renewed = []

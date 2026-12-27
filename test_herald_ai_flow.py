@@ -37,6 +37,7 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
             settings=AsyncMock(return_value={"mode": "suggest"}),
             generate=AsyncMock(return_value=self.result(self.draft)),
             renew_due=AsyncMock(),
+            validate_draft=lambda body: None,
         )
         self.mgr = herald.Accounts(self.store, self.cfg, self.settings)
         self.control = herald.Control(self.bot, self.store, self.cfg, self.mgr, ai_service=self.ai)

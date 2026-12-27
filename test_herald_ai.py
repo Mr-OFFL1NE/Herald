@@ -358,5 +358,20 @@ class AIStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row["expires_at"], row["last_used_at"]), (5200, 4300))
 
 
+    async def test_price_claims_allow_only_catalog_values(self):
+        allowed = {45000, 47000, 109000, 10, 24, 25}
+        volumes = {10}
+        ai.check_price_claims("Ravens_robot ده گیگش ۴۵ تومنه", allowed, volumes)
+        ai.check_price_claims("10GB = 47000", allowed, volumes)
+        ai.check_price_claims("۲۴ ساعته پشتیبانی داریم", allowed, volumes)
+        for text in ("10 گیگ ۴۵۰ تومن", "10 گیگ ۵۰ تومن", "ده گیگ ۴۶۰۰۰ تومان",
+                     "۲۰ گیگ ۴۵ تومن", "تست ۳ ساعته"):
+            with self.subTest(text=text), self.assertRaises(ai.AIError):
+                ai.check_price_claims(text, allowed, volumes)
+        with self.assertRaises(ai.AIError):
+            ai.check_price_claims("۴۵ تومن", {1, 7, 24, 25}, {1})
+
+
+
 if __name__ == "__main__":
     unittest.main()
