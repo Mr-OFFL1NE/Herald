@@ -10463,8 +10463,7 @@ class Control:
             cooperation and not await self.store.active_channel_source(row["peer_id"], row["account_id"], kind="cooperation")
         ):
             raise herald_ai.AIError("لید دیگر موجود نیست.")
-        if (sender <= 0 or sender != lead["sender_id"] or sender in self.mgr.own_ids
-                or sender in self.cfg.admin_ids or sender in self.store.panel_admins):
+        if sender <= 0 or sender != lead["sender_id"] or sender in self.mgr.own_ids:
             raise herald_ai.AIError("فرستنده برای پاسخ هوش مصنوعی واجد شرایط نیست.")
         if not self._ai_new_on or await self.store.get("ai_new_enabled", "0") != "1":
             raise herald_ai.AIError("هوش مصنوعی خاموش است.")
@@ -10677,7 +10676,7 @@ class Control:
                         )
                         if changed.rowcount:
                             if new_engine and isinstance(exc, herald_ai.AIError):
-                                await self.say(f"⚠️ پاسخ هوش مصنوعی برای کاربر {row['sender_id']} ارسال نشد. {exc}")
+                                await self.say(f"⚠️ پاسخ هوش مصنوعی برای کاربر {row['sender_id']} آماده نشد. {exc}")
                             else:
                                 await self.say(f"⚠️ پیش‌نویس برای کاربر {row['sender_id']} آماده نشد. پیام را دستی بررسی کن.")
             await asyncio.sleep(2)

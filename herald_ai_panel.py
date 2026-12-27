@@ -7,7 +7,7 @@ import binascii
 import logging
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,34 +17,48 @@ from herald_ai_service import MAX_TEMPLATE_BYTES
 
 log = logging.getLogger(__name__)
 
-_PROMPT_UPLOAD = ("<b>بارگذاری پرامپت</b>", "متن خام یا فایل <code>.txt</code> با UTF-8 تا ۲۰۰ کیلوبایت را بفرست.")
+_PROMPT_UPLOAD = ("📤 <b>بارگذاری پرامپت</b>", "متن خام یا فایل <code>.txt</code> با UTF-8 تا <b>۲۰۰ کیلوبایت</b> را بفرست.")
 PROMPTS = {
     "ai_prompt": _PROMPT_UPLOAD,
     "ai_bizprompt": _PROMPT_UPLOAD,
-    "ai_sample": ("<b>آزمایش پرامپت</b>", "یک پیام نمونهٔ مشتری را بفرست."),
-    "ai_key": ("<b>کلید API</b>", "کلید Venice را در یک پیام بفرست."),
-    "ai_model": ("<b>مدل</b>", "شناسهٔ مدل Venice را بفرست."),
-    "ai_monthly_cap": ("<b>سقف ماهانه</b>", "مبلغ را به دلار بفرست. صفر یعنی بدون سقف."),
-    "ai_daily_cap": ("<b>سقف روزانه</b>", "مبلغ را به دلار بفرست. صفر یعنی بدون سقف."),
+    "ai_sample": ("🧪 <b>آزمایش پرامپت</b>", "یک پیام نمونهٔ مشتری را بفرست."),
+    "ai_key": ("🔑 <b>کلید API</b>", "کلید Venice را در یک پیام بفرست."),
+    "ai_model": ("🤖 <b>مدل</b>", "شناسهٔ مدل Venice را بفرست."),
+    "ai_monthly_cap": ("💰 <b>سقف ماهانه</b>", "مبلغ را به دلار بفرست. صفر یعنی بدون سقف."),
+    "ai_daily_cap": ("💰 <b>سقف روزانه</b>", "مبلغ را به دلار بفرست. صفر یعنی بدون سقف."),
 }
 _FILE_INPUTS = {"ai_prompt", "ai_bizprompt"}
 UNPUBLISHED_INPUTS = frozenset({"ai_key", "ai_model", "ai_monthly_cap", "ai_daily_cap"})
 
-_MODES = {"suggest": "پیشنهادی", "auto": "خودکار"}
+_MODES = {"suggest": "🟡 پیشنهاد پاسخ", "auto": "🟢 پاسخ خودکار"}
 _LEAD_TYPES = {"sale": "فروش", "reseller": "همکاری"}
 _REPLY_MODES = {"g": "گروه", "p": "خصوصی"}
 _OUTCOMES = {
-    "ready": "پیشنهادی", "suggested": "پیشنهادی", "no_reply": ai.NO_REPLY,
-    "sent": "ارسال تأییدشده", "rejected": "ردشده", "failed": "خطا",
-    "uncertain": "ارسال نامشخص", "expired": "منقضی", "obsolete": "بسته", "sending": "در حال ارسال",
-    "queued": "در صف",
+    "ready": "🟡 پیشنهادی", "suggested": "🟡 پیشنهادی", "no_reply": f"🔇 {ai.NO_REPLY}",
+    "sent": "✅ ارسال تأییدشده", "rejected": "❌ ردشده", "failed": "🔴 خطا",
+    "uncertain": "⚠️ ارسال نامشخص", "expired": "⌛ منقضی", "obsolete": "🔒 بسته",
+    "sending": "📤 در حال ارسال", "queued": "⏳ در صف",
 }
+_CONNECTION_CIRCLES = {"آزمایش نشده": "🟡", "موفق": "🟢", "ناموفق": "🔴"}
 _RECENT_DAYS = 30
 _PAGE_SIZE = 5
 
 
 def _on(enabled):
     return "روشن" if enabled else "خاموش"
+
+
+def _circle(enabled):
+    return "🟢" if enabled else "🔴"
+
+
+def _switch(enabled):
+    return f"{_circle(enabled)} {_on(enabled)}"
+
+
+def _bar(fraction):
+    filled = int(5 * max(0, min(1, fraction)) + 0.5)
+    return "▰" * filled + "▱" * (5 - filled)
 
 
 def _saving(actual, estimate):
@@ -127,9 +141,9 @@ class AIPanel:
             if action == "mode:auto":
                 self._confirmation[key] = time.monotonic() + self.control.panel.INPUT_TTL
                 return self._view(
-                    "تأیید حالت خودکار",
-                    ["پاسخ‌های واجد شرایط بدون تأیید دستی برای مشتری ارسال می‌شوند."],
-                    [("تأیید حالت خودکار", "ai:mode:auto!"), ("بازگشت", "ai:mode")],
+                    "⚠️ تأیید حالت خودکار",
+                    ["پاسخ‌های واجد شرایط <b>بدون تأیید دستی</b> برای مشتری ارسال می‌شوند."],
+                    [("🟢 تأیید حالت خودکار", "ai:mode:auto!"), ("🔙 بازگشت", "ai:mode")],
                 )
             if action == "mode:auto!":
                 if confirmation is None or time.monotonic() > confirmation:
@@ -196,10 +210,10 @@ class AIPanel:
             return self.v_business(business)
         if action == "prompt":
             return self._view(
-                f"پرامپت · {self.h._esc(business['name'])}",
-                [f"قالب فعلی {self._business_prompt_label(business)}"],
-                [("پیش‌فرض", f"{route}:prompt:default"), ("بارگذاری اختصاصی", f"{route}:prompt:custom")],
-                [("بازگشت", route)],
+                f"📝 پرامپت · {self.h._esc(business['name'])}",
+                [f"قالب فعلی <b>{self._business_prompt_label(business)}</b>"],
+                [("↩️ پیش‌فرض", f"{route}:prompt:default"), ("📤 بارگذاری اختصاصی", f"{route}:prompt:custom")],
+                [("🔙 بازگشت", route)],
             )
         if action == "prompt:custom":
             return await self.control.panel.r_input(cq, ["ai_bizprompt", str(business_id)])
@@ -225,33 +239,50 @@ class AIPanel:
 
     @staticmethod
     def _business_prompt_label(business):
-        return "اختصاصی" if business["prompt_template"] else "پیش‌فرض"
+        return "🟢 اختصاصی" if business["prompt_template"] else "🔵 پیش‌فرض"
 
     def v_business(self, business, *, toast=""):
         route = f"ai:biz:{business['id']}"
-        status = "فعال" if business["ai_enabled"] else "غیرفعال"
+        enabled = business["ai_enabled"]
+        status = "فعال" if enabled else "غیرفعال"
         lead = _LEAD_TYPES[business["lead_type"]]
         mode = _REPLY_MODES[business["reply_mode"]]
-        continued = _on(business["continue_enabled"])
+        continued = _switch(business["continue_enabled"])
         prompt = self._business_prompt_label(business)
-        lines = [f"وضعیت {status}", f"نوع لید {lead}", f"محل پاسخ {mode}",
-                 f"ادامهٔ مکالمه {continued}", f"پرامپت {prompt}"]
+        lines = [
+            f"🏢 وضعیت <b>{_circle(enabled)} {status}</b>",
+            f"🎯 نوع لید <b>🟢 {lead}</b>",
+            f"💬 تنظیم محل پاسخ <b>🟢 {mode}</b>",
+            f"🔁 ادامهٔ مکالمه <b>{continued}</b>",
+            f"📝 پرامپت <b>{prompt}</b>",
+        ]
         if business["lead_type"] == "reseller":
-            lines[2] += " · پاسخ همکاری همیشه خصوصی است."
+            lines.insert(3, "<i>پاسخ همکاری همیشه خصوصی است.</i>")
         return self._view(
-            f"🧠 {self.h._esc(business['name'])}", lines,
-            [("غیرفعال‌کردن" if business["ai_enabled"] else "فعال‌کردن", f"{route}:on")],
-            [(f"نوع لید · {lead}", f"{route}:lead"), (f"محل پاسخ · {mode}", f"{route}:mode")],
-            [(f"ادامهٔ مکالمه · {continued}", f"{route}:cont")],
-            [(f"پرامپت · {prompt}", f"{route}:prompt"), ("آزمایش", f"{route}:test")],
-            [("بازگشت", "h:aibiz:0")], toast=toast,
+            f"🧠 🏢 {self.h._esc(business['name'])}", lines,
+            [("🔴 غیرفعال‌کردن" if enabled else "🟢 فعال‌کردن", f"{route}:on")],
+            [(f"🎯 نوع لید · {lead}", f"{route}:lead"), (f"💬 محل پاسخ · {mode}", f"{route}:mode")],
+            [(f"🔁 ادامهٔ مکالمه · {continued}", f"{route}:cont")],
+            [("📝 پرامپت", f"{route}:prompt"), ("🧪 آزمایش", f"{route}:test")],
+            [("🔙 بازگشت", "h:aibiz:0")], toast=toast,
         )
 
     async def _send_document(self, cq, filename, text):
         await self.bot.send_document(cq.message.chat.id, self.h.BufferedInputFile(text.encode("utf-8"), filename))
 
     def _key_status(self):
-        return "ذخیره شده" if self.service.key_exists() else "ثبت نشده"
+        return "🟢 ذخیره شده" if self.service.key_exists() else "🔴 ثبت نشده"
+
+    def _connection_status(self):
+        return f"{_CONNECTION_CIRCLES[self._connection]} {self._connection}"
+
+    def _usd(self, value):
+        return f"<b>${self.h.fa(value, 6)}</b>"
+
+    def _savings_line(self, estimate, savings, label="صرفه‌جویی"):
+        if not estimate:
+            return f"📉 {label} —"
+        return f"📉 {label} <b>{self.h.fa(savings, 1)}٪</b>  {_bar(savings / 100)}"
 
     async def _today_lines(self, day):
         fa = self.h.fa
@@ -270,9 +301,12 @@ class AIPanel:
         counts = {row["state"]: row["n"] for row in rows}
         return [
             "<b>لیدهای امروز</b>",
-            f"دریافت‌شده {fa(sum(counts.values()))} · پیشنهادی {fa(counts.get('suggested', 0) + counts.get('ready', 0))}",
-            f"NO_REPLY {fa(counts.get('no_reply', 0))} · ارسال تأییدشده {fa(counts.get('sent', 0))}",
-            f"ردشده {fa(counts.get('rejected', 0))} · خطا {fa(counts.get('failed', 0) + counts.get('uncertain', 0))}",
+            f"📥 دریافتی <b>{fa(sum(counts.values()))}</b>",
+            f"🤖 پیشنهادی <b>{fa(counts.get('suggested', 0) + counts.get('ready', 0))}</b>",
+            f"🔇 NO_REPLY <b>{fa(counts.get('no_reply', 0))}</b>",
+            f"✅ تأیید/ارسال <b>{fa(counts.get('sent', 0))}</b>",
+            f"❌ ردشده <b>{fa(counts.get('rejected', 0))}</b>",
+            f"⚠️ خطا <b>{fa(counts.get('failed', 0) + counts.get('uncertain', 0))}</b>",
         ]
 
     async def _buyers_line(self):
@@ -280,7 +314,9 @@ class AIPanel:
         rows = await self.store.admin_performance()
         total = sum(row["buyers"] for row in rows)
         buyers = next((row["buyers"] for row in rows if row["admin_id"] == 0), 0)
-        return f"خریداران هوش مصنوعی {fa(buyers)} · سهم از خریداران منتسب {fa(100 * buyers / total if total else 0, 1)}٪"
+        share = 100 * buyers / total if total else 0
+        return (f"🛒 خریداران هوش مصنوعی <b>{fa(buyers)}</b> · "
+                f"سهم از خریداران منتسب <b>{fa(share, 1)}٪</b>  {_bar(share / 100)}")
 
     async def _usage(self, *, day=None):
         if day is None:
@@ -297,30 +333,50 @@ class AIPanel:
         estimate = ai.cost_usd(row["input"], row["output"], 0, 0, 0)
         return row, estimate, _saving(row["cost"], estimate)
 
-    async def _cache_status(self, settings):
+    async def _prompt_version(self):
         try:
             _, version = await self.service.system_prompt()
         except ai.AIError:
-            version = None
+            return None
+        return version
+
+    async def _cache_status(self, settings, version):
         if not settings["cache_enabled"]:
-            return version, "خاموش", None
+            return "🔴 خاموش", None
         if version is None:
-            return version, "پرامپت در دسترس نیست", None
+            return "🔴 پرامپت در دسترس نیست", None
         rows = await self.store.q(
             "SELECT state,expires_at FROM ai_cache WHERE model=? AND prompt_version=? "
             "ORDER BY last_used_at DESC LIMIT 1", (settings["model"], version),
         )
         if not rows:
-            return version, "هنوز ایجاد نشده", None
+            return "🟡 هنوز ایجاد نشده", None
         row = rows[0]
         expiry = row["expires_at"]
         if row["state"] != "active":
-            return version, "نامعتبر", expiry
+            return "🔴 نامعتبر", expiry
         left = expiry - self.service.now_fn()
         if left <= 0:
-            return version, "منقضی", expiry
+            return "🔴 منقضی", expiry
         minutes = self.h.fa(max(1, int(left / 60)))
-        return version, f"فعال · {minutes} دقیقه مانده", expiry
+        return f"🟢 فعال · ⏳ <b>{minutes} دقیقه مانده</b>", expiry
+
+    async def _weekly_cost_lines(self, day):
+        today = date.fromisoformat(day)
+        days = [(today - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)]
+        rows = await self.store.q(
+            "SELECT day,SUM(cost_usd) AS cost FROM ai_usage WHERE day BETWEEN ? AND ? GROUP BY day",
+            (days[0], days[-1]),
+        )
+        cost_by_day = {row["day"]: row["cost"] for row in rows}
+        costs = [cost_by_day.get(local_day, 0.0) for local_day in days]
+        peak = max(costs)
+        blocks = "▁▂▃▄▅▆▇█"
+        chart = "".join(blocks[1 + round(6 * cost / peak)] if cost > 0 else blocks[0] for cost in costs)
+        return [
+            f"📈 <b>هزینهٔ {self.h.fa(len(days))} روز اخیر</b> · قدیمی به جدید",
+            f"\u200e<code>{chart}</code>\u200e · بیشترین هزینهٔ روزانه {self._usd(peak)}",
+        ]
 
     async def v_home(self):
         h = self.h
@@ -328,30 +384,45 @@ class AIPanel:
         day = self.store.local_day()
         _, savings_base, savings = await self._usage(day=day)
         daily, monthly = await ai.spend(self.store, day, day[:7])
-        _, cache, _ = await self._cache_status(settings)
+        cache, _ = await self._cache_status(settings, await self._prompt_version())
+        power = _switch(settings["enabled"])
+        caps = [
+            f"📊 سقف {period} {self._usd(actual)} / {self._usd(cap)}  {_bar(actual / cap)}"
+            for period, actual, cap in (
+                ("روزانه", daily, settings["daily_cap"]), ("ماهانه", monthly, settings["monthly_cap"]),
+            )
+            if cap > 0
+        ]
         return self._view(
             "🧠 مدیریت هوش مصنوعی",
             [
-                f"مدل <code>{h._esc(settings['model'])}</code>",
-                f"وضعیت {_on(settings['enabled'])} · حالت {_MODES[settings['mode']]}",
-                f"کلید API {self._key_status()} · اتصال {self._connection}",
+                f"🤖 مدل <code>{h._esc(settings['model'])}</code>",
+                f"<b>{_MODES[settings['mode']]}</b> · <b>{power}</b>",
+                f"🔑 کلید API {self._key_status()}",
+                f"🔌 اتصال {self._connection_status()}",
                 "", *await self._today_lines(day), "",
-                f"کش {cache} · صرفه‌جویی امروز {h.fa(savings, 1) + '٪' if savings_base else '—'}",
-                f"هزینهٔ امروز ${h.fa(daily, 6)} · ماه ${h.fa(monthly, 6)}",
-                await self._buyers_line(),
+                f"⚡ کش {cache}",
+                f"💰 هزینهٔ امروز {self._usd(daily)} · ماه {self._usd(monthly)}",
+                self._savings_line(savings_base, savings, "صرفه‌جویی امروز"),
+                *caps, "", await self._buyers_line(),
             ],
-            [("حالت پاسخ‌دهی", "ai:mode"), ("روشن/خاموش", "ai:toggle")],
-            [("پرامپت", "ai:prompt"), ("کش و هزینه", "ai:cache")],
-            [("تاریخچه", "ai:history"), ("تنظیمات", "ai:settings")],
-            [("بروزرسانی", "ai:home"), ("بازگشت", "h:home")],
+            [("🟡 حالت پاسخ‌دهی", "ai:mode"), (power, "ai:toggle")],
+            [("📝 پرامپت", "ai:prompt"), ("⚡ کش و هزینه", "ai:cache")],
+            [("📊 تاریخچه", "ai:history"), ("⚙️ تنظیمات", "ai:settings")],
+            [("🔄 بروزرسانی", "ai:home"), ("🔙 بازگشت", "h:home")],
         )
 
     async def v_mode(self):
         current = (await self.service.settings())["mode"]
         return self._view(
-            "حالت پاسخ‌دهی", [f"حالت فعلی {_MODES[current]}"],
-            [(("✅ " if mode == current else "") + label, f"ai:mode:{mode}") for mode, label in _MODES.items()],
-            [("بازگشت", "ai:home")],
+            "💬 حالت پاسخ‌دهی",
+            [
+                f"حالت فعلی <b>{_MODES[current]}</b>", "",
+                f"{_MODES['suggest']} · <b>ارسال پس از تأیید مدیر</b>",
+                f"{_MODES['auto']} · <b>ارسال پاسخ واجد شرایط بدون تأیید دستی</b>",
+            ],
+            [(label, f"ai:mode:{mode}") for mode, label in _MODES.items()],
+            [("🔙 بازگشت", "ai:home")],
         )
 
     async def v_prompt(self):
@@ -360,50 +431,62 @@ class AIPanel:
             raw = await self.service.template()
             rendered, version = await self.service.system_prompt()
         except ai.AIError as error:
-            lines = [self.h._esc(str(error))]
+            version = None
+            lines = [f"🔴 {self.h._esc(str(error))}"]
         else:
             size = len(raw.encode("utf-8"))
             tokens = (len(rendered.encode("utf-8")) + 3) // 4
-            lines = [f"نسخهٔ فعال <code>{version}</code>", f"اندازهٔ قالب {fa(size)} بایت",
-                     f"تخمین توکن پرامپت رندرشده {fa(tokens)}"]
+            lines = [
+                f"🏷 نسخهٔ فعال <b>{version}</b>",
+                f"📄 اندازهٔ قالب <b>{fa(size)}</b> بایت",
+                f"🔢 تخمین توکن پرامپت <b>{fa(tokens)}</b>",
+            ]
+        cache, _ = await self._cache_status(await self.service.settings(), version)
         return self._view(
-            "پرامپت", lines,
-            [("دانلود", "ai:prompt:download"), ("بارگذاری", "ai:input:ai_prompt")],
-            [("آزمایش", "ai:input:ai_sample"), ("نسخهٔ قبلی", "ai:prompt:previous")],
-            [("بازگشت", "ai:home")],
+            "📝 پرامپت", [*lines, f"⚡ کش {cache}"],
+            [("📥 دانلود", "ai:prompt:download"), ("📤 بارگذاری", "ai:input:ai_prompt")],
+            [("🧪 آزمایش", "ai:input:ai_sample"), ("⏪ نسخه قبلی", "ai:prompt:previous")],
+            [("🔙 بازگشت", "ai:home")],
         )
 
     async def v_cache(self):
         h = self.h
         settings = await self.service.settings()
-        version, cache, expires = await self._cache_status(settings)
+        version = await self._prompt_version()
+        cache, expires = await self._cache_status(settings, version)
         usage, estimate, savings = await self._usage()
-        expiry = "—"
+        renewal = _switch(settings["cache_renew"])
+        cache_lines = [f"⚡ کش {cache}"]
         if expires is not None:
             local = timezone(timedelta(hours=self.store.tz_offset))
-            expiry = h.fa(datetime.fromtimestamp(expires, local).strftime("%Y-%m-%d %H:%M"))
+            expiry = datetime.fromtimestamp(expires, local).strftime("%Y-%m-%d %H:%M")
+            cache_lines.append(f"⏰ انقضا <b>{h.fa(expiry)}</b>")
         return self._view(
-            "کش و هزینه",
+            "⚡ کش و هزینه",
             [
-                f"مدل <code>{h._esc(settings['model'])}</code> · نسخهٔ پرامپت <code>{version or '—'}</code>",
-                f"کش {cache} · انقضا {expiry}", f"تمدید خودکار {_on(settings['cache_renew'])}",
-                "", "<b>۲۴ ساعت اخیر</b>",
-                f"درخواست‌ها {h.fa(usage['requests'])}",
-                f"توکن خوانده‌شده از کش {h.fa(usage['reads'])} · نوشته‌شده {h.fa(usage['writes'])}",
-                f"هزینهٔ واقعی ${h.fa(usage['cost'], 6)} · تخمین بدون کش ${h.fa(estimate, 6)}",
-                f"صرفه‌جویی {h.fa(savings, 1) + '٪' if estimate else '—'}",
+                f"🤖 مدل <code>{h._esc(settings['model'])}</code>",
+                f"📝 نسخهٔ پرامپت <b>{version or '—'}</b>",
+                *cache_lines, f"🔄 تمدید خودکار <b>{renewal}</b>",
+                "", f"<b>{h.fa(24)} ساعت اخیر</b>",
+                f"📨 درخواست‌ها <b>{h.fa(usage['requests'])}</b>",
+                f"📥 توکن ورودی <b>{h.fa(usage['input'])}</b> · خروجی <b>{h.fa(usage['output'])}</b>",
+                f"⚡ توکن کش · خواندن <b>{h.fa(usage['reads'])}</b> · نوشتن <b>{h.fa(usage['writes'])}</b>",
+                f"💰 هزینهٔ واقعی {self._usd(usage['cost'])}",
+                f"🧮 تخمین بدون کش {self._usd(estimate)}",
+                self._savings_line(estimate, savings),
+                "", *await self._weekly_cost_lines(self.store.local_day()),
             ],
-            [(f"کش: {_on(settings['cache_enabled'])}", "ai:cache:toggle"),
-             (f"تمدید: {_on(settings['cache_renew'])}", "ai:cache:renew")],
-            [("بازگشت", "ai:home")],
+            [(f"{_switch(settings['cache_enabled'])} · کش", "ai:cache:toggle"),
+             (f"{renewal} · تمدید", "ai:cache:renew")],
+            [("🔙 بازگشت", "ai:home")],
         )
 
     async def v_history(self):
         return self._view(
-            "تاریخچه", [*await self._today_lines(self.store.local_day()), "", await self._buyers_line()],
-            [("بررسی‌های اخیر", "ai:history:list:0"), ("NO_REPLY", "ai:history:no_reply:0")],
-            [("خروجی Markdown", "ai:history:export")],
-            [("بازگشت", "ai:home")],
+            "📊 تاریخچه", [*await self._today_lines(self.store.local_day()), "", await self._buyers_line()],
+            [("📋 بررسی‌ها", "ai:history:list:0"), ("🔇 NO_REPLY", "ai:history:no_reply:0")],
+            [("📥 خروجی Markdown", "ai:history:export")],
+            [("🔙 بازگشت", "ai:home")],
         )
 
     def _review_filter(self, no_reply=False):
@@ -425,22 +508,26 @@ class AIPanel:
             f"FROM ai_reply_reviews WHERE {where} ORDER BY time DESC,id DESC LIMIT ? OFFSET ?",
             (*params, _PAGE_SIZE, page * _PAGE_SIZE),
         )
-        lines = [f"{h.fa(_RECENT_DAYS)} روز اخیر · صفحهٔ {h.fa(page + 1)} از {h.fa(pages)}"]
+        lines = [f"📅 <b>{h.fa(_RECENT_DAYS)}</b> روز اخیر · صفحهٔ <b>{h.fa(page + 1)}</b> از <b>{h.fa(pages)}</b>"]
         if not rows:
             lines.append("موردی ثبت نشده.")
         for row in rows:
-            state = _OUTCOMES.get(row["state"], "نامشخص")
-            lines += ["", f"<b>#{h.fa(row['id'])} · {state}</b> · {h._esc(row['time'][:16].replace('T', ' '))}",
-                      f"پیام: {h._esc((row['incoming'] or '')[:180])}"]
+            state = _OUTCOMES.get(row["state"], "⚪ نامشخص")
+            timestamp = h.fa(row["time"][:16].replace("T", " "))
+            lines += [
+                "", f"{state} · <b>#{h.fa(row['id'])}</b> · <b>{h._esc(timestamp)}</b>",
+                f"📥 پیام · {h._esc((row['incoming'] or '')[:180])}",
+            ]
             if row["draft"] and not no_reply:
-                lines.append(f"پیش‌نویس: {h._esc(row['draft'][:180])}")
+                lines.append(f"📝 پیش‌نویس · {h._esc(row['draft'][:180])}")
         route = f"ai:history:{kind}"
         pager = []
         if page > 0:
-            pager.append(("« قبلی", f"{route}:{page - 1}"))
+            pager.append(("◀️ قبلی", f"{route}:{page - 1}"))
         if page + 1 < pages:
-            pager.append(("بعدی »", f"{route}:{page + 1}"))
-        return self._view("NO_REPLY" if no_reply else "بررسی‌های اخیر", lines, pager, [("بازگشت", "ai:history")])
+            pager.append(("▶️ بعدی", f"{route}:{page + 1}"))
+        title = "🔇 NO_REPLY" if no_reply else "📋 بررسی‌های اخیر"
+        return self._view(title, lines, pager, [("🔙 بازگشت", "ai:history")])
 
     async def _history_md(self):
         where, params = self._review_filter()
@@ -461,17 +548,21 @@ class AIPanel:
         h = self.h
         settings = await self.service.settings()
         monthly, daily = settings["monthly_cap"], settings["daily_cap"]
+        thinking = _switch(settings["thinking"])
         return self._view(
-            "تنظیمات هوش مصنوعی",
+            "⚙️ تنظیمات هوش مصنوعی",
             [
-                f"مدل <code>{h._esc(settings['model'])}</code>", f"کلید API {self._key_status()}",
-                f"سقف ماهانه ${h.fa(monthly, 2) if monthly else '—'} · روزانه ${h.fa(daily, 2) if daily else '—'}",
-                f"تفکر {_on(settings['thinking'])} · اتصال {self._connection}",
+                f"🤖 مدل <code>{h._esc(settings['model'])}</code>",
+                f"🔑 کلید API <b>{self._key_status()}</b>",
+                f"💰 سقف روزانه {self._usd(daily) if daily else 'بدون سقف'}",
+                f"💰 سقف ماهانه {self._usd(monthly) if monthly else 'بدون سقف'}",
+                f"🧠 تفکر <b>{thinking}</b>",
+                f"🔌 اتصال <b>{self._connection_status()}</b>",
             ],
-            [("کلید API", "ai:input:ai_key"), ("مدل", "ai:input:ai_model")],
-            [("سقف ماهانه", "ai:input:ai_monthly_cap"), ("سقف روزانه", "ai:input:ai_daily_cap")],
-            [("تفکر روشن/خاموش", "ai:settings:thinking"), ("تست اتصال", "ai:settings:test")],
-            [("بازگشت", "ai:home")],
+            [("🔑 کلید API", "ai:input:ai_key"), ("🤖 مدل", "ai:input:ai_model")],
+            [("💰 سقف ماهانه", "ai:input:ai_monthly_cap"), ("💰 سقف روزانه", "ai:input:ai_daily_cap")],
+            [(f"🧠 تفکر · {thinking}", "ai:settings:thinking"), ("🔌 تست اتصال", "ai:settings:test")],
+            [("🔙 بازگشت", "ai:home")],
         )
 
     async def input_view(self, mode, arg=""):
@@ -494,7 +585,7 @@ class AIPanel:
             self._connection = "ناموفق"
             return f"❌ {self.h._esc(str(error))}"
         self._connection = "موفق"
-        return f"پاسخ آزمایشی\n<blockquote>{self.h._esc(reply)}</blockquote>"
+        return f"🧪 <b>پاسخ آزمایشی</b>\n<blockquote>{self.h._esc(reply)}</blockquote>"
 
     async def _prompt_text(self, message):
         if message.image is None:

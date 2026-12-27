@@ -96,7 +96,7 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         return result.lastrowid
 
     async def usage(self, at, cost):
-        day = at.date().isoformat()
+        day = (at + timedelta(hours=self.store.tz_offset)).date().isoformat()
         with patch.object(ai, "_utcnow", return_value=at.isoformat()):
             await ai.record_usage(
                 self.store, day=day, month=day[:7], prompt_version="v1", model=ai.DEFAULT_MODEL,
@@ -107,6 +107,8 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_home_and_cache_show_ledger_and_attribution(self):
         await self.service.set_setting("enabled", True)
+        await self.service.set_setting("daily_cap", 0.075)
+        await self.service.set_setting("monthly_cap", 0.2)
         ai.write_key(self.key_path, self.SECRET)
         _, version = await self.service.system_prompt()
         await ai.note_cache(self.store, "cache", ai.DEFAULT_MODEL, version, now_epoch=self.NOW.timestamp() - 600)
@@ -131,41 +133,71 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("🧠 مدیریت هوش مصنوعی", "ai:home"),
                       [(b.text, b.callback_data) for row in herald_rows for b in row])
         home, rows, _ = await self.press("ai:home", user=self.FULL_ADMIN)
-        self.assertEqual([[b.text for b in row] for row in rows], [
-            ["حالت پاسخ‌دهی", "روشن/خاموش"], ["پرامپت", "کش و هزینه"], ["تاریخچه", "تنظیمات"],
-            ["بروزرسانی", "بازگشت"],
+        self.assertEqual([[(b.text, b.callback_data) for b in row] for row in rows], [
+            [("🟡 حالت پاسخ‌دهی", "ai:mode"), ("🟢 روشن", "ai:toggle")],
+            [("📝 پرامپت", "ai:prompt"), ("⚡ کش و هزینه", "ai:cache")],
+            [("📊 تاریخچه", "ai:history"), ("⚙️ تنظیمات", "ai:settings")],
+            [("🔄 بروزرسانی", "ai:home"), ("🔙 بازگشت", "h:home")],
         ])
-        for part in (ai.DEFAULT_MODEL, "روشن", "پیشنهادی", "ذخیره شده", "آزمایش نشده", "دریافت‌شده ۶",
-                     "پیشنهادی ۱", "NO_REPLY ۱", "ارسال تأییدشده ۱", "ردشده ۱", "خطا ۱", "۵۰ دقیقه مانده",
-                     "۴۵٫۵٪", "۰٫۰۶۰۰۰۰", "۰٫۱۰۰۰۰۰", "خریداران هوش مصنوعی ۱", "۵۰٫۰٪"):
+        for part in (
+            ai.DEFAULT_MODEL, "🟡 پیشنهاد پاسخ", "🔑 کلید API 🟢 ذخیره شده", "🔌 اتصال 🟡 آزمایش نشده",
+            "📥 دریافتی <b>۶</b>", "🤖 پیشنهادی <b>۱</b>", "🔇 NO_REPLY <b>۱</b>",
+            "✅ تأیید/ارسال <b>۱</b>", "❌ ردشده <b>۱</b>", "⚠️ خطا <b>۱</b>",
+            "⚡ کش 🟢 فعال · ⏳ <b>۵۰ دقیقه مانده</b>",
+            "صرفه‌جویی امروز <b>۴۵٫۵٪</b>  ▰▰▱▱▱",
+            "سقف روزانه <b>$۰٫۰۶۰۰۰۰</b> / <b>$۰٫۰۷۵۰۰۰</b>  ▰▰▰▰▱",
+            "سقف ماهانه <b>$۰٫۱۰۰۰۰۰</b> / <b>$۰٫۲۰۰۰۰۰</b>  ▰▰▰▱▱",
+            "خریداران هوش مصنوعی <b>۱</b>", "سهم از خریداران منتسب <b>۵۰٫۰٪</b>  ▰▰▰▱▱",
+        ):
             self.assertIn(part, home)
         self.assertNotIn(self.SECRET, home)
 
         cache, _, _ = await self.press("ai:cache")
-        for part in (version, "۲۴ ساعت اخیر", "درخواست‌ها ۱", "۵۰۰٬۰۰۰", "۱٬۰۰۰", "۰٫۰۶۰۰۰۰", "۰٫۱۱۰۰۰۰", "۴۵٫۵٪"):
+        for part in (
+            version, "۲۴ ساعت اخیر", "درخواست‌ها <b>۱</b>", "<b>۵۰۰٬۰۰۰</b>", "<b>۱٬۰۰۰</b>",
+            "هزینهٔ واقعی <b>$۰٫۰۶۰۰۰۰</b>", "تخمین بدون کش <b>$۰٫۱۱۰۰۰۰</b>",
+            "صرفه‌جویی <b>۴۵٫۵٪</b>  ▰▰▱▱▱", "هزینهٔ ۷ روز اخیر", "<code>▁▁▁▁▆▁█</code>",
+        ):
             self.assertIn(part, cache)
+
+    async def test_cost_chart_groups_local_days_and_limits_the_window(self):
+        cache, _, _ = await self.press("ai:cache")
+        self.assertIn("<code>▁▁▁▁▁▁▁</code>", cache)
+
+        # With UTC+03:30, the seven-day window starts on Dec 20 at 20:30 UTC.
+        start = (self.NOW - timedelta(days=7)).replace(hour=20, minute=30)
+        await self.usage(start - timedelta(minutes=1), 0.20)
+        await self.usage(start, 0.02)
+        await self.usage(start + timedelta(hours=5), 0.04)
+        await self.usage(start + timedelta(days=6), 0.03)
+        await self.usage(start + timedelta(days=7), 0.40)
+        cache, _, _ = await self.press("ai:cache")
+        self.assertIn("<code>█▁▁▁▁▁▅</code>", cache)
+        self.assertIn("بیشترین هزینهٔ روزانه <b>$۰٫۰۶۰۰۰۰</b>", cache)
 
     async def test_toggle_and_mode_confirmation(self):
         await self.job(1, "suggested")
         await self.review(1, "ready")
         mode, _, _ = await self.press("ai:mode")
-        self.assertIn("حالت فعلی پیشنهادی", mode)
+        self.assertIn("حالت فعلی <b>🟡 پیشنهاد پاسخ</b>", mode)
         _, _, denied = await self.press("ai:mode:auto!")
         self.assertTrue(denied.await_args.args[1])
         mode, _, _ = await self.press("ai:mode:auto")
-        self.assertIn("تأیید حالت خودکار", mode)
+        self.assertIn("⚠️ تأیید حالت خودکار", mode)
         self.assertEqual((await self.service.settings())["mode"], "suggest")
         await self.press("ai:mode:auto!", self.FULL_ADMIN)
         self.assertEqual((await self.service.settings())["mode"], "suggest")
         mode, rows, _ = await self.press("ai:mode:auto!")
-        self.assertIn("حالت فعلی خودکار", mode)
-        self.assertEqual(rows[0][1].text, "✅ خودکار")
+        self.assertIn("حالت فعلی <b>🟢 پاسخ خودکار</b>", mode)
+        self.assertEqual([b.text for row in rows for b in row], ["🟡 پیشنهاد پاسخ", "🟢 پاسخ خودکار", "🔙 بازگشت"])
         self.assertEqual(await self.store.get("ai_send_mode"), "auto")
         await self.press("ai:mode:suggest")
         self.assertEqual(await self.store.get("ai_send_mode"), "suggest")
         for enabled in (True, False):
-            _, _, toast = await self.press("ai:toggle")
+            home, rows, toast = await self.press("ai:toggle")
             self.assertIn("شد", toast.await_args.args[0])
+            self.assertEqual(rows[0][1].text, "🟢 روشن" if enabled else "🔴 خاموش")
+            self.assertIn(f"<b>{rows[0][1].text}</b>", home)
             self.assertEqual(self.control._ai_new_on, enabled)
             self.assertEqual(await self.store.get("ai_new_enabled"), str(int(enabled)))
         row, = await self.store.q("SELECT state FROM ai_reply_reviews")
@@ -189,12 +221,13 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.store.get(f"ai_{setting}"), stored)
         shown, _, _ = await self.press("ai:settings:thinking")
         self.assertIn("custom&lt;model&gt;", shown)
-        self.assertIn("تفکر روشن", shown)
+        self.assertIn("🧠 تفکر <b>🟢 روشن</b>", shown)
 
     async def test_prompt_text_document_download_and_rollback(self):
         initial, _, _ = await self.press("ai:prompt")
         _, old_version = await self.service.system_prompt()
-        self.assertIn(old_version, initial)
+        self.assertIn(f"نسخهٔ فعال <b>{old_version}</b>", initial)
+        self.assertIn("⚡ کش 🟡 هنوز ایجاد نشده", initial)
         await ai.note_cache(self.store, "old-cache", ai.DEFAULT_MODEL, old_version, now_epoch=self.NOW.timestamp())
         text = "  قالب اول\r\n"
         await self.press("ai:input:ai_prompt")
@@ -231,6 +264,7 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
             await self.service.test_connection()
         shown, _, _ = await self.press("ai:settings:test")
         self.assertIn("ناموفق", shown)
+        self.assertIn("🔌 اتصال <b>🔴 ناموفق</b>", shown)
         self.client.chat.assert_not_awaited()
         ai.write_key(self.key_path, self.SECRET)
         await self.press("ai:input:ai_sample")
@@ -238,7 +272,7 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("پاسخ &lt;آزمایشی&gt;", result)
         self.assertIn("قیمت چنده؟", self.client.chat.await_args.args[0]["messages"][1]["content"])
         shown, _, _ = await self.press("ai:settings:test")
-        self.assertIn("اتصال موفق", shown)
+        self.assertIn("🔌 اتصال <b>🟢 موفق</b>", shown)
         self.assertIn("پاسخ آزمایشی", shown)
         self.assertFalse((await self.service.settings())["enabled"])
         await self.service.set_setting("daily_cap", 0.000001)
@@ -249,7 +283,9 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_cache_toggles_change_payload_and_renewal(self):
         ai.write_key(self.key_path, self.SECRET)
         await self.press("ai:toggle")
-        await self.press("ai:cache:toggle")
+        shown, rows, _ = await self.press("ai:cache:toggle")
+        self.assertIn("⚡ کش 🔴 خاموش", shown)
+        self.assertEqual(rows[0][0].text, "🔴 خاموش · کش")
         self.assertEqual(await self.store.get("ai_cache_enabled"), "0")
         await self.service.test_connection()
         payload = self.client.chat.await_args.args[0]
@@ -262,7 +298,9 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cache_control", payload["messages"][0]["content"][0])
         key = payload["prompt_cache_key"]
         due = self.NOW.timestamp() + 3300
-        await self.press("ai:cache:renew")
+        shown, rows, _ = await self.press("ai:cache:renew")
+        self.assertIn("تمدید خودکار <b>🔴 خاموش</b>", shown)
+        self.assertEqual(rows[0][1].text, "🔴 خاموش · تمدید")
         self.assertEqual(await self.store.get("ai_cache_renew"), "0")
         self.assertEqual(await self.service.renew_due(now=due), [])
         await self.press("ai:cache:renew")
@@ -281,13 +319,15 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         await self.review(8, "ready", created=self.NOW - timedelta(days=40), incoming="Old")
         summary, rows, _ = await self.press("ai:history")
         self.assertIn("خریداران هوش مصنوعی", summary)
-        self.assertEqual(len([b for row in rows for b in row]), 4)
+        self.assertEqual([b.text for row in rows for b in row],
+                         ["📋 بررسی‌ها", "🔇 NO_REPLY", "📥 خروجی Markdown", "🔙 بازگشت"])
         listing, rows, _ = await self.press("ai:history:list:0")
         self.assertNotIn("مشتری اول", listing)
         next_page = rows[0][0].callback_data
         self.assertEqual(next_page, "ai:history:list:1")
         listing, _, _ = await self.press(next_page)
         self.assertIn("&lt;مشتری اول&gt;", listing)
+        self.assertIn("✅ ارسال تأییدشده · <b>#۱</b> · <b>۲۰۲۶-۱۲-۲۷ ۱۲:۰۰</b>", listing)
         listing, _, _ = await self.press("ai:history:no_reply:0")
         self.assertIn("پیام 2", listing)
         self.assertNotIn("پیام 3", listing)
@@ -306,8 +346,8 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         _, rows, _ = await self.press("h:aibiz:0")
         self.assertIn(("🧠 هوش مصنوعی", route), [(b.text, b.callback_data) for row in rows for b in row])
         shown, rows, _ = await self.press(route)
-        for value in ("Ravens &lt;Campaign&gt;", "وضعیت فعال", "نوع لید فروش", "محل پاسخ گروه",
-                      "ادامهٔ مکالمه روشن", "پرامپت پیش‌فرض"):
+        for value in ("Ravens &lt;Campaign&gt;", "وضعیت <b>🟢 فعال</b>", "نوع لید <b>🟢 فروش</b>",
+                      "محل پاسخ <b>🟢 گروه</b>", "ادامهٔ مکالمه <b>🟢 روشن</b>", "پرامپت <b>🔵 پیش‌فرض</b>"):
             self.assertIn(value, shown)
         self.assertEqual(rows[-1][0].callback_data, "h:aibiz:0")
 
@@ -334,7 +374,8 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((business["ai_enabled"], business["lead_type"], business["reply_mode"],
                           business["continue_enabled"]), (0, "reseller", "p", 0))
         shown, _, _ = await self.press(route)
-        for value in ("وضعیت غیرفعال", "نوع لید همکاری", "محل پاسخ خصوصی", "ادامهٔ مکالمه خاموش"):
+        for value in ("وضعیت <b>🔴 غیرفعال</b>", "نوع لید <b>🟢 همکاری</b>",
+                      "محل پاسخ <b>🟢 خصوصی</b>", "ادامهٔ مکالمه <b>🔴 خاموش</b>"):
             self.assertIn(value, shown)
 
     async def test_business_prompt_upload_test_replace_and_reset(self):
@@ -366,7 +407,7 @@ class AIPanelTests(unittest.IsolatedAsyncioTestCase):
         row, = await self.store.q("SELECT state FROM ai_cache WHERE key=?", (key,))
         self.assertEqual(row["state"], "stale")
         shown, _, _ = await self.press(f"{route}:prompt:default")
-        self.assertIn("پرامپت پیش‌فرض", shown)
+        self.assertIn("پرامپت <b>🔵 پیش‌فرض</b>", shown)
         self.assertIsNone((await self.store.lead_ai_business(1))["prompt_template"])
 
     async def test_limited_stranger_and_group_callbacks_are_denied(self):
