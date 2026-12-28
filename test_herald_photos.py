@@ -3,6 +3,7 @@ import asyncio
 import os
 import tempfile
 import time
+import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
@@ -19,6 +20,45 @@ HOUR = 3600
 
 def ref(name):
     return h.photo_ref(Path(name))
+
+
+class MediaDirectoryTests(unittest.TestCase):
+    def test_media_defaults_to_db_parent_after_loading_env(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {}, clear=True):
+            code = Path(folder)
+            state = code / "state"
+            voice = state / "voices" / "v1.ogg"
+            voice.parent.mkdir(parents=True)
+            voice.write_bytes(b"OggS")
+            (code / ".env").write_text(f"DB_PATH={state / 'herald.db'}\n", encoding="utf-8")
+            with patch.object(h, "HERE", code):
+                self.assertEqual(h.photo_folder(3), code / "photos" / "acc_3")
+                self.assertEqual(h.list_voices(), [])
+                h.load_env()
+                self.assertEqual(h.photo_folder(3), state / "photos" / "acc_3")
+                self.assertEqual(h.list_voices(), [voice])
+                self.assertEqual(h.pick_voice(), voice)
+
+    def test_media_environment_overrides(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            photos = root / "custom-photos"
+            voice = root / "custom-voices" / "v1.ogg"
+            voice.parent.mkdir()
+            voice.write_bytes(b"OggS")
+            with patch.dict(os.environ, {
+                "DB_PATH": str(root / "herald.db"),
+                "HERALD_PHOTOS_DIR": str(photos),
+                "HERALD_VOICES_DIR": str(voice.parent),
+            }):
+                self.assertEqual(h.photo_folder(0), photos / "global")
+                self.assertEqual(h.list_voices(), [voice])
+
+    def test_photos_module_override_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.dict(os.environ, {"HERALD_PHOTOS_DIR": str(root / "env")}), patch.object(h, "PHOTOS_DIR", root):
+                self.assertEqual(h.photo_folder(0), root / "global")
 
 
 class PhotoCase(SpecCase):
@@ -233,6 +273,23 @@ class PanelTests(PhotoCase):
 
     async def upload(self, *files):
         await asyncio.gather(*(self.control.feed_message(m) for m in self.files(*files)))
+
+    async def test_saved_photo_survives_code_dir_change(self):
+        root = self.root.parent
+        state = root / "state"
+        old_release = root / "old-release"
+        new_release = root / "new-release"
+        for folder in (state, old_release, new_release):
+            folder.mkdir()
+        message, = self.files(("photo.jpg", JPG))
+        with patch.dict(os.environ, {"DB_PATH": str(state / "herald.db")}, clear=True), patch.object(h, "PHOTOS_DIR", None):
+            with patch.object(h, "HERE", old_release):
+                self.assertTrue(await self.control.save_photo(message, self.account_id))
+                saved, = h.list_photos(self.account_id)
+                self.assertEqual(saved.parent, state / "photos" / f"acc_{self.account_id}")
+            with patch.object(h, "HERE", new_release):
+                self.assertEqual(h.list_photos(self.account_id), [saved])
+                self.assertEqual(saved.read_bytes(), JPG)
 
     async def test_album_upload(self):
         _, buttons, _ = await self.press("h:accs")

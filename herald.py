@@ -46,7 +46,6 @@ import asyncio
 import base64
 import gc
 import hashlib
-import pathlib
 import html
 import io
 import ipaddress
@@ -3804,17 +3803,32 @@ async def pick_text(store: Store, chat_id: int | None = None) -> sqlite3.Row | N
     return random.choice([t for t in texts if text_sends(t) <= fewest + 1])
 
 
-VOICES_DIR = pathlib.Path(__file__).parent / "voices"
+def _media_dir(name: str, env_var: str, override: Path | None) -> Path:
+    if override is not None:
+        return override
+    configured = os.getenv(env_var)
+    if configured:
+        return Path(configured).expanduser()
+    return Path(os.getenv("DB_PATH", str(HERE / "herald.db"))).expanduser().parent / name
+
+
+VOICES_DIR: Path | None = None
 VOICE_EXT = {".ogg", ".oga", ".opus"}
+
+
+def _voices_dir() -> Path:
+    return _media_dir("voices", "HERALD_VOICES_DIR", VOICES_DIR)
+
 
 def pick_voice():
     """یکی از ویس‌های پوشه را تصادفی برمی‌دارد."""
-    if not VOICES_DIR.is_dir():
+    folder = _voices_dir()
+    if not folder.is_dir():
         return None
-    files = [f for f in VOICES_DIR.iterdir() if f.suffix.lower() in VOICE_EXT]
+    files = [f for f in folder.iterdir() if f.suffix.lower() in VOICE_EXT]
     return random.choice(files) if files else None
 
-PHOTOS_DIR = HERE / "photos"
+PHOTOS_DIR: Path | None = None
 PHOTO_MAX_BYTES = 10 * 1024 * 1024
 PHOTO_MAGIC = {".jpg": b"\xff\xd8\xff", ".png": b"\x89PNG\r\n\x1a\n"}
 PHOTO_GAP_HOURS = (24, 80)          # random time between two photos of an account
@@ -3824,9 +3838,10 @@ PHOTO_RETRY = 6 * 3600              # after a failure that says nothing about th
 
 def photo_folder(account_id: int, create: bool = False) -> Path:
     """The photos of one account; 0 is the shared pool."""
-    folder = PHOTOS_DIR / (f"acc_{account_id}" if account_id else "global")
+    root = _media_dir("photos", "HERALD_PHOTOS_DIR", PHOTOS_DIR)
+    folder = root / (f"acc_{account_id}" if account_id else "global")
     if create:
-        for path in (PHOTOS_DIR, folder):
+        for path in (root, folder):
             path.mkdir(mode=0o700, exist_ok=True)
             path.chmod(0o700)
     return folder
@@ -11655,11 +11670,12 @@ class Control:
             await m.answer(f"❌ ذخیره نشد: {str(e)[:150]}")
 
     async def save_voice(self, message: Message) -> Path:
-        VOICES_DIR.mkdir(exist_ok=True)
+        folder = _voices_dir()
+        folder.mkdir(exist_ok=True)
         n = 1
-        while (VOICES_DIR / f"v{n}.ogg").exists():
+        while (folder / f"v{n}.ogg").exists():
             n += 1
-        dest = VOICES_DIR / f"v{n}.ogg"
+        dest = folder / f"v{n}.ogg"
         await self.bot.download(message, destination=dest)
         return dest
 
@@ -11698,8 +11714,8 @@ class Control:
         if len(parts) < 2:
             await m.answer("مثال: /delvoice v1.ogg")
             return
-        name = pathlib.Path(parts[1].strip()).name
-        target = VOICES_DIR / name
+        name = Path(parts[1].strip()).name
+        target = _voices_dir() / name
         if not target.exists() or target.suffix.lower() not in VOICE_EXT:
             await m.answer("پیدا نشد. لیست: /voices")
             return
@@ -11851,9 +11867,10 @@ def _short(text: str | None, n: int) -> str:
 
 
 def list_voices() -> list[Path]:
-    if not VOICES_DIR.is_dir():
+    folder = _voices_dir()
+    if not folder.is_dir():
         return []
-    return sorted(f for f in VOICES_DIR.iterdir() if f.suffix.lower() in VOICE_EXT)
+    return sorted(f for f in folder.iterdir() if f.suffix.lower() in VOICE_EXT)
 
 
 def _b(text: str, data: str) -> InlineKeyboardButton:
@@ -13668,7 +13685,7 @@ class Panel:
         name = ":".join(args)
         if not _SAFE_FILE.match(name):
             return None
-        path = VOICES_DIR / name
+        path = _voices_dir() / name
         return path if path.is_file() and path.suffix.lower() in VOICE_EXT else None
 
     async def r_voices(self, cq, args) -> View:
