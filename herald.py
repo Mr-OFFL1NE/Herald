@@ -4048,6 +4048,10 @@ def compute_speed(account: Any, posts: int, events: dict[str, int], st: "Setting
     share = sp.rate / max(1, st.get("kick_limit"))
     if events.get("kick") or group_mutes:
         share = max(share, HEALTH_LEVELS[0][0])
+    # High posting volume should not dilute Telegram's anti-spam signal.
+    peerfloods = events.get("peerflood", 0)
+    if peerfloods:
+        share = max(share, HEALTH_LEVELS[min(peerfloods, 2)][0])
     for i, (limit, factor, _) in enumerate(HEALTH_LEVELS):
         if share < limit:
             sp.health = i
@@ -5170,6 +5174,7 @@ class Poster:
                         return True
                     if state == "free":
                         log.warning("SpamBot reports account %s is free after %s", self.account_id, type(e).__name__)
+                        await self._event("peerflood")
                         return False
             seconds = self.LIMIT_PAUSE
             kind = "peerflood"

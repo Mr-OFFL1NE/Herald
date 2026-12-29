@@ -8,11 +8,14 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
-from telethon.errors import FloodWaitError, PeerFloodError, RPCError
-from telethon.tl import functions
+from telethon.errors import (
+    FloodWaitError, InputUserDeactivatedError, PeerFloodError, RPCError,
+    UserDeactivatedError, UserIsBlockedError, UserPrivacyRestrictedError, YouBlockedUserError,
+)
+from telethon.tl import functions, types
 
 import herald as h
-from test_herald_spec import GROUP, SpecCase, run_loop
+from test_herald_spec import BUYER, GROUP, SpecCase, run_loop
 
 FREE = "Good news, no limits are currently applied to your account. You're free as a bird!"
 LIMITED = "Unfortunately, your account is now limited until 4 Dec 2090, 12:30 UTC."
@@ -203,6 +206,35 @@ class BioTests(PacingCase):
         self.assertEqual(self.steps, ["bio"])
 
 
+class PeerFloodSpeedTests(PacingCase):
+    async def test_peer_flood_slows_even_a_high_volume_account(self):
+        account = await self.store.account(self.account_id)
+        for count, pct, health in ((1, 50, "پرخطر"), (2, 25, "بحرانی")):
+            with self.subTest(count=count):
+                speed = h.compute_speed(account, 500, {"peerflood": count}, self.st)
+                self.assertEqual((speed.pct, speed.health_name), (pct, health))
+
+    async def test_speed_recovers_when_peer_flood_ages_out(self):
+        await self.store.add_event(self.account_id, "peerflood")
+        self.assertEqual((await self.mgr.refresh_speed(self.account_id)).pct, 50)
+        await self.store.ex("UPDATE account_events SET at=? WHERE account_id=?",
+                            (self.ago(hours=25), self.account_id))
+        self.assertEqual(await self.store.account_health_inputs(self.account_id), (0, {}))
+        await run_loop(self.mgr.speed_loop(), 2)
+        self.assertEqual((self.poster.speed.pct, self.poster.speed.health_name), (100, "عالی"))
+
+    async def test_peer_flood_preserves_manual_speed_and_disabled_auto_brake(self):
+        events = {"peerflood": 2}
+        account = dict(await self.store.account(self.account_id))
+        manual = dict(account, speed_mode="manual", speed_pct=80)
+        speed = h.compute_speed(manual, 500, events, self.st)
+        self.assertEqual((speed.mode, speed.pct), ("manual", 80))
+
+        await self.st.set("auto_brake", 0)
+        speed = h.compute_speed(account, 500, events, self.st)
+        self.assertEqual((speed.health_factor, speed.factor), (1.0, 1.0))
+
+
 class SpamBotTests(PacingCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -239,8 +271,6 @@ class SpamBotTests(PacingCase):
     async def assert_no_hold(self):
         self.assertEqual(self.poster.limited_until, 0)
         self.assertEqual(await self.hold_until(), 0)
-        self.assertEqual(await self.events(), [])
-        self.poster.notify.assert_not_awaited()
 
     async def assert_hold(self, deadline, *, notice="ارسال ۶ ساعت متوقف شد"):
         self.assertAlmostEqual(await self.hold_until(), deadline, delta=1)
@@ -272,37 +302,61 @@ class SpamBotTests(PacingCase):
         self.assertEqual(self.poster.advertise_guard(), h.ACCOUNT_LIMITED)
         self.assertEqual(await self.hold_until(), LIMIT_END)
         await self.assert_hold(LIMIT_END, notice="تا پایان محدودیت")
+        self.assertEqual((self.poster.speed.pct, self.poster.speed.health_name), (50, "پرخطر"))
         self.poster.notify.assert_awaited_once()
         self.assertIn("محدود", (await self.panel.v_account(self.account_id)).text)
 
-    async def test_private_peer_flood_on_a_free_account_leaves_sending_enabled(self):
+    async def test_private_peer_flood_on_a_free_account_slows_but_leaves_sending_enabled(self):
         async def answer():
             await self.assert_no_hold()
+            self.assertEqual(await self.events(), [])
+            self.poster.notify.assert_not_awaited()
             return NS(raw_text=FREE)
 
         self.chat.get_response.side_effect = answer
-        error = PeerFloodError(None)
+        request = functions.messages.SendMessageRequest(types.InputPeerUser(BUYER, 1), "سلام")
+        self.client.send_message.side_effect = PeerFloodError(request)
         with patch.object(h.log, "disabled", False), self.assertLogs("herald", level="WARNING") as logs:
-            self.assertFalse(await self.poster._account_send_error(error))
-        self.assertIn("is free after PeerFloodError", logs.output[0])
-
-        self.client.send_message.side_effect = error
-        reason = await self.mgr.send_reply(self.lead, "سلام", "p")
+            reason = await self.mgr.send_reply(self.lead, "سلام", "p")
+        self.assertIn("is free after PeerFloodError", "\n".join(logs.output))
         self.assertEqual(reason, h.REPLY_ERRORS["PeerFloodError"])
         self.assertFalse(h.is_account_reply_failure(reason))
-        self.assertEqual(self.asked, ["SpamBot", "SpamBot"])
+        self.assertEqual(self.asked, ["SpamBot"])
+        self.client.send_message.assert_awaited_once()
         await self.assert_no_hold()
+        self.assertEqual(await self.events(), ["peerflood"])
+        self.assertEqual((self.poster.speed.pct, self.poster.speed.health_name), (50, "پرخطر"))
+        self.poster.notify.assert_awaited_once()
+        self.assertIn("سرعتش خودکار به ۵۰٪ کم شد", self.poster.notify.await_args.args[0])
         self.assertEqual(self.poster.advertise_guard(), "")
 
         self.client.send_message.side_effect = None
-        self.assertIsNone(await self.mgr.send_reply(self.lead, "سلام", "g"))
+        for mode in ("p", "g"):
+            self.assertIsNone(await self.mgr.send_reply(self.lead, "سلام", mode))
         self.assertEqual(await self.post(), (True, ""))
 
-    async def test_frozen_method_error_also_checks_spambot(self):
-        error = RPCError(None, "FROZEN_METHOD_INVALID", 403)
-        self.assertFalse(await self.poster._account_send_error(error))
-        self.assertEqual(self.asked, ["SpamBot"])
-        await self.assert_no_hold()
+    async def test_peer_flood_and_frozen_method_on_a_free_account_do_not_require_a_hold(self):
+        errors = (PeerFloodError(None), RPCError(None, "FROZEN_METHOD_INVALID", 403))
+        for count, error in enumerate(errors, start=1):
+            with self.subTest(error=error):
+                self.assertFalse(await self.poster._account_send_error(error))
+                self.assertEqual(self.asked, ["SpamBot"] * count)
+                await self.assert_no_hold()
+                self.assertEqual(await self.events(), ["peerflood"] * count)
+
+    async def test_private_contact_refusals_do_not_brake_or_hold_the_account(self):
+        errors = (UserPrivacyRestrictedError(None), YouBlockedUserError(None), UserIsBlockedError(None),
+                  InputUserDeactivatedError(None), UserDeactivatedError(None), LookupError())
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                self.client.send_message.side_effect = error
+                reason = await self.mgr.send_reply(self.lead, "سلام", "p", allow_fallback=False)
+                self.assertEqual(reason, h.REPLY_ERRORS[type(error).__name__])
+                await self.assert_no_hold()
+                self.assertEqual(await self.events(), [])
+                self.assertEqual(self.poster.speed.pct, 100)
+        self.assertEqual(self.asked, [])
+        self.poster.notify.assert_not_awaited()
 
     async def test_limited_answer_without_date_holds_for_six_hours(self):
         self.answer("Your account is limited.")
@@ -356,11 +410,14 @@ class SpamBotTests(PacingCase):
         self.assertEqual(await asyncio.gather(scheduled, triggered), ["free", False])
         self.assertEqual(asked_while_pending, ["SpamBot"])
         await self.assert_no_hold()
+        self.assertEqual(await self.events(), ["peerflood"])
+        self.poster.notify.assert_awaited_once()
 
     async def test_flood_wait_holds_for_its_wait_without_checking_spambot(self):
-        now = time.time()
+        now, monotonic = time.time(), time.monotonic()
         self.assertTrue(await self.poster._account_send_error(FloodWaitError(None, capture=30)))
         self.assertEqual(self.asked, [])
+        self.assertAlmostEqual(self.poster.limited_until, monotonic + 35, delta=1)
         self.assertAlmostEqual(await self.hold_until(), now + 35, delta=1)
         self.assertEqual(await self.events(), ["flood"])
 

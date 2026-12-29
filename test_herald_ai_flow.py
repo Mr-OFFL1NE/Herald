@@ -467,13 +467,19 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         row = await self.queue(business_id=await self.business(lead_type="reseller"))
         waiting = await self.queue(message_id=2)
         self.poster.on_limit_check = AsyncMock(return_value="free")
+        self.poster.on_event = self.mgr.refresh_speed
         self.client.send_message.side_effect = [PeerFloodError(None), SimpleNamespace(id=500)]
         with self.assertLogs("herald", level="WARNING"):
             await self.run_review_iteration()
         self.assertEqual((await self.review(row["id"]))["state"], "failed")
         self.assertEqual(self.client.send_message.await_args.args[0], self.private_peer)
         self.assertEqual(self.client.send_message.await_count, 1)
-        self.assertIn(herald.REPLY_ERRORS["PeerFloodError"], self.bot.send_message.await_args.args[1])
+        notices = [call.args[1] for call in self.bot.send_message.await_args_list]
+        self.assertEqual(len(notices), 2)
+        self.assertEqual(sum(herald.REPLY_ERRORS["PeerFloodError"] in notice for notice in notices), 1)
+        self.assertEqual(sum("وضعیت «پرخطر»" in notice for notice in notices), 1)
+        self.assertEqual(await self.store.account_health_inputs(self.poster.account_id), (0, {"peerflood": 1}))
+        self.assertEqual(self.poster.speed.health_factor, 0.5)
         await self.assert_reply_backoff(count=0, until=0, rounds=0)
         await self.run_review_iteration()
         self.assertEqual((await self.review(waiting["id"]))["state"], "sent")
