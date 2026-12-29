@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Awaitable, Callable, Iterator
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
@@ -4146,6 +4146,8 @@ def reply_error_text(e: Exception) -> str:
     name = type(e).__name__
     if name in REPLY_ERRORS:
         return REPLY_ERRORS[name]
+    if name == "FrozenMethodInvalidError" or (isinstance(e, RPCError) and e.message == "FROZEN_METHOD_INVALID"):
+        return "تلگرام اجازهٔ ارسال این پیام را نداد."
     seconds = getattr(e, "seconds", None)
     if name == "SlowModeWaitError" and seconds:
         return f"گروه حالت آهسته دارد؛ {seconds} ثانیه دیگر امتحان کن."
@@ -4160,7 +4162,6 @@ def is_account_reply_failure(error: str) -> bool:
                   "اکانت این گفتگو آنلاین نیست.", "اکانتی که این پیام را دیده الان وصل نیست.")
         or "محدودیت تلگرام" in error
         or error.startswith(("⏳ تلگرام", "⛔️ تلگرام", "تلگرام ارسال را رد کرد"))
-        or "برای پیام دادن به افراد ناشناس محدود کرده" in error
     )
 
 
@@ -4312,6 +4313,8 @@ class Poster:
         self.speed = Speed()            # recomputed by Accounts.refresh_speed
         self._checks: set[asyncio.Task] = set()  # "is my post still there?" checks
         self.limited_until = 0.0  # monotonic; Telegram-imposed wait
+        self.on_limit_check: Callable[[], Awaitable[str]] | None = None
+        self._spambot_lock = asyncio.Lock()  # Telethon allows one conversation per chat
         self.reply_paused_until = 0.0  # Unix timestamp; reply backoff survives restarts
         self.rest_until = 0.0     # Unix timestamp; account rest survives restarts
         self._next_post_at = 0.0
@@ -4346,6 +4349,8 @@ class Poster:
         try:
             is_peer = getattr(chat_id, "SUBCLASS_OF_ID", None) == tl_types.InputPeerSelf.SUBCLASS_OF_ID
             peer = chat_id if is_peer else await self.client.get_input_entity(chat_id)
+            if self.limited_until > time.monotonic():
+                return
             await self.client(functions.messages.SetTypingRequest(peer, tl_types.SendMessageTypingAction()))
         except Exception:  # noqa: BLE001
             log.debug("typing status not sent", exc_info=True)
@@ -4353,7 +4358,7 @@ class Poster:
         await sleep(self.typing_delay(text))
 
     async def _event(self, kind: str, chat_id: int | None = None,
-                     restriction_until: datetime | None = None) -> None:
+                     restriction_until: datetime | None = None, *, notify_speed: bool = True) -> None:
         """Record a confirmed restriction and recompute account health."""
         rest_until = await self.store.add_event(
             self.account_id, kind, chat_id, restriction_until,
@@ -4367,7 +4372,7 @@ class Poster:
             await self.store.blame_last_post(chat_id)  # shows up in the text's numbers
         if self.on_event:
             try:
-                await self.on_event(self.account_id)
+                await self.on_event(self.account_id, notify=notify_speed)
             except Exception:
                 log.warning("speed refresh failed", exc_info=True)
 
@@ -5145,7 +5150,7 @@ class Poster:
     LIMIT_PAUSE = 6 * 3600
     GROUP_BAN_PAUSE = 90 * 60
 
-    async def _account_send_error(self, e: Exception) -> bool:
+    async def _account_send_error(self, e: Exception, *, check_limit: bool = True) -> bool:
         if isinstance(e, FloodWaitError):
             seconds = e.seconds + 5
             kind = "flood"
@@ -5155,6 +5160,17 @@ class Poster:
             or type(e).__name__ == "FrozenMethodInvalidError"
             or (isinstance(e, RPCError) and e.message == "FROZEN_METHOD_INVALID")
         ):
+            if check_limit and self.on_limit_check is not None:
+                try:
+                    state = await self.on_limit_check()
+                except Exception as error:
+                    log.warning("SpamBot check of account %s failed (%s)", self.account_id, type(error).__name__)
+                else:
+                    if state == "limited":
+                        return True
+                    if state == "free":
+                        log.warning("SpamBot reports account %s is free after %s", self.account_id, type(e).__name__)
+                        return False
             seconds = self.LIMIT_PAUSE
             kind = "peerflood"
             message = "⛔️ تلگرام ارسال این اکانت را محدود کرد. ارسال ۶ ساعت متوقف شد. وضعیت را در @SpamBot ببین."
@@ -5404,6 +5420,8 @@ class Poster:
         return "duplicate", f"↪️ «{owner['label'] if owner else 'اکانت دیگر'}» از قبل در این گروه است"
 
     async def _join_channel_source(self, source: sqlite3.Row) -> None:
+        if self.limited_until > time.monotonic():
+            return
         link = source["link"]
         account_id = self.account_id
         pending = source["status"] == "pending"
@@ -5439,7 +5457,7 @@ class Poster:
                 if entity is not None:
                     await check_owner(entity)
                 if not isinstance(check, tl_types.ChatInviteAlready):
-                    if not pending:
+                    if not pending or self.limited_until > time.monotonic():
                         return
                     try:
                         result = await self.client(functions.messages.ImportChatInviteRequest(invite))
@@ -5459,6 +5477,8 @@ class Poster:
                         return
                     if await self.store.active_channel_source(tg_utils.get_peer_id(entity), kind=source["kind"]) is not None:
                         raise SourceRefused(source_duplicate_text(source["kind"]))
+                    if self.limited_until > time.monotonic():
+                        return
                     try:
                         await self.client(functions.channels.JoinChannelRequest(entity))
                         joined = True
@@ -5539,6 +5559,8 @@ class Poster:
                     already_member = True
                 updates = None
                 if not already_member:
+                    if self.limited_until > time.monotonic():
+                        return
                     try:
                         updates = await self.client(functions.messages.ImportChatInviteRequest(invite_hash))
                     except UserAlreadyParticipantError:
@@ -5580,6 +5602,8 @@ class Poster:
                     and known is not None and not known["left_at"] and known["account_id"] == acc
                 )
                 if not already_member:
+                    if self.limited_until > time.monotonic():
+                        return
                     try:
                         await self.client(functions.channels.JoinChannelRequest(entity))
                     except UserAlreadyParticipantError:
@@ -6316,6 +6340,7 @@ class Accounts:
         self._apply_pause(poster)
 
         poster.on_event = self.refresh_speed
+        poster.on_limit_check = lambda: self.check_spambot(account_id)
         poster.me_id = me.id
         await self.refresh_speed(account_id, notify=False)
         await poster.restore_post_gap()
@@ -7455,6 +7480,8 @@ class Accounts:
             with poster.sending():  # a proxy change waits for it
                 async with asyncio.timeout(self.PHOTO_TIMEOUT):
                     file = await poster.client.upload_file(str(photo))
+                    if poster.limited_until > time.monotonic():
+                        return False, ACCOUNT_LIMITED
                     await poster.client(functions.photos.UploadProfilePhotoRequest(file=file))
         except Exception as error:
             cause = type(error).__name__
@@ -7517,6 +7544,8 @@ class Accounts:
             return False, "این اکانت الان وصل نیست."
         if account_id in self._name_changes or poster.switching:
             return False, "کار قبلی روی این اکانت هنوز تمام نشده."
+        if poster.limited_until > time.monotonic():
+            return False, ACCOUNT_LIMITED
         self._name_changes.add(account_id)
         try:
             with poster.sending():  # a proxy change waits for it
@@ -7556,23 +7585,24 @@ class Accounts:
         state, until = "error", None
         try:
             with poster.sending():  # a proxy change waits for it
-                async with asyncio.timeout(self.SPAMBOT_TIMEOUT):
+                async with poster._spambot_lock, asyncio.timeout(self.SPAMBOT_TIMEOUT):
                     async with poster.client.conversation(SPAMBOT, timeout=self.SPAMBOT_TIMEOUT) as chat:
                         await chat.send_message("/start")
                         answer = await chat.get_response()
             state, until = read_spambot(answer.raw_text or "")
         except Exception as error:
             log.warning("SpamBot check of account %s failed (%s)", account_id, type(error).__name__)
-            await poster._account_send_error(error)
+            await poster._account_send_error(error, check_limit=False)
         before = (await self.spambot_info(account_id)).get("state")
-        await self.store.set(f"spambot:{account_id}", json.dumps({"at": time.time(), "state": state, "until": until}))
+        now = time.time()
+        await self.store.set(f"spambot:{account_id}", json.dumps({"at": now, "state": state, "until": until}))
         if state == "limited":
-            seconds = max(60.0, until - time.time()) if until else Poster.LIMIT_PAUSE
+            deadline = until if until is not None else now + Poster.LIMIT_PAUSE
             log.warning("SpamBot: account %s is limited", account_id)
-            poster.limited_until = max(poster.limited_until, time.monotonic() + seconds)
-            await self.store.hold_account_sends(account_id, time.time() + seconds)
+            poster.limited_until = max(poster.limited_until, time.monotonic() + (deadline - now))
+            await self.store.hold_account_sends(account_id, deadline)
             if before != "limited":
-                await poster._event("peerflood")
+                await poster._event("peerflood", notify_speed=False)
                 await poster._say("⛔️ @SpamBot می‌گوید این اکانت محدود است. ارسالش تا پایان محدودیت متوقف شد.")
         elif state == "free" and before == "limited":
             await poster._say("✅ @SpamBot می‌گوید این اکانت دیگر محدود نیست.")
@@ -7584,9 +7614,10 @@ class Accounts:
         """Check the account whose last check is the oldest, if it is due."""
         if self.memory.level != "ok":
             return
+        now = time.monotonic()
         due = []
         for account_id, poster in self.posters.items():
-            if poster.online and poster.enabled and not poster.switching:
+            if poster.online and poster.enabled and not poster.switching and poster.limited_until <= now:
                 at = (await self.spambot_info(account_id)).get("at", 0)
                 if at + SPAMBOT_EVERY <= time.time():
                     due.append((at, account_id))
@@ -10639,12 +10670,15 @@ class Control:
                 await asyncio.sleep(random.uniform(2, 4))
                 request = functions.messages.SetTypingRequest(peer, tl_types.SendMessageTypingAction())
                 with suppress(Exception):
-                    await poster.client(request)
+                    if poster.limited_until <= time.monotonic():
+                        await poster.client(request)
                 started = time.monotonic()
 
                 async def keep_typing():
                     while True:
                         await asyncio.sleep(3)
+                        if poster.limited_until > time.monotonic():
+                            return
                         with suppress(Exception):
                             await poster.client(request)
 

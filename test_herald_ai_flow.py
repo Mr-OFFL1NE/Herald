@@ -1,6 +1,7 @@
 import asyncio
 import time
 import unittest
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -425,15 +426,57 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         row = await self.queue()
         waiting = await self.queue(message_id=2)
         self.client.send_message.side_effect = PeerFloodError(request=None)
+        chat = AsyncMock()
+        chat.get_response.return_value = SimpleNamespace(raw_text="Your account is limited until 4 Dec 2090, 12:30 UTC.")
+
+        @asynccontextmanager
+        async def conversation(*args, **kwargs):
+            yield chat
+
+        account_id = self.poster.account_id
+        self.client.conversation = conversation
+        self.poster.on_limit_check = lambda: self.mgr.check_spambot(account_id)
+        self.poster.notify = self.control.say
         with self.assertLogs("herald", level="WARNING"):
             await self.run_review_iteration()
-        await self.run_review_iteration()
+        for _ in range(2):
+            await self.run_review_iteration()
         self.assertEqual((await self.review(row["id"]))["state"], "failed")
         self.assertEqual((await self.review(waiting["id"]))["state"], "queued")
+        self.assertFalse(await self.store.q("SELECT 1 FROM ai_lead_jobs WHERE message_id=2"))
         await self.assert_reply_backoff(count=1, until=0, rounds=0)
         self.client.send_message.assert_awaited_once()
+        chat.send_message.assert_awaited_once_with("/start")
         notices = [call.args[1] for call in self.bot.send_message.await_args_list]
         self.assertEqual(sum("آماده نشد" in notice for notice in notices), 1)
+        self.assertEqual(sum("تا پایان محدودیت" in notice for notice in notices), 1)
+        self.assertEqual(len(notices), 2)
+
+        account = await self.store.account(account_id)
+        self.client.send_message.side_effect = None
+        self.bot.send_message.reset_mock()
+        with patch.object(herald, "time", wraps=time) as clock:
+            clock.time.return_value = account["send_blocked_until"] + 1
+            clock.monotonic.return_value = self.poster.limited_until + 1
+            await self.run_review_iteration()
+        self.assertEqual((await self.review(waiting["id"]))["state"], "sent")
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_private_peer_flood_on_a_free_account_does_not_count_towards_backoff(self):
+        await self.enable("auto")
+        row = await self.queue(business_id=await self.business(lead_type="reseller"))
+        waiting = await self.queue(message_id=2)
+        self.poster.on_limit_check = AsyncMock(return_value="free")
+        self.client.send_message.side_effect = [PeerFloodError(None), SimpleNamespace(id=500)]
+        with self.assertLogs("herald", level="WARNING"):
+            await self.run_review_iteration()
+        self.assertEqual((await self.review(row["id"]))["state"], "failed")
+        self.assertEqual(self.client.send_message.await_args.args[0], self.private_peer)
+        self.assertEqual(self.client.send_message.await_count, 1)
+        self.assertIn(herald.REPLY_ERRORS["PeerFloodError"], self.bot.send_message.await_args.args[1])
+        await self.assert_reply_backoff(count=0, until=0, rounds=0)
+        await self.run_review_iteration()
+        self.assertEqual((await self.review(waiting["id"]))["state"], "sent")
 
     async def test_reply_paused_account_does_not_hold_up_another_account(self):
         await self.enable()
