@@ -1,12 +1,14 @@
 """Acceptance tests for the limits on ads and the @SpamBot check. Nothing here reaches Telegram."""
+import asyncio
 import json
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from telethon.errors import FloodWaitError, PeerFloodError
+from telethon.errors import FloodWaitError, PeerFloodError, RPCError
 from telethon.tl import functions
 
 import herald as h
@@ -14,6 +16,7 @@ from test_herald_spec import GROUP, SpecCase, run_loop
 
 FREE = "Good news, no limits are currently applied to your account. You're free as a bird!"
 LIMITED = "Unfortunately, your account is now limited until 4 Dec 2090, 12:30 UTC."
+LIMIT_END = datetime(2090, 12, 4, 12, 30, tzinfo=timezone.utc).timestamp()
 
 
 class PacingCase(SpecCase):
@@ -203,7 +206,14 @@ class BioTests(PacingCase):
 class SpamBotTests(PacingCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        self.poster.notify = AsyncMock(return_value=True)
+        self.client.is_connected = Mock(return_value=True)
+        self.client.get_me.return_value = NS(id=42)
+        self.client.add_event_handler = Mock()
+        with patch.object(self.mgr, "_run_account", AsyncMock()):
+            self.assertTrue(await self.mgr._start_account(await self.store.account(self.account_id), self.poster, True))
+            await self.mgr._tasks[self.account_id]
+        self.poster.typing_sleep = AsyncMock()
+        self.client.reset_mock()
         self.chat = AsyncMock()
         self.asked = []
 
@@ -220,9 +230,27 @@ class SpamBotTests(PacingCase):
     async def check(self):
         return await self.mgr.check_spambot(self.account_id)
 
+    async def hold_until(self):
+        return (await self.store.account(self.account_id))["send_blocked_until"]
+
+    async def events(self):
+        return [row["kind"] for row in await self.store.q("SELECT kind FROM account_events")]
+
+    async def assert_no_hold(self):
+        self.assertEqual(self.poster.limited_until, 0)
+        self.assertEqual(await self.hold_until(), 0)
+        self.assertEqual(await self.events(), [])
+        self.poster.notify.assert_not_awaited()
+
+    async def assert_hold(self, deadline, *, notice="ارسال ۶ ساعت متوقف شد"):
+        self.assertAlmostEqual(await self.hold_until(), deadline, delta=1)
+        self.assertAlmostEqual(self.poster.limited_until - time.monotonic(), deadline - time.time(), delta=1)
+        self.assertEqual(await self.events(), ["peerflood"])
+        notices = [call.args[0] for call in self.poster.notify.await_args_list]
+        self.assertEqual(sum(notice in message for message in notices), 1)
+
     def test_answers(self):
-        end = datetime(2090, 12, 4, 12, 30, tzinfo=timezone.utc).timestamp()
-        for text, expected in ((FREE, ("free", None)), (LIMITED, ("limited", end)),
+        for text, expected in ((FREE, ("free", None)), (LIMITED, ("limited", LIMIT_END)),
                                ("Your account is limited.", ("limited", None)),
                                ("پاسخی دیگر", ("unknown", None)), ("", ("unknown", None))):
             with self.subTest(text):
@@ -238,14 +266,142 @@ class SpamBotTests(PacingCase):
 
     async def test_limited_account_stops_and_is_reported_once(self):
         self.answer(LIMITED)
-        self.assertEqual([await self.check(), await self.check()], ["limited", "limited"])
+        self.assertTrue(await self.poster._account_send_error(PeerFloodError(None)))
+        self.assertEqual(self.asked, ["SpamBot"])
+        self.assertEqual(await self.check(), "limited")
         self.assertEqual(self.poster.advertise_guard(), h.ACCOUNT_LIMITED)
+        self.assertEqual(await self.hold_until(), LIMIT_END)
+        await self.assert_hold(LIMIT_END, notice="تا پایان محدودیت")
         self.poster.notify.assert_awaited_once()
-        row = await self.store.account(self.account_id)
-        self.assertGreater(row["send_blocked_until"], time.time() + 86400)
-        events = await self.store.q("SELECT kind FROM account_events")
-        self.assertEqual([e["kind"] for e in events], ["peerflood"])
         self.assertIn("محدود", (await self.panel.v_account(self.account_id)).text)
+
+    async def test_private_peer_flood_on_a_free_account_leaves_sending_enabled(self):
+        async def answer():
+            await self.assert_no_hold()
+            return NS(raw_text=FREE)
+
+        self.chat.get_response.side_effect = answer
+        error = PeerFloodError(None)
+        with patch.object(h.log, "disabled", False), self.assertLogs("herald", level="WARNING") as logs:
+            self.assertFalse(await self.poster._account_send_error(error))
+        self.assertIn("is free after PeerFloodError", logs.output[0])
+
+        self.client.send_message.side_effect = error
+        reason = await self.mgr.send_reply(self.lead, "سلام", "p")
+        self.assertEqual(reason, h.REPLY_ERRORS["PeerFloodError"])
+        self.assertFalse(h.is_account_reply_failure(reason))
+        self.assertEqual(self.asked, ["SpamBot", "SpamBot"])
+        await self.assert_no_hold()
+        self.assertEqual(self.poster.advertise_guard(), "")
+
+        self.client.send_message.side_effect = None
+        self.assertIsNone(await self.mgr.send_reply(self.lead, "سلام", "g"))
+        self.assertEqual(await self.post(), (True, ""))
+
+    async def test_frozen_method_error_also_checks_spambot(self):
+        error = RPCError(None, "FROZEN_METHOD_INVALID", 403)
+        self.assertFalse(await self.poster._account_send_error(error))
+        self.assertEqual(self.asked, ["SpamBot"])
+        await self.assert_no_hold()
+
+    async def test_limited_answer_without_date_holds_for_six_hours(self):
+        self.answer("Your account is limited.")
+        now = time.time()
+        self.assertTrue(await self.poster._account_send_error(PeerFloodError(None)))
+        await self.assert_hold(now + h.Poster.LIMIT_PAUSE, notice="تا پایان محدودیت")
+        self.poster.notify.assert_awaited_once()
+
+    async def test_unavailable_limit_checks_fall_back_to_six_hours(self):
+        for callback in (None, AsyncMock(return_value="unknown"), AsyncMock(return_value="error"),
+                         AsyncMock(side_effect=TimeoutError)):
+            with self.subTest(callback=callback):
+                self.poster.on_limit_check = callback
+                self.poster.limited_until = 0
+                await self.store.ex("UPDATE accounts SET send_blocked_until=0")
+                await self.store.ex("DELETE FROM account_events")
+                self.poster.notify.reset_mock()
+                now = time.time()
+                self.assertTrue(await self.poster._account_send_error(PeerFloodError(None)))
+                if callback is not None:
+                    callback.assert_awaited_once()
+                await self.assert_hold(now + h.Poster.LIMIT_PAUSE)
+
+    async def test_spambot_peer_flood_does_not_recurse(self):
+        self.chat.send_message.side_effect = PeerFloodError(None)
+        now = time.time()
+        self.assertTrue(await self.poster._account_send_error(PeerFloodError(None)))
+        self.assertEqual(self.asked, ["SpamBot"])
+        self.assertEqual((await self.mgr.spambot_info(self.account_id))["state"], "error")
+        await self.assert_hold(now + h.Poster.LIMIT_PAUSE)
+
+    async def test_concurrent_checks_do_not_open_overlapping_conversations(self):
+        pending, release, checking = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def answer():
+            pending.set()
+            await release.wait()
+            return NS(raw_text=FREE)
+
+        async def check_after_peer_flood():
+            checking.set()
+            return await self.poster._account_send_error(PeerFloodError(None))
+
+        self.chat.get_response.side_effect = answer
+        scheduled = asyncio.create_task(self.check())
+        await pending.wait()
+        triggered = asyncio.create_task(check_after_peer_flood())
+        await checking.wait()
+        asked_while_pending = list(self.asked)
+        release.set()
+        self.assertEqual(await asyncio.gather(scheduled, triggered), ["free", False])
+        self.assertEqual(asked_while_pending, ["SpamBot"])
+        await self.assert_no_hold()
+
+    async def test_flood_wait_holds_for_its_wait_without_checking_spambot(self):
+        now = time.time()
+        self.assertTrue(await self.poster._account_send_error(FloodWaitError(None, capture=30)))
+        self.assertEqual(self.asked, [])
+        self.assertAlmostEqual(await self.hold_until(), now + 35, delta=1)
+        self.assertEqual(await self.events(), ["flood"])
+
+    async def test_sends_joins_and_profile_changes_wait_for_the_reported_deadline(self):
+        self.answer(LIMITED)
+        link = "https://t.me/somegroup"
+        await self.store.queue_join(link)
+        await self.store.add_channel_sources([link], kind="cooperation")
+        source, = await self.store.channel_sources(kind="cooperation")
+        await self.store.ex("UPDATE accounts SET added_at=NULL")
+
+        with patch.object(h, "time", wraps=time) as clock, patch.object(h, "photo_pool", return_value=[Path("photo.jpg")]):
+            clock.time.return_value = LIMIT_END - 10
+            clock.monotonic.return_value = time.monotonic()
+            self.assertEqual(await self.check(), "limited")
+            self.assertEqual(await self.hold_until(), LIMIT_END)
+            self.assertEqual(self.poster.limited_until, clock.monotonic.return_value + 10)
+            self.assertEqual(self.poster.advertise_guard(), h.ACCOUNT_LIMITED)
+            self.assertEqual(await self.post(), (False, h.ACCOUNT_LIMITED))
+            for mode in ("p", "g"):
+                self.assertEqual(await self.mgr.send_reply(self.lead, "سلام", mode), h.ACCOUNT_LIMITED)
+            await self.poster._schedule_free_reply(GROUP, 7, "بیا پیوی", "دوست")
+            self.assertFalse(self.poster._checks)
+            await self.poster._free_reply(GROUP, 7, "بیا پیوی", 0)
+            self.assertIsNone(await self.mgr.pick_join_account(link))
+            await self.poster._do_join(await self.store.next_join())
+            await self.poster._join_channel_source(source)
+            self.assertEqual(await self.mgr.change_name(self.account_id, "علی", ""), (False, h.ACCOUNT_LIMITED))
+            self.assertEqual(await self.mgr.change_photo(self.account_id), (False, h.ACCOUNT_LIMITED))
+            self.assertEqual(self.client.mock_calls, [])
+
+            clock.time.return_value = LIMIT_END + 1
+            clock.monotonic.return_value += 11
+            self.assertEqual(self.poster.advertise_guard(), "")
+            self.assertEqual(await self.post(), (True, ""))
+            self.assertIsNone(await self.mgr.send_reply(self.lead, "سلام", "g"))
+            await self.poster._free_reply(GROUP, 8, "بیا پیوی", 0)
+            self.assertEqual(self.client.send_message.await_count, 3)
+            self.assertIs(await self.mgr.pick_join_account(link), self.poster)
+            self.assertEqual(await self.mgr.change_name(self.account_id, "علی", ""), (True, ""))
+            self.assertEqual(await self.mgr.change_photo(self.account_id), (True, ""))
 
     async def test_unknown_answer_and_failure_stop_nothing(self):
         self.answer("???")
@@ -264,6 +420,8 @@ class SpamBotTests(PacingCase):
             with patch.object(self.mgr.memory, "level", level):
                 await self.mgr.spambot_round()
         with patch.object(self.poster, "enabled", False):
+            await self.mgr.spambot_round()
+        with patch.object(self.poster, "limited_until", time.monotonic() + 60):
             await self.mgr.spambot_round()
         self.assertEqual(len(self.asked), 1)
         await self.mgr.spambot_round()
