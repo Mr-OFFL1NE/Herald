@@ -18,6 +18,7 @@ class LimitedAdminTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(env.stop)
         self.store = herald.Store(":memory:")
         self.addCleanup(self.store.close)
+        await self.store.add_account("admin-test")
         cfg = herald.Config()
         cfg.admin_ids, cfg.control_chat_id, cfg.lead_chat_id = [OWNER], OWNER, OWNER
         settings = herald.Settings(self.store, cfg)

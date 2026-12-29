@@ -1,9 +1,10 @@
 import asyncio
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from telethon.errors import UserPrivacyRestrictedError
+from telethon.errors import PeerFloodError, UserPrivacyRestrictedError
 from telethon.tl import types
 
 import herald
@@ -72,9 +73,9 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         self.ai.settings.return_value = {"mode": mode}
         await self.control.refresh_ai_flags()
 
-    async def queue(self, *, report=True, message_id=1, business_id=None, sender_id=None):
+    async def queue(self, *, report=True, message_id=1, business_id=None, sender_id=None, account_id=None):
         await self.store.queue_lead_v2(
-            group_id=self.group, msg_id=message_id, account_id=self.poster.account_id,
+            group_id=self.group, msg_id=message_id, account_id=self.poster.account_id if account_id is None else account_id,
             sender_id=self.buyer if sender_id is None else sender_id,
             sender_name="مشتری", sender_username=None, group_title="Test group",
             msg_link=f"https://t.me/example/{message_id}", body=self.incoming, category="buy", score=10,
@@ -111,6 +112,24 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
     async def job(self):
         row, = await self.store.q("SELECT * FROM ai_lead_jobs")
         return row
+
+    async def set_reply_backoff(self, *, count=0, until=0, rounds=0):
+        await self.store.ex(
+            "UPDATE accounts SET reply_fail_count=?,reply_pause_until=?,reply_pause_rounds=? WHERE id=?",
+            (count, until, rounds, self.poster.account_id),
+        )
+        self.poster.reply_paused_until = until
+
+    async def assert_reply_backoff(self, *, count, rounds, until=None, since=None):
+        account = await self.store.account(self.poster.account_id)
+        deadline = account["reply_pause_until"]
+        self.assertEqual((account["reply_fail_count"], account["reply_pause_rounds"]), (count, rounds))
+        self.assertEqual(deadline, self.poster.reply_paused_until)
+        if since is None:
+            self.assertEqual(deadline, until)
+        else:
+            self.assertLessEqual(since + 6 * 3600, deadline)
+            self.assertLessEqual(deadline, time.time() + 6 * 3600)
 
     async def run_review_iteration(self):
         waited_to_read = False
@@ -226,6 +245,7 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_reply_sets_terminal_state_without_card(self):
         await self.enable()
+        await self.set_reply_backoff(count=2, until=time.time() - 1, rounds=1)
         row = await self.queue()
         self.ai.generate.return_value = self.result(herald_ai.NO_REPLY)
         await self.control.make_queued_ai_review(row)
@@ -233,6 +253,7 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((review["state"], review["draft"], review["scope"], review["model"]),
                          ("no_reply", herald_ai.NO_REPLY, "ai", "test-model"))
         self.assertEqual((await self.job())["state"], "no_reply")
+        await self.assert_reply_backoff(count=0, until=0, rounds=0)
         self.bot.send_message.assert_not_awaited()
         self.client.send_message.assert_not_awaited()
 
@@ -331,9 +352,162 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.bot.send_message.assert_awaited_once()
                 self.assertIn("API failed", self.bot.send_message.call_args.args[1])
                 self.client.send_message.assert_not_awaited()
+                await self.assert_reply_backoff(count=0, until=0, rounds=0)
+
+    async def test_suggest_draft_clears_older_reply_failures(self):
+        await self.enable("suggest")
+        await self.set_reply_backoff(count=2, rounds=1, until=time.time() - 1)
+        row = await self.queue()
+        await self.control.make_queued_ai_review(row)
+        self.assertEqual((await self.review(row["id"]))["state"], "ready")
+        await self.assert_reply_backoff(count=0, until=0, rounds=0)
+
+    async def test_three_account_failures_pause_and_leave_other_reviews_queued(self):
+        await self.enable("auto")
+        self.poster.online = False
+        since = time.time()
+        for message_id in range(1, 4):
+            row = await self.queue(message_id=message_id)
+            await self.run_review_iteration()
+            self.assertEqual((await self.review(row["id"]))["state"], "failed")
+            if message_id < 3:
+                await self.assert_reply_backoff(count=message_id, until=0, rounds=0)
+        await self.assert_reply_backoff(count=0, rounds=1, since=since)
+        account = await self.store.account(self.poster.account_id)
+        notices = [call.args[1] for call in self.bot.send_message.await_args_list]
+        self.assertEqual(sum("آماده نشد" in notice for notice in notices), 3)
+        pause_notices = [notice for notice in notices if "۶ ساعت" in notice]
+        self.assertEqual(len(pause_notices), 1)
+        self.assertIn(account["label"], pause_notices[0])
+
+        self.bot.send_message.reset_mock()
+        waiting = await self.queue(message_id=4)
+        await self.run_review_iteration()
+        self.assertEqual((await self.review(waiting["id"]))["state"], "queued")
+        self.assertFalse(await self.store.q("SELECT 1 FROM ai_lead_jobs WHERE message_id=4"))
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_first_failure_after_expiry_pauses_again(self):
+        await self.enable("auto")
+        await self.set_reply_backoff(until=time.time() - 1, rounds=1)
+        self.poster.online = False
+        row = await self.queue()
+        since = time.time()
+        await self.run_review_iteration()
+        self.assertEqual((await self.review(row["id"]))["state"], "failed")
+        await self.assert_reply_backoff(count=0, rounds=2, since=since)
+
+    async def test_reply_queue_waits_for_each_telegram_hold_and_proxy_switch(self):
+        await self.enable("auto")
+        row = await self.queue()
+        account_id = self.poster.account_id
+        await self.store.hold_account_sends(account_id, time.time() + 3600)
+        await self.run_review_iteration()
+        self.assertEqual((await self.review(row["id"]))["state"], "queued")
+        await self.store.ex("UPDATE accounts SET send_blocked_until=0 WHERE id=?", (account_id,))
+        self.poster.limited_until = time.monotonic() + 3600
+        await self.run_review_iteration()
+        self.assertEqual((await self.review(row["id"]))["state"], "queued")
+        self.poster.limited_until = 0
+        self.poster.switching = True
+        await self.run_review_iteration()
+        self.assertEqual((await self.review(row["id"]))["state"], "queued")
+        self.bot.send_message.assert_not_awaited()
+        self.ai.generate.assert_not_awaited()
+
+        self.poster.switching = False
+        await self.run_review_iteration()
+        self.assertEqual((await self.review(row["id"]))["state"], "sent")
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_peer_flood_counts_once_and_leaves_next_review_queued(self):
+        await self.enable("auto")
+        row = await self.queue()
+        waiting = await self.queue(message_id=2)
+        self.client.send_message.side_effect = PeerFloodError(request=None)
+        with self.assertLogs("herald", level="WARNING"):
+            await self.run_review_iteration()
+        await self.run_review_iteration()
+        self.assertEqual((await self.review(row["id"]))["state"], "failed")
+        self.assertEqual((await self.review(waiting["id"]))["state"], "queued")
+        await self.assert_reply_backoff(count=1, until=0, rounds=0)
+        self.client.send_message.assert_awaited_once()
+        notices = [call.args[1] for call in self.bot.send_message.await_args_list]
+        self.assertEqual(sum("آماده نشد" in notice for notice in notices), 1)
+
+    async def test_reply_paused_account_does_not_hold_up_another_account(self):
+        await self.enable()
+        waiting = await self.queue()
+        deadline = time.time() + 3600
+        await self.set_reply_backoff(until=deadline, rounds=1)
+        other = await self.store.add_account("other")
+        ready = await self.queue(message_id=2, account_id=other)
+        await self.run_review_iteration()
+        self.assertEqual((await self.review(waiting["id"]))["state"], "queued")
+        self.assertEqual((await self.review(ready["id"]))["state"], "ready")
+        self.bot.send_message.assert_awaited_once()
+
+    async def test_reply_backoff_blocks_replies_and_leaves_ads_available(self):
+        row = await self.queue()
+        self.poster.paused = False
+        lead = await self.store.lead(self.group, row["message_id"])
+        await self.set_reply_backoff(until=time.time() + 3600, rounds=1)
+        self.assertEqual(self.poster.reply_guard(), herald.ACCOUNT_REPLY_BACKOFF)
+        self.assertEqual(self.poster.advertise_guard(), "")
+        self.assertEqual(await self.mgr.send_reply(lead, self.draft, "g"), herald.ACCOUNT_REPLY_BACKOFF)
+        await self.poster._free_reply(self.group, row["message_id"], self.draft, 0)
+        self.client.send_message.assert_not_awaited()
+
+    async def test_disabling_account_cancels_pending_leads_and_reviews(self):
+        row = await self.queue()
+        await self.queue(report=False, message_id=2)
+        await self.mgr.set_enabled(self.poster.account_id, False)
+        self.assertEqual((await self.review(row["id"]))["state"], "obsolete")
+        self.assertEqual((await self.store.lead(self.group, 2))["status"], "canceled")
+
+        self.poster.on_private = AsyncMock()
+        updates = (
+            types.UpdateShortMessage(1, self.buyer, self.incoming, 1, 1, None),
+            types.UpdateNewMessage(types.Message(1, types.PeerUser(self.buyer), message=self.incoming), 1, 1),
+        )
+        for update in updates:
+            await self.poster.on_raw(update)
+        self.poster.on_private.assert_not_awaited()
+
+        sender = AsyncMock(return_value=types.User(self.buyer, first_name="مشتری"))
+        await self.poster._radar(self.group, SimpleNamespace(id=3, sender_id=self.buyer, message=self.incoming), sender)
+        self.assertIsNone(await self.store.lead(self.group, 3))
+        sender.assert_not_awaited()
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_stale_disabled_removed_and_missing_account_work_is_ignored(self):
+        await self.enable()
+        disabled = self.poster.account_id
+        removed = await self.store.add_account("removed")
+        missing = await self.store.add_account("missing")
+        accounts = (disabled, removed, missing)
+        for index, account_id in enumerate(accounts, 1):
+            await self.queue(message_id=index, account_id=account_id)
+        await self.store.update_account(disabled, enabled=0)
+        await self.store.update_account(removed, removed_at=herald.utcnow())
+        await self.store.ex("DELETE FROM accounts WHERE id=?", (missing,))
+        for index, account_id in enumerate(accounts, 4):
+            await self.queue(report=False, message_id=index, account_id=account_id)
+        await self.store.queue_lead(self.group, 7, "لید قدیمی")
+        pending = await self.store.pending_leads()
+        self.assertEqual([row["msg_id"] for row in pending], [7])
+        for index in (4, 5, 6):
+            await self.store.update_lead(self.group, index, report_msg_id=200)
+            await self.store.mark_lead_reported(self.group, index, queue_ai=True)
+        await self.run_review_iteration()
+        reviews = await self.store.q("SELECT state FROM ai_reply_reviews")
+        self.assertEqual([row["state"] for row in reviews], ["obsolete"] * len(accounts))
+        self.ai.generate.assert_not_awaited()
+        self.bot.send_message.assert_not_awaited()
 
     async def test_auto_types_during_generation_and_sends_once(self):
         await self.enable("auto")
+        await self.set_reply_backoff(count=2, until=time.time() - 1, rounds=1)
         row = await self.queue()
         repeated_typing = asyncio.Event()
 
@@ -369,6 +543,7 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((review["state"], review["sent_body"], review["reviewer_id"], review["outgoing_msg_id"]),
                          ("sent", self.draft, 0, 500))
         await self.assert_ai_attribution(self.draft)
+        await self.assert_reply_backoff(count=0, until=0, rounds=0)
         reply, = await self.store.lead_replies(self.group, 1)
         self.assertEqual((reply["actor_id"], reply["ok"]), (0, 1))
         self.bot.send_message.assert_not_awaited()

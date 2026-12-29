@@ -35,6 +35,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         db_path = Path(tmp.name) / "herald.db"
         self.store = herald.Store(str(db_path))
         self.addCleanup(self.store.close)
+        self.account_id = await self.store.add_account("sales-test")
         self.sync_db = sqlite3.connect(db_path)
         self.sync_db.row_factory = sqlite3.Row
         self.addCleanup(self.sync_db.close)
@@ -688,7 +689,7 @@ class RavenSalesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.q("SELECT * FROM ai_reply_examples"), [])
 
     async def test_reply_that_arrived_before_a_lost_connection_is_not_sent_twice(self):
-        account = await self.store.add_account("reply-test")
+        account = self.account_id
         await self.store.upsert_group(-1000, "test", None, 5000, account)
         del self.mgr.send_reply  # use the real one
         delivered = []
