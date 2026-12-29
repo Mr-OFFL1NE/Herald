@@ -1408,6 +1408,9 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("accounts", "speed_pct", "INTEGER DEFAULT 100"),
     ("accounts", "health_level", "INTEGER DEFAULT 0"),
     ("accounts", "send_blocked_until", "REAL DEFAULT 0"),
+    ("accounts", "reply_fail_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "reply_pause_until", "REAL NOT NULL DEFAULT 0"),
+    ("accounts", "reply_pause_rounds", "INTEGER NOT NULL DEFAULT 0"),
     ("accounts", "rest_until", "REAL NOT NULL DEFAULT 0"),
     ("accounts", "next_photo_at", "REAL NOT NULL DEFAULT 0"),  # Unix time; 0 = not planned
     ("accounts", "last_photo", "TEXT"),
@@ -1815,23 +1818,28 @@ class Store:
         return await self.q(
             "SELECT l.*, b.name AS business_name FROM vpn_leads l "
             "LEFT JOIN lead_ai_businesses b ON b.id=l.business_id AND b.enabled=1 "
-            "WHERE l.status='pending' AND l.attempts < ? ORDER BY l.purchase_priority DESC,l.rowid LIMIT ?",
+            "LEFT JOIN accounts a ON a.id=l.account_id AND a.enabled=1 AND a.removed_at IS NULL "
+            "WHERE l.status='pending' AND l.attempts < ? AND (l.account_id IS NULL OR a.id IS NOT NULL) "
+            "ORDER BY l.purchase_priority DESC,l.rowid LIMIT ?",
             (8, limit),
         )
 
     async def mark_lead_reported(self, group_id: int, msg_id: int, *, queue_ai: bool = False) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "UPDATE vpn_leads SET status='reported',last_error=NULL WHERE group_id=? AND msg_id=?",
+                "UPDATE vpn_leads SET status='reported',last_error=NULL "
+                "WHERE group_id=? AND msg_id=? AND status<>'canceled'",
                 (group_id, msg_id),
             )
             if queue_ai:
                 self._conn.execute(
                     "INSERT OR IGNORE INTO ai_reply_reviews(kind,account_id,peer_id,message_id,sender_id,"
                     "sender_name,sender_username,incoming,source_url,created_at,purchase_priority) "
-                    "SELECT 'lead',COALESCE(account_id,1),group_id,msg_id,sender_id,sender_name,"
-                    "sender_username,body,msg_link,?,purchase_priority FROM vpn_leads WHERE group_id=? AND msg_id=? "
-                    "AND sender_id > 0 AND trim(body) <> '' AND report_msg_id IS NOT NULL",
+                    "SELECT 'lead',a.id,l.group_id,l.msg_id,l.sender_id,l.sender_name,"
+                    "l.sender_username,l.body,l.msg_link,?,l.purchase_priority FROM vpn_leads l "
+                    "JOIN accounts a ON a.id=COALESCE(l.account_id,1) AND a.enabled=1 AND a.removed_at IS NULL "
+                    "WHERE l.group_id=? AND l.msg_id=? AND l.status='reported' "
+                    "AND l.sender_id > 0 AND trim(l.body) <> '' AND l.report_msg_id IS NOT NULL",
                     (utcnow(), group_id, msg_id),
                 )
 
@@ -3064,6 +3072,49 @@ class Store:
             (until, account_id),
         )
 
+    async def note_reply_failure(self, account_id: int, *, now: float | None = None,
+                                 limit: int = 3, pause: float = 6 * 3600) -> float:
+        now = time.time() if now is None else now
+        until = now + pause
+        with self._lock, self._conn:
+            changed = self._conn.execute(
+                "UPDATE accounts SET reply_fail_count=reply_fail_count+1 "
+                "WHERE id=? AND enabled=1 AND removed_at IS NULL AND reply_pause_until<=?",
+                (account_id, now),
+            )
+            if not changed.rowcount:
+                return 0.0
+            paused = self._conn.execute(
+                "UPDATE accounts SET reply_fail_count=0,reply_pause_until=?,reply_pause_rounds=reply_pause_rounds+1 "
+                "WHERE id=? AND reply_fail_count>=CASE WHEN reply_pause_rounds=0 THEN ? ELSE 1 END",
+                (until, account_id, limit),
+            )
+            return until if paused.rowcount else 0.0
+
+    async def reset_reply_failures(self, account_id: int) -> None:
+        await self.ex(
+            "UPDATE accounts SET reply_fail_count=0,reply_pause_until=0,reply_pause_rounds=0 WHERE id=?",
+            (account_id,),
+        )
+
+    async def disable_account(self, account_id: int, *, removed_at: str | None = None) -> None:
+        with self._lock, self._conn:
+            if removed_at is None:
+                self._conn.execute("UPDATE accounts SET enabled=0 WHERE id=?", (account_id,))
+            else:
+                self._conn.execute(
+                    "UPDATE accounts SET enabled=0,status='removed',removed_at=? WHERE id=?",
+                    (removed_at, account_id),
+                )
+            self._conn.execute(
+                "UPDATE vpn_leads SET status='canceled' WHERE account_id=? AND status='pending'",
+                (account_id,),
+            )
+            self._conn.execute(
+                "UPDATE ai_reply_reviews SET state='obsolete' WHERE account_id=? AND state='queued'",
+                (account_id,),
+            )
+
     async def ensure_account_schedule(self, account_id: int) -> dict[str, int]:
         """Stable offsets per account: the quiet hours and the first post move a bit."""
         row = await self.account(account_id)
@@ -3914,6 +3965,7 @@ async def pace_factor(store: Store, cfg: Config, st: "Settings") -> tuple[float,
 VOICE_BLOCKED = {"ChatSendVoicesForbiddenError", "ChatSendMediaForbiddenError", "VoiceMessagesForbiddenError"}
 PERMANENT_MUTE = datetime.max.replace(tzinfo=timezone.utc)
 ACCOUNT_REPLY_PAUSED = "ارسال پاسخ از این اکانت متوقف است."
+ACCOUNT_REPLY_BACKOFF = "پاسخگویی این اکانت به‌خاطر خطاهای پیاپی موقتاً متوقف است."
 TEXT_HAS_LINK = "این متن لینک یا آیدی @ دارد؛ برای گروه باید بدون آن باشد"
 GROUP_STOPPED = "ارسال به این گروه متوقف است."
 GROUP_COOPERATION_ONLY = "ارسال عادی به گروه همکاری متوقف است."
@@ -4102,6 +4154,16 @@ def reply_error_text(e: Exception) -> str:
     return str(e)[:150] or name
 
 
+def is_account_reply_failure(error: str) -> bool:
+    return (
+        error in (ACCOUNT_LIMITED, PROXY_SWITCHING, SEND_UNCERTAIN,
+                  "اکانت این گفتگو آنلاین نیست.", "اکانتی که این پیام را دیده الان وصل نیست.")
+        or "محدودیت تلگرام" in error
+        or error.startswith(("⏳ تلگرام", "⛔️ تلگرام", "تلگرام ارسال را رد کرد"))
+        or "برای پیام دادن به افراد ناشناس محدود کرده" in error
+    )
+
+
 def send_outcome_unknown(e: Exception) -> bool:
     """The message may have reached Telegram although the send call failed."""
     if isinstance(e, RPCError):
@@ -4250,6 +4312,7 @@ class Poster:
         self.speed = Speed()            # recomputed by Accounts.refresh_speed
         self._checks: set[asyncio.Task] = set()  # "is my post still there?" checks
         self.limited_until = 0.0  # monotonic; Telegram-imposed wait
+        self.reply_paused_until = 0.0  # Unix timestamp; reply backoff survives restarts
         self.rest_until = 0.0     # Unix timestamp; account rest survives restarts
         self._next_post_at = 0.0
         self._ad_send_lock = asyncio.Lock()
@@ -4433,7 +4496,7 @@ class Poster:
                     return
                 peer = msg.peer_id
                 if type(peer).__name__ == "PeerUser":
-                    if not msg.out and self.on_private:
+                    if self.enabled and not msg.out and self.on_private:
                         await self.on_private(peer.user_id, msg.message or "", msg.id)
                     return
                 peer_id = tg_utils.get_peer_id(peer)
@@ -4448,7 +4511,7 @@ class Poster:
                 if isinstance(peer, tl_types.PeerChannel) and peer_id not in self._watched:
                     chat_id = full_chat_id(peer)
             elif kind == "UpdateShortMessage":
-                if not update.out and self.on_private:
+                if self.enabled and not update.out and self.on_private:
                     await self.on_private(update.user_id, update.message or "", update.id)
                 return
             elif kind == "UpdateShortChatMessage":
@@ -4694,6 +4757,8 @@ class Poster:
 
     async def _radar(self, chat_id: int, msg: Any, get_sender: Any) -> None:
         """Run the radar on one message of a watched, manually approved group."""
+        if not self.enabled:
+            return
         try:
             body = getattr(msg, "message", "") or ""
             sender_id = getattr(msg, "sender_id", None)
@@ -4772,7 +4837,7 @@ class Poster:
                 sender = await (get_sender() if get_sender else self.client.get_entity(sender_id))
             except Exception:
                 return
-            if sender is None or getattr(sender, "bot", False):
+            if not self.enabled or sender is None or getattr(sender, "bot", False):
                 return
             slot = await self.store.claim_lead_slot(sender_id, self.st.get("lead_cooldown_h"))
             if slot != "ok":
@@ -4820,7 +4885,7 @@ class Poster:
             sender = await (get_sender() if get_sender else self.client.get_entity(sender_id))
         except (RPCError, ValueError):
             sender = None
-        if getattr(sender, "bot", False):
+        if not self.enabled or getattr(sender, "bot", False):
             return
         name = " ".join(filter(None, [getattr(sender, "first_name", None), getattr(sender, "last_name", None)]))
         topic_id = forum_topic_id(msg)
@@ -4868,7 +4933,7 @@ class Poster:
                 return
             with self.sending():
                 await self._simulate_typing(chat_id, body)
-                if self.paused or not self.enabled or self.limited_until > time.monotonic():  # stopped meanwhile
+                if self.paused or self.reply_guard(under_way=True):
                     return
                 await self.client.send_message(chat_id, body, reply_to=msg_id, link_preview=False, parse_mode=None)
             await self.store.log_reply(chat_id, msg_id, actor_id=0, actor_name="🤖 جواب خودکار", mode="g",
@@ -4922,6 +4987,8 @@ class Poster:
             return PROXY_SWITCHING
         if self.limited_until > time.monotonic():
             return ACCOUNT_LIMITED
+        if time.time() < self.reply_paused_until:
+            return ACCOUNT_REPLY_BACKOFF
         return ""
 
     async def group_send_guard(self, chat_id: int, *, cooperation: bool = False,
@@ -6092,7 +6159,10 @@ class Accounts:
         poster.paused = self._paused or not poster.enabled
 
     async def set_enabled(self, account_id: int, enabled: bool) -> None:
-        await self.store.update_account(account_id, enabled=int(enabled))
+        if enabled:
+            await self.store.update_account(account_id, enabled=1)
+        else:
+            await self.store.disable_account(account_id)
         poster = self.posters.get(account_id)
         if poster:
             poster.enabled = enabled
@@ -6234,6 +6304,7 @@ class Accounts:
         )
         row = await self.store.account(account_id)  # the panel stays usable while connecting
         poster.rest_until = row["rest_until"]
+        poster.reply_paused_until = row["reply_pause_until"]
         remaining = (row["send_blocked_until"] or 0) - time.time()
         if remaining > 0:
             poster.limited_until = time.monotonic() + remaining
@@ -7120,6 +7191,7 @@ class Accounts:
         row = await self.store.account(account_id)
         if row is None:
             return 0
+        await self.set_enabled(account_id, False)
         poster = self.posters.get(account_id)
         try:
             await self.stop(account_id, logout=poster is not None)
@@ -7145,7 +7217,7 @@ class Accounts:
         except OSError:
             log.warning("could not remove the API credential file for account %s", account_id)
         released = await self.store.release_account_groups(account_id)
-        await self.store.update_account(account_id, removed_at=utcnow(), status="removed", enabled=0)
+        await self.store.disable_account(account_id, removed_at=utcnow())
         await self.renumber()
         await self.store.drop_account_proxy(account_id)
         await self.refresh_proxy_blocks()
@@ -7706,6 +7778,18 @@ class Accounts:
                 for row in pending:
                     group_id, msg_id = row["group_id"], row["msg_id"]
                     try:
+                        # The account may have been stopped while an earlier report was sent.
+                        lead = await self.store.lead(group_id, msg_id)
+                        if lead is None or lead["status"] != "pending":
+                            continue
+                        if row["account_id"] is not None:
+                            account = await self.store.account(row["account_id"])
+                            if account is None or not account["enabled"] or account["removed_at"]:
+                                await self.store.ex(
+                                    "UPDATE vpn_leads SET status='canceled' WHERE group_id=? AND msg_id=? AND status='pending'",
+                                    (group_id, msg_id),
+                                )
+                                continue
                         if (row["fmt"] or 1) >= 2 and self.send_lead:
                             text = render_lead(
                                 row, account=await self.lead_account_label(row["account_id"]),
@@ -9213,7 +9297,10 @@ class Control:
     async def on_dm(self, event, account_id: int = 1) -> None:
         """Someone wrote to one of the accounts. Show it to the admin."""
         try:
+            poster = self.mgr.poster(account_id)
             sender = await event.get_sender()
+            if poster is not None and not poster.enabled:
+                return
             if not isinstance(sender, User) or getattr(sender, "bot", False):
                 return
             incoming = event.message.message or ""
@@ -9237,7 +9324,6 @@ class Control:
             head = _esc(name) or "بدون نام"
             if username:
                 head += f" · @{_esc(username)}"
-            poster = self.mgr.poster(account_id)
             to = f"  →  👤 {_esc(poster.label)}" if poster and len(self.mgr.posters) > 1 else ""
             # Telegram rejects a message over 4096 characters, header included. HTML escapes
             # are decoded before sending, but an emoji can take two UTF-16 units.
@@ -10609,8 +10695,15 @@ class Control:
                 ("no_reply" if no_reply else "suggested", version, model, draft,
                  utcnow(), row["peer_id"], row["message_id"]),
             )
+        if no_reply:
+            await self.reset_account_reply_failures(row["account_id"])
         return dict(row, state=state, scope=scope, model=model, draft=draft,
                     sales_topic=topic, conversation_id=root)
+
+    async def reset_account_reply_failures(self, account_id: int) -> None:
+        await self.store.reset_reply_failures(account_id)
+        if poster := self.mgr.poster(account_id):
+            poster.reply_paused_until = 0.0
 
     async def check_new_ai_lead(self, row: Any, *, verify: bool = False) -> Any:
         cooperation = row["scope"] == "cooperation" or row["sales_topic"] == "cooperation"
@@ -10698,6 +10791,7 @@ class Control:
             if saved is None or saved["state"] == "no_reply":
                 return
             if not auto:
+                await self.reset_account_reply_failures(row["account_id"])
                 await self.show_queued_ai_review(saved, saved["draft"], self.ai_turn_lines(prior), None, turn=len(prior) + 1)
                 return
 
@@ -10728,6 +10822,7 @@ class Control:
                 raise herald_ai.AIError(error)
             outgoing = delivery_ids[0] if delivery_ids and mode == "g" else None
             await self.store.finish_ai_review(saved, "sent", outgoing, body)
+            await self.reset_account_reply_failures(row["account_id"])
             await self.record_new_ai_answer(saved, body, mode)
         except Exception as exc:
             error = str(exc) if isinstance(exc, herald_ai.AIError) else type(exc).__name__
@@ -10830,10 +10925,21 @@ class Control:
                 await self.refresh_ai_flags()
                 new_engine = self.ai_flow_enabled()
                 if self.ai_review_enabled() and (new_engine or not self.lead_ai._lock.locked()):
-                    intake = "kind='lead'" if new_engine else "scope NOT LIKE 'ai:%' AND scope<>'ai'"
+                    await self.store.ex(
+                        "UPDATE ai_reply_reviews SET state='obsolete' WHERE state='queued' AND NOT EXISTS "
+                        "(SELECT 1 FROM accounts a WHERE a.id=ai_reply_reviews.account_id "
+                        "AND a.enabled=1 AND a.removed_at IS NULL)"
+                    )
+                    intake = "r.kind='lead'" if new_engine else "r.scope NOT LIKE 'ai:%' AND r.scope<>'ai'"
+                    held = tuple(p.account_id for p in self.mgr.posters.values() if p.reply_guard())
+                    exclude = f"AND r.account_id NOT IN ({','.join('?' * len(held))}) " if held else ""
+                    now = time.time()
                     queued = await self.store.q(
-                        f"SELECT * FROM ai_reply_reviews WHERE state='queued' AND {intake} "
-                        "ORDER BY purchase_priority DESC,id LIMIT 1"
+                        "SELECT r.* FROM ai_reply_reviews r JOIN accounts a ON a.id=r.account_id "
+                        f"WHERE r.state='queued' AND {intake} AND a.enabled=1 AND a.removed_at IS NULL "
+                        "AND COALESCE(a.send_blocked_until,0)<=? AND a.reply_pause_until<=? "
+                        f"{exclude}ORDER BY r.purchase_priority DESC,r.id LIMIT 1",
+                        (now, now, *held),
                     )
                 for row in queued:
                     await self.make_queued_ai_review(row)
@@ -10847,6 +10953,18 @@ class Control:
                             "AND (state='queued' OR (? AND state='sending'))", (row["id"], new_engine),
                         )
                         if changed.rowcount:
+                            account_id = row["account_id"]
+                            if new_engine and is_account_reply_failure(str(exc)):
+                                until = await self.store.note_reply_failure(account_id)
+                                if until:
+                                    if poster := self.mgr.poster(account_id):
+                                        poster.reply_paused_until = until
+                                    account = await self.store.account(account_id)
+                                    label = account["label"] or account_label(account_id)
+                                    await self.say(
+                                        f"⏸ پاسخگویی «{label}» به‌خاطر خطاهای پیاپی برای ۶ ساعت متوقف شد. "
+                                        "پس از آن دوباره تلاش می‌شود."
+                                    )
                             if new_engine and isinstance(exc, herald_ai.AIError):
                                 await self.say(f"⚠️ پاسخ هوش مصنوعی برای کاربر {row['sender_id']} آماده نشد. {exc}")
                             else:
@@ -11188,7 +11306,7 @@ class Control:
         # The owner's own answer that was refused stays open for another try. A cooperation group
         # has its own rule above: it reopens only while that group is still monitored.
         retryable = bool(own and not limited and error and not uncertain and not (row["scope"] == "cooperation" and mode == "g"))
-        if error == ACCOUNT_REPLY_PAUSED or both_closed or retryable:
+        if error in (ACCOUNT_REPLY_PAUSED, ACCOUNT_REPLY_BACKOFF) or both_closed or retryable:
             reopened = await self.store.ex(
                 "UPDATE ai_reply_reviews SET state='ready',reviewer_id=NULL WHERE id=? AND state='sending'", (row["id"],),
             )

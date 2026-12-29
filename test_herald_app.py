@@ -65,6 +65,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         return [b["data"] for m in reply["messages"] for row in m["buttons"] for b in row]
 
     async def lead(self, msg_id=1, body="یه فیلترشکن خوب معرفی کنید"):
+        await self.store.ensure_first_account("lead-test")
         await self.store.queue_lead_v2(
             group_id=GROUP, msg_id=msg_id, account_id=1, sender_id=200, sender_name="مشتری", sender_username=None,
             group_title="گروه", msg_link="https://t.me/example/1", body=body, category="purchase", score=90)

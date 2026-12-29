@@ -65,6 +65,7 @@ class LeadAITests(unittest.IsolatedAsyncioTestCase):
         env.start()
         self.store = herald.Store(":memory:")
         self.addCleanup(self.store.close)
+        await self.store.add_account("lead-test")
         self.cfg = herald.Config()
         self.cfg.lead_chat_id = self.chat_id
         self.cfg.admin_ids = [1]

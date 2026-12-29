@@ -210,6 +210,13 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.start_with(await self.store.account(self.account_id)))
         self.assertTrue(self.manager.poster(self.account_id).paused)
 
+    async def test_start_restores_reply_backoff(self):
+        until = await self.store.note_reply_failure(self.account_id, limit=1)
+        self.assertTrue(await self.start_with(await self.store.account(self.account_id)))
+        poster = self.manager.poster(self.account_id)
+        self.assertEqual(poster.reply_paused_until, until)
+        self.assertEqual(poster.reply_guard(), herald.ACCOUNT_REPLY_BACKOFF)
+
     async def test_removed_account_is_not_started_from_a_stale_row(self):
         stale = await self.store.account(self.account_id)
         await self.manager.remove(self.account_id)
@@ -239,6 +246,14 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
             file = herald._session_file(session)
             file.write_bytes(b"key")
             await self.store.update_account(self.account_id, session=session)
+            await self.store.ex(
+                "INSERT INTO vpn_leads(group_id,msg_id,report_text,account_id) VALUES(-10070,1,'',?)",
+                (self.account_id,),
+            )
+            await self.store.ex(
+                "INSERT INTO ai_reply_reviews(kind,account_id,peer_id,message_id,sender_id,incoming,created_at) "
+                "VALUES('lead',?,-10070,2,123,'قیمت چنده؟',?)", (self.account_id, herald.utcnow()),
+            )
             self.manager.notify = AsyncMock()
             self.manager.posters[self.account_id] = self.poster()
             self.client.log_out.side_effect = OSError("offline")
@@ -247,6 +262,9 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
                 await self.manager.remove(self.account_id)
             self.assertFalse(file.exists())
             self.manager.notify.assert_awaited_once()
+            self.assertEqual((await self.store.lead(-10070, 1))["status"], "canceled")
+            review, = await self.store.q("SELECT state FROM ai_reply_reviews")
+            self.assertEqual(review["state"], "obsolete")
 
 
 class ShutdownTests(unittest.IsolatedAsyncioTestCase):

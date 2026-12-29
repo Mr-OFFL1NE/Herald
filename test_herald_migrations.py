@@ -127,6 +127,9 @@ class MigrationTests(unittest.TestCase):
                         self.assert_migrations(db, existing_records=True, overrides=preserved)
                         self.assert_history(db)
                         self.assertEqual(db.execute("SELECT id, rest_until, speed_pct FROM accounts").fetchone(), (1, 0, 100))
+                        self.assertEqual(db.execute(
+                            "SELECT reply_fail_count, reply_pause_until, reply_pause_rounds FROM accounts"
+                        ).fetchone(), (0, 0.0, 0))
                         self.assertEqual(db.execute("SELECT chat_id, account_id, link_mode FROM groups").fetchone(),
                                          (-10012, 1, "auto"))
 
