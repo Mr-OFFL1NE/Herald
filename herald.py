@@ -2059,12 +2059,13 @@ class Store:
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat(timespec="seconds")
         deadline = (now - exit_age).isoformat(timespec="seconds")
+        permanent_cutoff = (now + PERMANENT_MUTE_MIN_REMAINING).isoformat(timespec="seconds")
         return await self.q(
             "SELECT * FROM groups WHERE account_id=? AND enabled=1 AND left_at IS NULL AND source_only=0 AND muted_until>? "
-            "AND (confirmed_mute_started_at IS NULL OR "
+            "AND (confirmed_mute_started_at IS NULL OR confirmed_mute_until>=? OR "
             "(confirmed_mute_started_at<=? AND confirmed_mute_until>?)) "
             "ORDER BY confirmed_mute_started_at IS NULL, confirmed_mute_started_at LIMIT 12",
-            (account_id, now_iso, deadline, now_iso),
+            (account_id, now_iso, permanent_cutoff, deadline, now_iso),
         )
 
     async def clear_confirmed_mute(self, chat_id: int, account_id: int, expected_until: str,
@@ -3628,7 +3629,8 @@ AD_FIRST_WAIT_HOURS = (12, 40)  # a new group gets its first ad after a time in 
 AD_DAY_CAP_MAX = 3              # each group gets 1 to this many ads a day, drawn every day
 GROUP_REMOVAL_LIMIT = 3  # removals from one group, over all accounts, before we stop joining it
 MUTE_EXIT_AGE = timedelta(days=2)  # default of the mute_exit_days setting
-MUTE_EXIT_REASON = "سکوت تأییدشده برای"  # stored reasons start with this and end with the number of days
+MUTE_EXIT_REASON = "سکوت تأییدشده برای"  # prefix used to recognize exits caused by a confirmed mute
+PERMANENT_MUTE_MIN_REMAINING = timedelta(days=365)  # includes Telegram's January 2038 expiry
 
 
 def channel_member_since(chat: Any) -> datetime | None:
@@ -4413,7 +4415,7 @@ class Poster:
             if isinstance(e, Chat) and (e.left or e.deactivated or e.migrated_to):
                 continue  # the dialog outlives the group, e.g. after a supergroup upgrade
             chat_id = full_chat_id(e)
-            if not requests_checked and chat_id not in self._watched:
+            if not requests_checked and chat_id not in self._watched and chat_id not in before:
                 # An approved cooperation group may just have appeared in the dialogs.
                 seen.add(chat_id)  # skipped, but we are still in it
                 continue
@@ -4433,6 +4435,7 @@ class Poster:
                 int(getattr(e, "participants_count", 0) or 0),
                 account_id=self.account_id, member_since=channel_member_since(e),
             )
+            await self.store.set_vpn_approved(chat_id, True)
             seen.add(chat_id)
             if isinstance(e, Channel) and not e.min:
                 await self._apply_group_rights(chat_id, e.banned_rights)
@@ -4630,13 +4633,12 @@ class Poster:
         await self._event("mute" if kind == "personal" else "group_mute", chat_id, restriction_until=until)
         group = await self.store.group(chat_id)
         title = group["title"] or chat_id
-        if until - datetime.now(timezone.utc) <= timedelta(days=366):
+        if until - datetime.now(timezone.utc) < PERMANENT_MUTE_MIN_REMAINING:
             local_until = until + timedelta(hours=self.cfg.tz_offset)
             expiry = local_until.strftime("%Y-%m-%d %H:%M")
             await self._say(f"🔇 ارسال این اکانت در «{title}» تا {expiry} به وقت هرالد متوقف است.")
         else:
-            await self._say(f"🔇 ارسال در «{title}» محدود است. اگر سکوت {fa(self.st.mute_exit_age().days)} روز "
-                            "ادامه داشته باشد دوباره بررسی می‌شود.")
+            await self._say(f"🔇 ارسال در «{title}» به‌طور دائمی محدود است.")
 
     async def review_muted_groups(self) -> None:
         if not self.enabled or self.limited_until > time.monotonic():
@@ -4665,13 +4667,16 @@ class Poster:
             await self._group_muted(chat_id, until, "everyone" if permission == "everyone" else "personal")
             current = await self.store.group(chat_id)
             now = datetime.now(timezone.utc)
+            permanent = until - now >= PERMANENT_MUTE_MIN_REMAINING
             if (current and current["account_id"] == self.account_id and current["left_at"] is None
                     and not current["source_only"]
-                    and current["confirmed_mute_started_at"]
-                    and current["confirmed_mute_started_at"] <= (now - exit_age).isoformat(timespec="seconds")
+                    and (permanent or (current["confirmed_mute_started_at"]
+                         and current["confirmed_mute_started_at"] <= (now - exit_age).isoformat(timespec="seconds")))
                     and current["confirmed_mute_until"] == until.isoformat(timespec="seconds")
-                    and until > now and self.st.get("auto_leave") and self.limited_until <= time.monotonic()):
-                await self.leave(chat_id, f"{MUTE_EXIT_REASON} {fa(exit_age.days)} روز", blocked=True,
+                    and until > now and self.st.get("auto_leave") and self.enabled
+                    and self.limited_until <= time.monotonic()):
+                duration = "همیشه" if permanent else f"{fa(exit_age.days)} روز"
+                await self.leave(chat_id, f"{MUTE_EXIT_REASON} {duration}", blocked=True,
                                  require_confirmation=True)
 
     async def mute_review_loop(self) -> None:
@@ -4721,7 +4726,11 @@ class Poster:
         someone to run sync by hand."""
         if not isinstance(chat, (Channel, Chat)):
             return
-        if isinstance(chat, Channel) and getattr(chat, "broadcast", False):
+        if isinstance(chat, Channel) and (chat.broadcast or (
+            not chat.min and (chat.left or getattr(chat.banned_rights, "view_messages", False))
+        )):
+            return
+        if isinstance(chat, Chat) and (chat.left or chat.deactivated or chat.migrated_to):
             return
         chat_id = full_chat_id(chat)
         if (chat_id in self._watched and not new_membership) or not await self.may_own(chat_id):
@@ -4737,6 +4746,7 @@ class Poster:
             int(getattr(chat, "participants_count", 0) or 0),
             account_id=self.account_id, new_membership=new_membership, member_since=channel_member_since(chat),
         )
+        await self.store.set_vpn_approved(chat_id, True)
         await self.refresh()
         log.info("new group registered: %s", getattr(chat, "title", chat_id))
 
@@ -4765,7 +4775,7 @@ class Poster:
             log.exception("on_message failed to score/queue lead")
 
     async def _radar(self, chat_id: int, msg: Any, get_sender: Any) -> None:
-        """Run the radar on one message of a watched, manually approved group."""
+        """Run the radar on one message of a watched group."""
         if not self.enabled:
             return
         try:
@@ -12344,8 +12354,8 @@ class Panel:
         "join_gap_min": "کمترین فاصله بین دو عضویت.",
         "join_gap_max": "بیشترین فاصله بین دو عضویت.",
         "voice_pct": "چند درصد ارسال‌ها به‌جای متن، یکی از ویس‌ها باشد.",
-        "auto_leave": "خروج از گروهی که ارسال در آن به اندازهٔ «مدت سکوت تا خروج» محدود مانده، پس از بررسی دوباره. گروه‌های کوچک یا کم‌پیام بعد از ۲۴ ساعت مهلت و خبر قبلی بررسی می‌شوند.",
-        "mute_exit_days": "اگر سکوت تأییدشدهٔ گروه این تعداد روز ادامه داشته باشد و خروج خودکار روشن باشد، اکانت از آن خارج می‌شود.",
+        "auto_leave": "خروج از گروه پس از تأیید سکوت دائمی یا پایان مهلت سکوت موقت. گروه‌های کوچک یا کم‌پیام بعد از ۲۴ ساعت مهلت و خبر قبلی بررسی می‌شوند.",
+        "mute_exit_days": "اگر سکوت موقتِ تأییدشده این تعداد روز ادامه داشته باشد و خروج خودکار روشن باشد، اکانت از گروه خارج می‌شود.",
         "min_msgs_per_day": "گروهی که کمتر از این پیام در روز داشته باشد، مرده حساب می‌شود.",
         "min_members": "گروهی که کمتر از این عضو داشته باشد، ترک می‌شود.",
         "glim": "سقف ارسال روزانه فقط برای همین گروه. با ➖ و ➕ عوضش کن.",

@@ -74,6 +74,34 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await self.poster().sync_dialogs()
         active = {g["chat_id"] for g in await self.store.active_groups(self.account_id)}
         self.assertEqual(active, {-1, herald.full_chat_id(chats[3])})
+        self.assertEqual(self.store.vpn_ok, active)
+
+    async def test_synced_and_registered_groups_send_messages_to_the_radar(self):
+        synced, registered = supergroup(20), supergroup(21)
+        synced_id = herald.full_chat_id(synced)
+        await self.store.upsert_group(synced_id, synced.title, None, 50, self.account_id)
+        self.assertFalse(await self.store.is_vpn_approved(synced_id))
+
+        async def dialogs():
+            yield SimpleNamespace(entity=synced)
+
+        self.client.iter_dialogs = dialogs
+        poster = self.poster()
+        await poster.sync_dialogs()
+        await poster._register_chat(registered, new_membership=True)
+
+        for chat in (synced, registered):
+            with self.subTest(chat=chat.title):
+                chat_id = herald.full_chat_id(chat)
+                self.assertTrue(await self.store.is_vpn_approved(chat_id))
+                buyer = tl_types.User(id=500 + chat.id, first_name="مشتری")
+                self.client.get_entity.return_value = buyer
+                message = tl_types.Message(
+                    id=7, peer_id=tl_types.PeerChannel(chat.id), from_id=tl_types.PeerUser(buyer.id),
+                    message="قیمت کانفیگ وی‌پی‌ان چنده؟",
+                )
+                await poster.on_raw(tl_types.UpdateNewChannelMessage(message, pts=1, pts_count=1))
+                self.assertTrue(await self.store.lead_exists(chat_id, message.id))
 
     async def test_flood_wait_on_a_join_request_does_not_drop_current_groups(self):
         chat = supergroup(25)
@@ -89,6 +117,7 @@ class ReliabilityTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(poster, "_check_cooperation_requests", AsyncMock(return_value=False)):
             await poster.sync_dialogs()
         self.assertEqual({g["chat_id"] for g in await self.store.active_groups(self.account_id)}, {chat_id})
+        self.assertEqual(self.store.vpn_ok, {chat_id})
 
     # -- joining a group we are already in -------------------------------
 
