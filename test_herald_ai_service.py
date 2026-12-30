@@ -4,6 +4,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import herald
 import herald_ai as ai
@@ -16,6 +17,7 @@ OWNER_PROMPT = Path(__file__).with_name("herald_ai_prompt.txt")
 TEST_KEY = "fake-herald-service-key"
 NOW = datetime(2026, 12, 31, 22, tzinfo=timezone.utc).timestamp()
 LEAD = {"lead_type": "sale", "message_type": "initial", "message": "سلام، قیمت کانفیگ چنده؟"}
+BROKEN_REPLY = "سرویس VIP سرعت و پایداری بالاتری داره، میتونی از Ravens_robot ا��تحانش کنی"
 
 
 def catalog():
@@ -64,7 +66,7 @@ class CatalogTests(unittest.TestCase):
     def test_render_uses_current_tiers_unlimited_trial_and_handles(self):
         rendered = render_system_prompt(self.raw, catalog())
         block = rendered.split(PRICE_START, 1)[1].split(PRICE_END, 1)[0]
-        economic, vip = block.split("## قیمت ۳۰ روزه VIP", 1)
+        economic, vip = block.split("## قیمت ۳۰ روزه سرویس ویژه", 1)
         self.assertIn("10GB = 47000", economic)
         self.assertIn("25GB = 91000", economic)
         self.assertIn("Unlimited = 191000", economic)
@@ -358,6 +360,42 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         rows = await self.store.q("SELECT request_id, cost_usd FROM ai_usage ORDER BY id")
         self.assertEqual([row["request_id"] for row in rows], ["test-1", "test-2"])
         self.assertTrue(all(row["cost_usd"] > 0 for row in rows))
+
+    async def test_broken_reply_is_retried_with_the_same_payload_and_recorded_twice(self):
+        await self.enable()
+        replies = iter((BROKEN_REPLY, "سرويس VIP سرعت بالاتری داره."))
+        chat = self.client.chat
+
+        async def respond(payload):
+            self.assertTrue(self.service._request_lock.locked())
+            self.client.reply = next(replies)
+            return await chat(payload)
+
+        with patch.object(self.client, "chat", side_effect=respond) as mocked:
+            result = await self.service.generate(**LEAD)
+        self.assertEqual(mocked.await_count, 2)
+        first, retry = self.client.payloads
+        self.assertEqual(first, retry)
+        self.assertEqual(result.reply, "سرویس ویژه سرعت بالاتری داره.")
+        self.assertEqual(result.request_id, "test-2")
+        rows = await self.store.q("SELECT request_id, cost_usd FROM ai_usage ORDER BY id")
+        self.assertEqual([row["request_id"] for row in rows], ["test-1", "test-2"])
+        self.assertAlmostEqual(result.cost_usd, sum(row["cost_usd"] for row in rows))
+        self.assertEqual(result.usage, {key: 2 * count for key, count in ai.parse_usage(self.client.usage).items()})
+
+    async def test_invalid_character_after_retry_raises_without_a_third_call(self):
+        await self.enable()
+        self.client.reply = "\x1cسلام"
+        with self.assertRaisesRegex(ai.AIError, "نویسهٔ خراب یا نامعتبر"):
+            await self.service.generate(**LEAD)
+        self.assertEqual(len(self.client.payloads), 2)
+        rows = await self.store.q("SELECT request_id FROM ai_usage ORDER BY id")
+        self.assertEqual([row["request_id"] for row in rows], ["test-1", "test-2"])
+
+    def test_validate_draft_rejects_broken_text_and_normalizes_a_clean_draft(self):
+        with self.assertRaisesRegex(ai.AIError, "نویسهٔ خراب یا نامعتبر"):
+            self.service.validate_draft(BROKEN_REPLY)
+        self.assertEqual(self.service.validate_draft("سرويس VIP رو امتحان كن."), "سرویس ویژه رو امتحان کن.")
 
     async def test_renewal_uses_same_system_and_key_with_one_completion_token(self):
         await self.enable()

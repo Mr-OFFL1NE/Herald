@@ -39,14 +39,14 @@ class HeraldAIFlowTests(unittest.IsolatedAsyncioTestCase):
             settings=AsyncMock(return_value={"mode": "suggest"}),
             generate=AsyncMock(return_value=self.result(self.draft)),
             renew_due=AsyncMock(),
-            validate_draft=lambda body: None,
+            validate_draft=lambda body: body,
         )
         self.mgr = herald.Accounts(self.store, self.cfg, self.settings)
         self.local_ai = SimpleNamespace(
             settings=AsyncMock(return_value={"mode": "suggest"}),
             generate=AsyncMock(return_value=self.result("پاسخ لوکال")),
             renew_due=AsyncMock(),
-            validate_draft=lambda body: None,
+            validate_draft=lambda body: body,
         )
         self.control = herald.Control(self.bot, self.store, self.cfg, self.mgr,
                                       ai_service=self.ai, ai_local_service=self.local_ai)

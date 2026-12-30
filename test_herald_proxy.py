@@ -31,6 +31,8 @@ class ProxyCase(SpecCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         await super().asyncSetUp()
+        os.environ.pop("PROXY_SHARE_MAX", None)
+        self.cfg.proxy_share_max = h.Config().proxy_share_max
         self.cfg.proxy_pool_file = str(self.folder / "proxies.json")
         self.cfg.api_id, self.cfg.api_hash = 10, "a" * 32
         self.mgr.posters.clear()  # these tests connect accounts themselves
@@ -93,6 +95,7 @@ class ProxyCase(SpecCase):
 
 class AssignmentTests(ProxyCase):
     async def test_each_account_connects_through_its_own_proxy(self):
+        self.cfg.proxy_share_max = 1
         second = await self.account("two", 20)
         self.pool(1001, 1002)
         self.assertTrue(await self.start())
@@ -149,6 +152,7 @@ class AssignmentTests(ProxyCase):
                     self.assertIn(h.PROXY_POOL_EMPTY, view.text)
 
     async def test_more_accounts_than_proxies(self):
+        self.cfg.proxy_share_max = 1
         second = await self.account("two", 20)
         self.pool(1001)
         await self.start()
@@ -181,13 +185,72 @@ class AssignmentTests(ProxyCase):
         self.pool(1001, 1002)
         await self.start()
         flow = await self.mgr._open_login(ADMIN, "+12025550123")
-        self.assertEqual(flow.client.proxy["port"], 1002)
-        self.assertEqual(await self.mgr._free_proxies(), [])
+        self.assertEqual(flow.client.proxy["port"], 1001)
+        self.assertEqual([entry.port for entry in await self.mgr._free_proxies()], [1002])
+        self.assertNotEqual(flow.fingerprint["device_model"], (await self.store.account(self.aid))["device_model"])
         flow.client.get_me = AsyncMock(return_value=User(id=30))
         new = await self.mgr._login_finish(ADMIN)
-        self.assertEqual((await self.row(new))["proxy_url"], key(1002))
-        self.assertEqual((self.route(new), self.mgr.poster(new).proxy_block), (1002, ""))
-        self.assertEqual(self.mgr._proxy_reserved, set())
+        self.assertEqual((await self.row(new))["proxy_url"], key(1001))
+        self.assertEqual((self.route(new), self.mgr.poster(new).proxy_block), (1001, ""))
+        self.assertEqual(await self.store.ensure_fingerprint(new), flow.fingerprint)
+        self.assertEqual(self.mgr._proxy_reserved, {})
+
+    async def test_two_accounts_share_a_proxy_and_exit_ip_but_a_third_cannot(self):
+        self.assertEqual(self.cfg.proxy_share_max, 2)
+        second = await self.account("two", 20)
+        third = await self.account("three", 30)
+        self.pool(1001)
+        for account_id in (self.aid, second):
+            self.assertTrue(await self.start(account_id))
+            self.assertEqual(self.route(account_id), 1001)
+            self.assertTrue(await self.mgr.check_account_proxy(account_id))
+            self.assertEqual((await self.store.proxy_info(account_id))["ip"], "203.0.113.7")
+        self.assertIsNone(await self.mgr._reserve_proxy())
+        self.pool(1001, 1002)
+        self.assertTrue(await self.start(third))
+        self.assertEqual(self.route(third), 1002)
+        self.assertFalse(await self.mgr.check_account_proxy(third))
+        self.assertEqual((await self.row(third))["fail_count"], 1)
+        self.assertEqual((await self.store.proxy_info(third))["ip"], "")
+        self.assertTrue(await self.mgr.check_account_proxy(second))
+        await self.store.disable_account(second, removed_at=h.utcnow())
+        self.assertTrue(await self.mgr.check_account_proxy(third))
+
+    async def test_share_max_three_allows_three_accounts_on_one_proxy_and_ip(self):
+        self.cfg.proxy_share_max = 3
+        self.pool(1001)
+        for account_id in (self.aid, await self.account("two", 20), await self.account("three", 30)):
+            self.assertTrue(await self.start(account_id))
+            self.assertEqual(self.route(account_id), 1001)
+            self.assertTrue(await self.mgr.check_account_proxy(account_id))
+        self.assertIsNone(await self.mgr._reserve_proxy())
+
+    async def test_concurrent_reservations_release_only_their_own_slots(self):
+        self.pool(1001)
+        second_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def check(entry):
+            if self.mgr._proxy_reserved[entry.key] == 1:
+                await second_started.wait()
+                return False
+            second_started.set()
+            await release.wait()
+            return True
+
+        with patch.object(h, "check_proxy", check):
+            first = asyncio.create_task(self.mgr._reserve_proxy())
+            second = asyncio.create_task(self.mgr._reserve_proxy())
+            try:
+                await asyncio.wait_for(second_started.wait(), 1)
+                self.assertIsNone(await first)
+                self.assertEqual(self.mgr._proxy_reserved, {key(1001): 1})
+            finally:
+                release.set()
+                entry = await second
+        self.assertEqual(self.mgr._proxy_reserved, {key(1001): 1})
+        self.mgr._unreserve(entry)
+        self.assertEqual(self.mgr._proxy_reserved, {})
 
     async def test_cancelled_login_frees_the_proxy(self):
         self.pool(1001)
@@ -209,7 +272,7 @@ class LoginDeadlineTests(ProxyCase):
     async def test_an_expired_login_returns_its_proxy(self):
         self.pool(1001)
         flow = await self.mgr._open_login(ADMIN, "+12025550123")
-        self.assertEqual(self.mgr._proxy_reserved, {key(1001)})
+        self.assertEqual(self.mgr._proxy_reserved, {key(1001): 1})
         self.panel._waiting[(ADMIN, ADMIN)] = ("acc_code", time.monotonic() + 0.1, 100)
         self.panel._watch_login((ADMIN, ADMIN))
         await asyncio.sleep(0.02)
@@ -218,7 +281,7 @@ class LoginDeadlineTests(ProxyCase):
         await asyncio.sleep(0.12)
         self.assertIs(self.mgr.logins.get(ADMIN), flow)
         await asyncio.wait_for(flow.expiry, 5)
-        self.assertEqual((self.mgr.logins, self.mgr._proxy_reserved, self.panel._waiting), ({}, set(), {}))
+        self.assertEqual((self.mgr.logins, self.mgr._proxy_reserved, self.panel._waiting), ({}, {}, {}))
 
     async def test_the_code_prompt_starts_the_deadline(self):
         self.pool(1001)
@@ -231,7 +294,7 @@ class LoginDeadlineTests(ProxyCase):
         with patch.object(self.panel, "_take_phone", take), patch.object(self.panel, "INPUT_TTL", 0.1):
             await self.panel.on_input(message)
             await asyncio.wait_for(self.mgr.logins[ADMIN].expiry, 5)
-        self.assertEqual(self.mgr._proxy_reserved, set())
+        self.assertEqual(self.mgr._proxy_reserved, {})
 
 
 class HealthTests(ProxyCase):
@@ -269,6 +332,8 @@ class HealthTests(ProxyCase):
         self.assertEqual((row["state"], row["fail_count"], row["ok_count"]), ("ok", 2, 0))
 
     async def test_same_exit_ip_is_not_accepted(self):
+        self.cfg.proxy_share_max = 1
+        self.dead.clear()
         second = await self.account("two", 20)
         await self.store.assign_account_proxy(second, key(1002))
         await self.store.set_proxy_info(second, ip="203.0.113.7")
@@ -300,6 +365,7 @@ class HealthTests(ProxyCase):
         self.assertIn(h.PROXY_POOL_EMPTY, (await self.panel.r_acc_proxy(None, [str(self.aid), "test"])).toast)
 
     async def test_the_first_owner_of_an_exit_ip_stays_valid(self):
+        self.cfg.proxy_share_max = 1
         self.dead.clear()
         second = await self.account("two", 20)
         await self.start(second)
@@ -310,6 +376,7 @@ class HealthTests(ProxyCase):
         self.assertEqual([(await self.row(a))["fail_count"] for a in (self.aid, second)], [0, 1])
 
     async def test_a_shared_ip_saved_earlier_gets_one_owner(self):
+        self.cfg.proxy_share_max = 1
         self.dead.clear()
         second = await self.account("two", 20)
         await self.start(second)
@@ -354,6 +421,7 @@ class HealthTests(ProxyCase):
                          (key(1001), key(1002), "failover"))
 
     async def test_a_direct_account_refuses_a_shared_ip_and_keeps_its_deadline(self):
+        self.cfg.proxy_share_max = 1
         await self.make_direct()
         second = await self.account("two", 20)
         await self.store.set_proxy_info(second, ip="203.0.113.7")
@@ -393,7 +461,18 @@ class HealthTests(ProxyCase):
             self.assertTrue(await self.mgr._failover_to_next_proxy(self.aid, key(1001), ""))
         self.assertEqual((self.route(), await self.store.proxy_bans()), (1002, {}))
 
+    async def test_failover_uses_a_proxy_with_one_occupant(self):
+        second = await self.account("two", 20)
+        self.assertTrue(await self.start(second))
+        self.assertEqual(self.route(second), 1002)
+        self.assertTrue(await self.mgr.check_account_proxy(second))
+        self.assertTrue(await self.mgr._failover_to_next_proxy(self.aid, key(1001), "203.0.113.1"))
+        self.assertEqual(self.route(), 1002)
+        self.assertEqual((await self.store.proxy_info(self.aid))["ip"], "203.0.113.7")
+        self.assertEqual(await self.store.proxy_bans(), {})
+
     async def test_the_second_attempt_uses_the_saved_row(self):
+        self.cfg.proxy_share_max = 1
         second = await self.account("two", 20)
         await self.store.set_proxy_info(second, ip="203.0.113.7")  # so 1002 is refused
         self.cfg.proxy_subscription_url = "https://sub.example/x"
@@ -407,7 +486,7 @@ class HealthTests(ProxyCase):
 
     async def make_direct(self):
         self.pool(1001, 1009)  # 1009 answers, so the host is up, but it is taken: nothing free to switch to
-        self.mgr._proxy_reserved.add(key(1009))
+        self.mgr._proxy_reserved[key(1009)] = self.cfg.proxy_share_max
         self.dead = {1001}
         for _ in range(3):
             await self.proxy_fails()
@@ -497,7 +576,7 @@ class ChangeTests(ProxyCase):
         self.assertIn("ثبت نشد", toast)
         self.assertEqual((self.route(), (await self.row())["proxy_url"]), (1001, key(1001)))
         self.assertTrue(self.mgr.poster(self.aid).online)
-        self.assertEqual((self.mgr._proxy_reserved, self.mgr._api_changes), (set(), set()))
+        self.assertEqual((self.mgr._proxy_reserved, self.mgr._api_changes), ({}, set()))
 
     async def test_nothing_free(self):
         self.pool(1001)

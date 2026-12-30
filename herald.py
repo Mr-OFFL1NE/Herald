@@ -66,12 +66,13 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections import Counter
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterator
+from typing import Any, Awaitable, Callable, Iterable, Iterator
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
@@ -895,6 +896,7 @@ class Config:
         # One SOCKS5 proxy per account; the pool file holds the passwords (see docs/proxies.md).
         self.proxy_enabled = os.getenv("PROXY_ENABLED", "1") == "1"
         self.proxy_pool_file = os.getenv("PROXY_POOL_FILE", "") or str(Path(self.db_path).parent / "proxies.json")
+        self.proxy_share_max = max(1, _env_int("PROXY_SHARE_MAX", 2))
         self.proxy_health_interval = max(10, _env_int("PROXY_HEALTH_INTERVAL", 300))
         self.proxy_fail_threshold = max(1, _env_int("PROXY_FAIL_THRESHOLD", 3))
         self.proxy_recover_threshold = max(1, _env_int("PROXY_RECOVER_THRESHOLD", 2))
@@ -3140,7 +3142,7 @@ class Store:
         keys = ("device_model", "system_version", "app_version", "lang_code")
         if all(row[k] for k in keys):
             return {k: row[k] for k in keys}
-        fp = new_fingerprint()
+        fp = new_fingerprint(avoid=(account["device_model"] for account in await self.accounts()))
         await self.ex(
             "UPDATE accounts SET device_model=?,system_version=?,app_version=?,lang_code=? WHERE id=?",
             (fp["device_model"], fp["system_version"], fp["app_version"], fp["lang_code"], account_id),
@@ -3217,16 +3219,18 @@ class Store:
         await self.set(f"proxy_info:{account_id}", json.dumps(await self.proxy_info(account_id) | fields))
 
     async def proxy_infos(self) -> dict[int, dict[str, Any]]:
-        """Every account's proxy details, for the exit-IP collision check."""
+        """Proxy details for non-removed accounts, for the exit-IP capacity check."""
         rows = await self.q("SELECT key,value FROM settings WHERE key LIKE 'proxy_info:%'")
+        active = {account["id"] for account in await self.accounts()}
         out: dict[int, dict[str, Any]] = {}
         for row in rows:
             try:
                 account_id = int(row["key"].split(":", 1)[1])
             except (IndexError, ValueError):
                 continue
-            out[account_id] = {"direct": False, "failing_since": 0, "direct_since": 0, "ip": ""} | json.loads(
-                row["value"] or "{}")
+            if account_id in active:
+                out[account_id] = {"direct": False, "failing_since": 0, "direct_since": 0, "ip": ""} | json.loads(
+                    row["value"] or "{}")
         return out
 
     # -- proxy pool --------------------------------------------------------
@@ -3791,17 +3795,21 @@ DEVICE_MODELS = (
     "HUAWEI ELS-NX9", "OPPO CPH2385", "realme RMX3472", "vivo V2207",
     "Samsung SM-G998B", "Samsung SM-A546B", "Xiaomi 23021RAAEG", "Xiaomi 22111317G",
     "Google Pixel 8", "OnePlus CPH2581", "motorola moto g84 5G", "HONOR ALI-NX1",
+    "Samsung SM-S928B", "Samsung SM-S918B", "Samsung SM-A556E", "Xiaomi 2312DRA50G", "Xiaomi 23117RA68G",
+    "Google Pixel 8 Pro", "Google Pixel 9", "OnePlus CPH2583", "motorola moto g54 5G", "HONOR MAA-AN10",
 )
 SYSTEM_VERSIONS = ("SDK 34", "SDK 33", "SDK 32", "SDK 31", "SDK 30", "SDK 29")
 APP_VERSIONS = ("11.12.1 (5432)", "11.11.2 (5310)", "11.10.0 (5204)", "11.9.1 (5152)", "11.8.0 (5071)")
 LANG_CODES = ("fa", "en", "fa-IR")
 
 
-def new_fingerprint() -> dict[str, str]:
+def new_fingerprint(avoid: Iterable[str | None] = ()) -> dict[str, str]:
     """A random device description for one account; stored so it never changes."""
     rng = random.SystemRandom()
+    used = set(avoid)
+    models = [model for model in DEVICE_MODELS if model not in used]
     return {
-        "device_model": rng.choice(DEVICE_MODELS),
+        "device_model": rng.choice(models or DEVICE_MODELS),
         "system_version": rng.choice(SYSTEM_VERSIONS),
         "app_version": rng.choice(APP_VERSIONS),
         "lang_code": rng.choice(LANG_CODES),
@@ -6162,7 +6170,7 @@ class Accounts:
         self.ad_limiter = AdLimiter(cfg.global_ad_gap, cfg.global_ads_per_hour)
         self._photo_changes: set[int] = set()
         self._name_changes: set[int] = set()
-        self._proxy_reserved: set[str] = set()  # being tried; not in the database yet
+        self._proxy_reserved: Counter[str] = Counter()  # slots held before assignment
         self._proxy_checks: dict[int, asyncio.Lock] = {}
         self._pool_problem = ""
         self._proxy_apply_lock = asyncio.Lock()
@@ -6704,29 +6712,33 @@ class Accounts:
         return pool
 
     async def _free_proxies(self) -> list[ProxyEntry]:
-        used = {row["proxy_url"] for row in (await self.store.account_proxies()).values()} | self._proxy_reserved
-        used |= (await self.store.proxy_bans()).keys()
-        return [entry for key, entry in self.proxy_pool().items() if key not in used]
+        assigned = Counter(row["proxy_url"] for row in (await self.store.account_proxies()).values())
+        banned = await self.store.proxy_bans()
+        return [entry for key, entry in self.proxy_pool().items()
+                if key not in banned and assigned[key] + self._proxy_reserved[key] < self.cfg.proxy_share_max]
 
     async def _reserve_proxy(self, skip: tuple[str, ...] = ()) -> ProxyEntry | None:
         """A free proxy that works right now, reserved for the caller."""
         tried: set[str] = set(skip)
         while entry := next((e for e in await self._free_proxies() if e.key not in tried), None):
             tried.add(entry.key)
-            self._proxy_reserved.add(entry.key)
+            self._proxy_reserved[entry.key] += 1
             works = False
             try:
                 works = await check_proxy(entry)
             finally:
                 if not works:
-                    self._proxy_reserved.discard(entry.key)
+                    self._unreserve(entry)
             if works:
                 return entry
         return None
 
     def _unreserve(self, entry: ProxyEntry | None) -> None:
         if entry is not None:
-            self._proxy_reserved.discard(entry.key)
+            if self._proxy_reserved[entry.key] > 1:
+                self._proxy_reserved[entry.key] -= 1
+            else:
+                self._proxy_reserved.pop(entry.key, None)
 
     async def _account_proxy(self, account_id: int) -> sqlite3.Row | None:
         """The account's proxy; one that is no longer in the pool is given up."""
@@ -6744,8 +6756,10 @@ class Accounts:
         if row is None:
             entry = await self._reserve_proxy()
             if entry is not None:
-                await self.store.assign_account_proxy(account_id, entry.key)
-                self._unreserve(entry)
+                try:
+                    await self.store.assign_account_proxy(account_id, entry.key)
+                finally:
+                    self._unreserve(entry)
             return entry
         if not row["enabled"] or (await self.store.proxy_info(account_id))["direct"]:
             return None
@@ -6796,7 +6810,10 @@ class Accounts:
                 return "unavailable"  # changed from the panel meanwhile
             entry = None
             if action == "new":
-                entry = await self._reserve_proxy(tuple(tried or ()))
+                skip = tuple(tried or ())
+                if saved is not None:
+                    skip += (saved["proxy_url"],)
+                entry = await self._reserve_proxy(skip)
                 if entry is None:
                     return "none_free"
                 if tried is not None:
@@ -6869,13 +6886,12 @@ class Accounts:
             await self.store.set_proxy_info(account_id, direct=False, failing_since=0)
 
     async def _ip_used_elsewhere(self, account_id: int, ip: str) -> bool:
-        """Another account already exits through this address."""
+        """Whether other accounts fill the available slots for this exit IP."""
         if not ip:
             return False
-        for other, info in (await self.store.proxy_infos()).items():
-            if other != account_id and info.get("ip") == ip:
-                return True
-        return False
+        others = sum(other != account_id and info["ip"] == ip
+                     for other, info in (await self.store.proxy_infos()).items())
+        return others >= self.cfg.proxy_share_max
 
     async def check_account_proxy(self, account_id: int, *, manual: bool = False) -> bool | None:
         """Test the account's proxy and act on the result; None when there is nothing to test.
@@ -6904,7 +6920,7 @@ class Accounts:
             elif shared:
                 info = await self.store.proxy_info(account_id)
                 if info["ip"] == ip and info.get("blocked_ip") != ip:
-                    await self.store.set_proxy_info(account_id, ip="")  # one owner is enough
+                    await self.store.set_proxy_info(account_id, ip="")
             if not works and not manual and time.monotonic() < self._proxy_restart_grace_until:
                 return False  # xray was just restarted on the proxy host; blame nobody yet
             if not reachable and not manual and time.monotonic() < self._proxy_host_outage_until:
@@ -7163,8 +7179,10 @@ class Accounts:
                     else:
                         entry = await self._reserve_proxy()
                         if entry is not None:
-                            await self.store.assign_account_proxy(account_id, entry.key)
-                            self._unreserve(entry)
+                            try:
+                                await self.store.assign_account_proxy(account_id, entry.key)
+                            finally:
+                                self._unreserve(entry)
             except Exception as error:
                 log.error("proxy check of account %s failed (%s)", account_id, type(error).__name__)
         await self.refresh_proxy_blocks()
@@ -7282,10 +7300,11 @@ class Accounts:
     async def _open_login(self, admin_id: int, phone: str) -> LoginFlow:
         await self.login_cancel(admin_id)
         digits = re.sub(r"\D", "", phone)
-        for row in await self.store.accounts():
+        accounts = await self.store.accounts()
+        for row in accounts:
             if row["phone"] and re.sub(r"\D", "", row["phone"]) == digits:
                 raise LoginError(f"این شماره قبلاً به‌عنوان «{row['label']}» اضافه شده.")
-        fingerprint = new_fingerprint()
+        fingerprint = new_fingerprint(avoid=(row["device_model"] for row in accounts))
         session = self._new_session()
         proxy = await self._reserve_proxy() if self.cfg.proxy_enabled else None
         try:
@@ -7407,24 +7426,24 @@ class Accounts:
         if self.logins.get(admin_id) is not flow:
             raise asyncio.CancelledError
         self.logins.pop(admin_id)
-        try:
-            return await self._login_accept(flow, me, existing)
-        finally:
-            self._unreserve(flow.proxy)
+        return await self._login_accept(flow, me, existing)
 
     async def _login_accept(self, flow: LoginFlow, me: Any, existing: list[sqlite3.Row]) -> int:
-        if flow.qr_wait is not None and tg_utils.parse_phone(getattr(me, "phone", None)) != flow.phone.removeprefix("+"):
-            await self._reject_new_session(flow)
-            raise LoginError("QR با حساب دیگری اسکن شد. در گوشی وارد اکانت همان شماره شو و دوباره امتحان کن.")
-        for row in existing:
-            if row["user_id"] == me.id:
-                # a second session of an account we already run: drop it
+        try:
+            if flow.qr_wait is not None and tg_utils.parse_phone(getattr(me, "phone", None)) != flow.phone.removeprefix("+"):
                 await self._reject_new_session(flow)
-                raise LoginError(f"این اکانت قبلاً به‌عنوان «{row['label']}» اضافه شده.")
-        account_id = await self.store.add_account(flow.session, phone=flow.phone, user_id=me.id,
-                                                  **(flow.fingerprint or {}))
-        if flow.proxy is not None:
-            await self.store.assign_account_proxy(account_id, flow.proxy.key)
+                raise LoginError("QR با حساب دیگری اسکن شد. در گوشی وارد اکانت همان شماره شو و دوباره امتحان کن.")
+            for row in existing:
+                if row["user_id"] == me.id:
+                    # a second session of an account we already run: drop it
+                    await self._reject_new_session(flow)
+                    raise LoginError(f"این اکانت قبلاً به‌عنوان «{row['label']}» اضافه شده.")
+            account_id = await self.store.add_account(flow.session, phone=flow.phone, user_id=me.id,
+                                                      **(flow.fingerprint or {}))
+            if flow.proxy is not None:
+                await self.store.assign_account_proxy(account_id, flow.proxy.key)
+        finally:
+            self._unreserve(flow.proxy)
         row = await self.store.account(account_id)
         await self.start(row, client=flow.client, proxy=flow.proxy)
         await self.refresh_proxy_blocks()
@@ -10847,7 +10866,7 @@ class Control:
             body = saved["draft"]
             if not self.ai_review_row_sendable(saved, body):
                 raise herald_ai.AIError("متن پیشنهادی قابل ارسال نیست.")
-            self.ai_engine().validate_draft(body)
+            body = self.ai_engine().validate_draft(body)
             lead = await self.check_new_ai_lead(saved, verify=True)
             _, prior = await self.store.ai_conversation(saved)
             if (len(prior) >= herald_sales.MAX_TURNS
@@ -11283,7 +11302,7 @@ class Control:
                 return None
         if new_review and not own:
             try:
-                self.ai_engine().validate_draft(sent_body or "")
+                sent_body = self.ai_engine().validate_draft(sent_body)
             except herald_ai.AIError as error:
                 await cq.answer(str(error), show_alert=True)
                 return None

@@ -44,6 +44,10 @@ class AIError(Exception):
     """A short error safe to show in the admin panel."""
 
 
+class InvalidReplyCharacters(AIError):
+    """The model or a stored draft contains invalid Unicode characters."""
+
+
 def read_key(path) -> str:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -202,6 +206,10 @@ _REASONING_END = re.compile(r"<\s*/\s*(?:think(?:ing)?|analysis|reasoning)\s*>",
 _REASONING_TAG = re.compile(r"<\s*/?\s*(?:think(?:ing)?|analysis|reasoning)\b|<\|(?:analysis|reasoning)\|>", re.I)
 _FORMATTED_REPLY = re.compile(r"```|~~~|^[ \t]*#{1,6}(?:\s|$)|^[ \t]*\S[^\n]*\n[ \t]*(?:=+|-+)[ \t]*$", re.M)
 _LEAK_MARKERS = ("# نقش و هدف", "قوانین لحن و نگارش", "system prompt", "پرامپت سیستمی")
+_REPLY_LETTERS = str.maketrans("يك", "یک")
+_PLAN_WORDS = {"vip": "ویژه", "unlimited": "نامحدود", "gb": "گیگ"}
+_PLAN_WORD = re.compile(r"(?<!@)\b(?ai:vip|unlimited|gb)\b")
+_REPLY_WHITESPACE = " \t\r\n"
 
 
 def extract_reply(result) -> tuple[str, dict]:
@@ -215,27 +223,41 @@ def extract_reply(result) -> tuple[str, dict]:
         raise AIError("مدل پاسخ نهایی کاملی برنگرداند.")
     if isinstance(content, str):
         # Some templates prefill the opening tag, so only the closing tag appears.
-        content = _REASONING_END.split(content)[-1].strip()
+        content = _REASONING_END.split(content)[-1].strip(_REPLY_WHITESPACE)
     if not isinstance(content, str) or not content:
         raise AIError("مدل متن پاسخ برنگرداند.")
     usage = result.get("usage")
     return content, usage if isinstance(usage, dict) else {}
 
 
-def validate_reply(text, *, secrets=(), system_text="") -> str:
+def normalize_reply_text(text, *, handles=()) -> str:
     if not isinstance(text, str):
         raise AIError("متن پاسخ معتبر نیست.")
-    normalized = " ".join(text.split())
-    folded = normalized.casefold()
+    if any(char not in _REPLY_WHITESPACE + "\u200c" and
+           (char == "\ufffd" or unicodedata.category(char).startswith("C")) for char in text):
+        raise InvalidReplyCharacters("متن پاسخ نویسهٔ خراب یا نامعتبر دارد.")
+    protected = {handle.casefold() for handle in handles}
+
+    def replace_plan_word(match):
+        word = match[0].casefold()
+        return match[0] if word in protected else _PLAN_WORDS[word]
+
+    return _PLAN_WORD.sub(replace_plan_word, text.translate(_REPLY_LETTERS))
+
+
+def validate_reply(text, *, secrets=(), system_text="", handles=()) -> str:
+    normalized = " ".join(normalize_reply_text(text, handles=handles).split())
+    raw = " ".join(text.split())
+    folded = raw.casefold()
     if folded == NO_REPLY.casefold():
         return NO_REPLY
-    if not normalized or len(normalized) > 800 or NO_REPLY.casefold() in folded:
+    if not normalized or max(len(raw), len(normalized)) > 800 or NO_REPLY.casefold() in folded:
         raise AIError("متن پاسخ معتبر نیست.")
     system = " ".join(system_text.casefold().split())
     if (
         any(marker in folded for marker in _LEAK_MARKERS)
         or (system and system in folded)
-        or any(secret and (secret in text or secret in normalized) for secret in secrets)
+        or any(secret and (secret in text or secret in raw or secret in normalized) for secret in secrets)
         or _REASONING_TAG.search(text) or _FORMATTED_REPLY.search(text)
     ):
         raise AIError("پاسخ مدل شامل محتوای داخلی یا قالب نامعتبر است.")

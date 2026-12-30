@@ -36,6 +36,17 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         for key in ("device_model", "system_version", "app_version", "lang_code"):
             self.assertEqual(row[key], first[key])
 
+    async def test_new_fingerprints_use_different_models_while_available(self):
+        second_id = await self.store.add_account("second")
+        with patch.object(h, "DEVICE_MODELS", ("Google Pixel 8", "Google Pixel 9")):
+            first = await self.store.ensure_fingerprint(self.account_id)
+            second = await self.store.ensure_fingerprint(second_id)
+            self.assertNotEqual(first["device_model"], second["device_model"])
+            self.assertIn(h.new_fingerprint(avoid=h.DEVICE_MODELS)["device_model"], h.DEVICE_MODELS)
+            await self.store.disable_account(self.account_id, removed_at=h.utcnow())
+            third_id = await self.store.add_account("third")
+            self.assertEqual((await self.store.ensure_fingerprint(third_id))["device_model"], first["device_model"])
+
     def test_client_gets_the_fingerprint(self):
         cfg = self.cfg
         mgr = h.Accounts(self.store, cfg, self.st)
@@ -108,8 +119,8 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.vary_ad_body(body, seed), varied)
         self.assertNotEqual(varied, body)
 
-    def test_twenty_device_models_are_unique(self):
-        self.assertGreaterEqual(len(h.DEVICE_MODELS), 20)
+    def test_at_least_thirty_device_models_are_unique(self):
+        self.assertGreaterEqual(len(h.DEVICE_MODELS), 30)
         self.assertEqual(len(set(h.DEVICE_MODELS)), len(h.DEVICE_MODELS))
         fp = h.new_fingerprint()
         self.assertIn(fp["device_model"], h.DEVICE_MODELS)
