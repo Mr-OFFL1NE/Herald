@@ -349,8 +349,11 @@ class PrivateReplyTests(SpecCase):
 
 
 class MuteExitTests(SpecCase):
+    PERMANENT_UNTIL = datetime(2038, 1, 19, 3, 14, 7, tzinfo=timezone.utc)
+
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        await self.st.set("auto_leave", 1)
         self.until = (datetime.now(timezone.utc) + timedelta(days=60)).replace(microsecond=0)
         self.client.get_entity.return_value = types.Channel(
             1234, "Group", types.ChatPhotoEmpty(), datetime.now(timezone.utc), megagroup=True,
@@ -386,6 +389,44 @@ class MuteExitTests(SpecCase):
         await self.set_group(muted_until=self.until.isoformat(timespec="seconds"))
         await self.poster.review_muted_groups()
         self.poster.leave.assert_not_awaited()
+
+    async def permanently_muted(self, kind="personal", *, confirmed=True):
+        until = self.PERMANENT_UNTIL.isoformat(timespec="seconds")
+        await self.set_group(muted_until=until, confirmed_mute_until=until if confirmed else None,
+                             confirmed_mute_kind=kind if confirmed else None,
+                             confirmed_mute_started_at=self.ago() if confirmed else None)
+
+    async def test_permanent_mute_leaves_on_the_first_review(self):
+        await self.st.set("mute_exit_days", 14)
+        rights = types.ChatBannedRights(until_date=self.PERMANENT_UNTIL, send_messages=True)
+        chat = self.client.get_entity.return_value
+        for kind, confirmed in (("personal", True), ("everyone", True), ("everyone", False)):
+            with self.subTest(kind=kind, confirmed=confirmed):
+                chat.banned_rights = rights if kind == "personal" else None
+                chat.default_banned_rights = rights if kind == "everyone" else None
+                await self.permanently_muted(kind, confirmed=confirmed)
+                self.poster.leave.reset_mock()
+                await self.poster.review_muted_groups()
+                self.poster.leave.assert_awaited_once_with(
+                    GROUP, "سکوت تأییدشده برای همیشه", blocked=True, require_confirmation=True,
+                )
+
+    async def test_permanent_mute_must_still_be_permanent_on_review(self):
+        await self.permanently_muted()
+        await self.poster.review_muted_groups()
+        self.poster.leave.assert_not_awaited()
+        self.assertEqual((await self.group())["confirmed_mute_until"], self.until.isoformat(timespec="seconds"))
+
+    async def test_permanent_mute_respects_leave_setting_and_account_state(self):
+        self.client.get_entity.return_value.banned_rights.until_date = self.PERMANENT_UNTIL
+        await self.permanently_muted()
+        for auto_leave, enabled, limited in ((0, True, False), (1, False, False), (1, True, True)):
+            with self.subTest(auto_leave=auto_leave, enabled=enabled, limited=limited):
+                await self.st.set("auto_leave", auto_leave)
+                self.poster.enabled = enabled
+                self.poster.limited_until = time.monotonic() + 60 if limited else 0
+                await self.poster.review_muted_groups()
+                self.poster.leave.assert_not_awaited()
 
     async def test_damaged_value_means_two_days(self):
         self.assertEqual(self.st.get("mute_exit_days"), 2)

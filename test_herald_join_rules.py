@@ -130,6 +130,9 @@ class JoinRuleTests(unittest.IsolatedAsyncioTestCase):
                 for _ in range(2):
                     await self.first.sync_dialogs()
                     self.assertIsNotNone((await self.store.group(chat_id))["left_at"])
+                await self.first._register_chat(chat, new_membership=True)
+                self.assertIsNotNone((await self.store.group(chat_id))["left_at"])
+                self.assertFalse(await self.store.is_vpn_approved(chat_id))
         self.assertEqual((await self.store.account_health_inputs(self.first.account_id))[1], {"kick": 2})
 
     async def test_group_is_closed_to_every_account_after_three_removals(self):
