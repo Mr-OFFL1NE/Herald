@@ -48,6 +48,10 @@ class InvalidReplyCharacters(AIError):
     """The model or a stored draft contains invalid Unicode characters."""
 
 
+class LatinOpening(AIError):
+    """The first letter of a reply is outside the Arabic script."""
+
+
 def read_key(path) -> str:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -245,6 +249,12 @@ def normalize_reply_text(text, *, handles=()) -> str:
     return _PLAN_WORD.sub(replace_plan_word, text.translate(_REPLY_LETTERS))
 
 
+def check_reply_opening(text: str) -> None:
+    first_letter = next((char for char in text if char.isalpha()), None)
+    if first_letter is not None and not unicodedata.name(first_letter, "").startswith("ARABIC"):
+        raise LatinOpening("پاسخ نباید با حرف انگلیسی شروع شود.")
+
+
 def validate_reply(text, *, secrets=(), system_text="", handles=()) -> str:
     normalized = " ".join(normalize_reply_text(text, handles=handles).split())
     raw = " ".join(text.split())
@@ -261,6 +271,7 @@ def validate_reply(text, *, secrets=(), system_text="", handles=()) -> str:
         or _REASONING_TAG.search(text) or _FORMATTED_REPLY.search(text)
     ):
         raise AIError("پاسخ مدل شامل محتوای داخلی یا قالب نامعتبر است.")
+    check_reply_opening(normalized)
     return normalized
 
 

@@ -463,9 +463,18 @@ class Service:
                 reply, _ = ai.extract_reply(response)
                 try:
                     reply = ai.validate_reply(reply, secrets=(api_key,), system_text=rendered, handles=handles)
-                except ai.InvalidReplyCharacters:
+                except (ai.InvalidReplyCharacters, ai.LatinOpening) as error:
                     if attempt:
                         raise
+                    if isinstance(error, ai.LatinOpening):
+                        correction = {
+                            "role": "user",
+                            "content": (
+                                "پاسخ قبلی با حرف انگلیسی شروع شده بود. دوباره فقط متن پاسخ را بنویس. "
+                                "اولین حرف پاسخ را فارسی بگذار و نام ربات یا برنامه را وسط جمله بیاور."
+                            ),
+                        }
+                        payload = {**payload, "messages": [*payload["messages"], correction]}
                 else:
                     break
         if reply != ai.NO_REPLY:
@@ -478,6 +487,7 @@ class Service:
         """Re-check a stored draft against the current catalog before any send."""
         catalog = self._catalog()
         body = ai.normalize_reply_text(body, handles=_catalog_handles(catalog or {}).values())
+        ai.check_reply_opening(body)
         allowed, volumes = price_allowlist(catalog)
         ai.check_price_claims(body, allowed, volumes)
         return body

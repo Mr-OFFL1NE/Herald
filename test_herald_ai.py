@@ -87,9 +87,30 @@ class ReplyTests(unittest.TestCase):
             "سرویس ویژه نامحدود نیست، ۱۰ گیگ رو می‌تونی امتحان کنی.",
         )
         self.assertEqual(ai.validate_reply("پلن UNLIMITED موجوده."), "پلن نامحدود موجوده.")
-        exact_names = "Ravens_robot، JarvisVPN_Robot، VIP_robot، @Unlimited، V2Ray، V2Box، NPV Tunnel"
+        exact_names = "اسم‌ها Ravens_robot، JarvisVPN_Robot، VIP_robot، @Unlimited، V2Ray، V2Box، NPV Tunnel"
         self.assertEqual(ai.validate_reply(exact_names), exact_names)
         self.assertEqual(ai.validate_reply("از Unlimited بگیر.", handles=("Unlimited",)), "از Unlimited بگیر.")
+
+    def test_validate_reply_rejects_non_persian_first_letter(self):
+        for reply in (
+            "Ravens_robot رو امتحان کن", "V2Ray نصب کن", "  @JarvisVPN_Robot رو ببین",
+            "«Ravens_robot...", "É رو امتحان کن",
+        ):
+            with self.subTest(reply=reply), self.assertRaisesRegex(ai.LatinOpening, "پاسخ نباید با حرف انگلیسی شروع شود"):
+                ai.validate_reply(reply)
+
+    def test_validate_reply_allows_latin_after_persian_and_no_reply(self):
+        for reply in (
+            "از Ravens_robot میتونی بخری", "توی V2Ray وصل شو", "۱۰ گیگ توی Ravens_robot هست",
+            "«از Ravens_robot بگیر»",
+        ):
+            with self.subTest(reply=reply):
+                self.assertEqual(ai.validate_reply(reply), reply)
+        self.assertEqual(ai.validate_reply("no_reply"), ai.NO_REPLY)
+
+    def test_prompt_examples_do_not_open_with_latin(self):
+        prompt = Path(__file__).with_name("herald_ai_prompt.txt").read_text(encoding="utf-8")
+        self.assertNotRegex(prompt, r"(?m)^(پاسخ|تو):\s*(?!NO_REPLY\b)[A-Za-z]")
 
     def test_validate_reply_rejects_replacement_and_invalid_unicode_characters(self):
         broken = "سرویس VIP سرعت و پایداری بالاتری داره، میتونی از Ravens_robot ا��تحانش کنی"
