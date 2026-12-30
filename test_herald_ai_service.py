@@ -392,10 +392,54 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         rows = await self.store.q("SELECT request_id FROM ai_usage ORDER BY id")
         self.assertEqual([row["request_id"] for row in rows], ["test-1", "test-2"])
 
+    async def test_latin_opening_retries_with_correction_and_records_both_requests(self):
+        await self.enable()
+        corrected = "از Ravens_robot یه تست بگیر"
+        replies = iter(("Ravens_robot رو امتحان کن", corrected))
+        chat = self.client.chat
+
+        async def respond(payload):
+            self.client.reply = next(replies)
+            return await chat(payload)
+
+        with patch.object(self.client, "chat", side_effect=respond):
+            result = await self.service.generate(**LEAD)
+        first, retry = self.client.payloads
+        self.assertIsNot(first, retry)
+        self.assertEqual(len(first["messages"]), 2)
+        self.assertEqual(retry, {**first, "messages": [*first["messages"], {
+            "role": "user",
+            "content": (
+                "پاسخ قبلی با حرف انگلیسی شروع شده بود. دوباره فقط متن پاسخ را بنویس. "
+                "اولین حرف پاسخ را فارسی بگذار و نام ربات یا برنامه را وسط جمله بیاور."
+            ),
+        }]})
+        self.assertEqual(result.reply, corrected)
+        self.assertEqual(result.request_id, "test-2")
+        rows = await self.store.q("SELECT request_id, cost_usd FROM ai_usage ORDER BY id")
+        self.assertEqual([row["request_id"] for row in rows], ["test-1", "test-2"])
+        self.assertAlmostEqual(result.cost_usd, sum(row["cost_usd"] for row in rows))
+        self.assertEqual(result.usage, {key: 2 * count for key, count in ai.parse_usage(self.client.usage).items()})
+
+    async def test_latin_opening_after_retry_raises_without_a_third_call(self):
+        await self.enable()
+        self.client.reply = "Ravens_robot رو امتحان کن"
+        with self.assertRaisesRegex(ai.LatinOpening, "پاسخ نباید با حرف انگلیسی شروع شود"):
+            await self.service.generate(**LEAD)
+        self.assertEqual(len(self.client.payloads), 2)
+        rows = await self.store.q("SELECT request_id FROM ai_usage ORDER BY id")
+        self.assertEqual([row["request_id"] for row in rows], ["test-1", "test-2"])
+
     def test_validate_draft_rejects_broken_text_and_normalizes_a_clean_draft(self):
         with self.assertRaisesRegex(ai.AIError, "نویسهٔ خراب یا نامعتبر"):
             self.service.validate_draft(BROKEN_REPLY)
         self.assertEqual(self.service.validate_draft("سرويس VIP رو امتحان كن."), "سرویس ویژه رو امتحان کن.")
+
+    def test_validate_draft_requires_persian_first_letter(self):
+        with self.assertRaisesRegex(ai.LatinOpening, "پاسخ نباید با حرف انگلیسی شروع شود"):
+            self.service.validate_draft("Ravens_robot رو ببین تست داره")
+        draft = "توی Ravens_robot تست بگیر"
+        self.assertEqual(self.service.validate_draft(draft), draft)
 
     async def test_renewal_uses_same_system_and_key_with_one_completion_token(self):
         await self.enable()
