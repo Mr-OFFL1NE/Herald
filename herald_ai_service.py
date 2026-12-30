@@ -108,7 +108,7 @@ def _price_text(catalog, paid_bot):
     for (days, gb), amounts in sorted(prices.items()):
         tiers[days, "اقتصادی"].append((gb, min(amounts)))
         if len(amounts) > 1:
-            tiers[days, "VIP"].append((gb, max(amounts)))
+            tiers[days, "سرویس ویژه"].append((gb, max(amounts)))
 
     sections = []
     for (days, tier), entries in tiers.items():
@@ -136,13 +136,18 @@ def _price_text(catalog, paid_bot):
     return "\n\n".join([*sections, *limits, guidance])
 
 
-def render_system_prompt(raw: str, catalog: dict | None) -> str:
-    catalog = catalog if _valid_catalog(catalog) else None
-    fields = catalog if catalog is not None else {}
+def _catalog_handles(fields):
     handles = {}
     for original, field in _HANDLES.items():
         handle = fields.get(field)
         handles[original] = handle if isinstance(handle, str) and HANDLE.fullmatch(handle) else original
+    return handles
+
+
+def render_system_prompt(raw: str, catalog: dict | None) -> str:
+    catalog = catalog if _valid_catalog(catalog) else None
+    fields = catalog or {}
+    handles = _catalog_handles(fields)
     rendered = _HANDLE_PATTERN.sub(lambda match: handles[match[0]], raw)
 
     trial = fields.get("trial")
@@ -444,23 +449,38 @@ class Service:
                 max_output_tokens=self.max_output_tokens or (4096 if settings["thinking"] else 300),
             )
             api_key = await self.key()
-            response, usage, cost, elapsed, request_id = await self._request(
-                api_key, payload, version, purpose="reply", epoch=epoch, day=day,
-            )
-        reply, _ = ai.extract_reply(response)
-        reply = ai.validate_reply(reply, secrets=(api_key,), system_text=rendered)
+            handles = _catalog_handles(catalog or {}).values()
+            total_usage = ai.parse_usage(None)
+            total_cost = total_elapsed = 0.0
+            for attempt in range(2):
+                response, usage, cost, elapsed, request_id = await self._request(
+                    api_key, payload, version, purpose="reply", epoch=epoch, day=day,
+                )
+                for field, count in usage.items():
+                    total_usage[field] += count
+                total_cost += cost
+                total_elapsed += elapsed
+                reply, _ = ai.extract_reply(response)
+                try:
+                    reply = ai.validate_reply(reply, secrets=(api_key,), system_text=rendered, handles=handles)
+                except ai.InvalidReplyCharacters:
+                    if attempt:
+                        raise
+                else:
+                    break
         if reply != ai.NO_REPLY:
             allowed, volumes = price_allowlist(catalog)
             ai.check_price_claims(reply, allowed, volumes)
-        return GenerateResult(reply, reply == ai.NO_REPLY, model, version, usage, cost,
-                              usage["cache_read_tokens"] > 0, elapsed, request_id)
+        return GenerateResult(reply, reply == ai.NO_REPLY, model, version, total_usage, total_cost,
+                              total_usage["cache_read_tokens"] > 0, total_elapsed, request_id)
 
-    def validate_draft(self, body):
+    def validate_draft(self, body: str) -> str:
         """Re-check a stored draft against the current catalog before any send."""
-        if not body or not isinstance(body, str) or body.strip().casefold() == ai.NO_REPLY.casefold():
-            return
-        allowed, volumes = price_allowlist(self._catalog())
+        catalog = self._catalog()
+        body = ai.normalize_reply_text(body, handles=_catalog_handles(catalog or {}).values())
+        allowed, volumes = price_allowlist(catalog)
         ai.check_price_claims(body, allowed, volumes)
+        return body
 
     async def renew_due(self, now=None) -> list[str]:
         renewed = []

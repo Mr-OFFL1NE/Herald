@@ -35,7 +35,7 @@ def b64(text):
 
 
 class ConfigTests(unittest.TestCase):
-    NAMES = ("PROXY_SUBSCRIPTION_URL", "PROXY_SOURCE_INTERVAL", "PROXY_POOL_MIN")
+    NAMES = ("PROXY_SUBSCRIPTION_URL", "PROXY_SOURCE_INTERVAL", "PROXY_POOL_MIN", "PROXY_SHARE_MAX")
 
     def test_defaults(self):
         with patch.dict(os.environ):
@@ -43,11 +43,15 @@ class ConfigTests(unittest.TestCase):
                 os.environ.pop(name, None)
             cfg = h.Config()
         self.assertEqual((cfg.proxy_subscription_url, cfg.proxy_source_interval, cfg.proxy_pool_min), ("", 21600, 5))
+        self.assertEqual(cfg.proxy_share_max, 2)
 
     def test_values_of_the_environment(self):
-        with patch.dict(os.environ, dict(zip(self.NAMES, (f" {SUB} ", "7200", "2")))):
+        with patch.dict(os.environ, dict(zip(self.NAMES, (f" {SUB} ", "7200", "2", "3")))):
             cfg = h.Config()
         self.assertEqual((cfg.proxy_subscription_url, cfg.proxy_source_interval, cfg.proxy_pool_min), (SUB, 7200, 2))
+        self.assertEqual(cfg.proxy_share_max, 3)
+        with patch.dict(os.environ, {"PROXY_SHARE_MAX": "0"}):
+            self.assertEqual(h.Config().proxy_share_max, 1)
 
 
 class ParseTests(unittest.TestCase):
@@ -271,7 +275,24 @@ class BannedProxyTests(ProxyCase):
         await self.start()
         self.assertEqual(self.route(), 1002)
         await self.store.ban_proxy(key(1001), time.time() - 1)
-        self.assertEqual(await self.free(), [1001])
+        self.assertEqual(await self.free(), [1001, 1002])
+
+    async def test_free_listing_counts_assignments_and_pending_reservations(self):
+        self.pool(1001, 1002)
+        await self.store.assign_account_proxy(self.aid, key(1001))
+        self.assertEqual(await self.free(), [1001, 1002])
+        first = await self.mgr._reserve_proxy()
+        self.assertEqual(first.port, 1001)
+        self.assertEqual(await self.free(), [1002])
+        second = await self.mgr._reserve_proxy()
+        third = await self.mgr._reserve_proxy()
+        self.assertEqual((second.port, third.port), (1002, 1002))
+        self.assertEqual(await self.free(), [])
+        self.mgr._unreserve(second)
+        self.assertEqual(await self.free(), [1002])
+        self.mgr._unreserve(first)
+        self.mgr._unreserve(third)
+        self.assertEqual(await self.free(), [1001, 1002])
 
     async def test_an_unbanned_proxy_is_free_again(self):
         self.pool(1001)
@@ -326,11 +347,12 @@ class SourceLoopTests(ProxyCase):
         self.assertEqual(await self.fetches_after(1), 1)
 
     async def test_assigned_and_reserved_proxies_do_not_count(self):
+        self.cfg.proxy_share_max = 1
         self.pool(*range(1001, 1007))
         await self.fetches_after(0)
         await self.store.assign_account_proxy(self.aid, key(1001))
         self.assertEqual(await self.fetches_after(h.PROXY_SOURCE_RETRY), 0)
-        self.mgr._proxy_reserved.add(key(1002))
+        self.mgr._proxy_reserved[key(1002)] = 1
         self.assertEqual(await self.fetches_after(0), 1)
 
     async def test_an_empty_answer_kills_nothing_and_is_retried_soon(self):
@@ -444,6 +466,7 @@ class JarvisAndRefillTests(ProxyCase):
         return result, [c.args[1].partition("@")[2][0] for c in applied.call_args_list]
 
     async def test_failed_configs_are_put_aside_so_the_next_ones_get_a_turn(self):
+        self.cfg.proxy_share_max = 1
         self.pool(1001)
         await self.start()
         second = await self.account("two", 20)

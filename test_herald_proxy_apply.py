@@ -67,6 +67,7 @@ class LockTests(ApplyCase):
         return True
 
     async def test_two_switches_at_once_queue(self):
+        self.cfg.proxy_share_max = 1
         second = await self.account("two", 20)
         await self.start(second)
         await self.configs("a", "b", "c")
@@ -120,6 +121,7 @@ class BreakerTests(ApplyCase):
 class GraceTests(ApplyCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        self.cfg.proxy_share_max = 1
         self.second = await self.account("two", 20)
         await self.start(self.second)
         await self.configs("a")
@@ -169,6 +171,7 @@ class HostOutageTests(ApplyCase):
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        self.cfg.proxy_share_max = 1
         self.second = await self.account("two", 20)
         await self.start(self.second)
         exit_ip = patch.object(h, "proxy_exit_ip", self.exit_ip)
@@ -318,6 +321,7 @@ class RejectedCandidateTests(ApplyCase):
         self.assertTrue(self.mgr.poster(self.aid).advertise_guard())
 
     async def test_an_unchanged_ip_stays_in_the_collision_check(self):
+        self.cfg.proxy_share_max = 1
         second = await self.account("two", 20)
         with self.exit_ips(self.OLD, self.OLD):
             self.assertFalse(await self.mgr._failover_to_next_proxy(self.aid, key(1001), self.OLD))
@@ -329,6 +333,7 @@ class RejectedCandidateTests(ApplyCase):
                     self.assertFalse(await self.mgr.check_account_proxy(self.aid))
 
     async def test_an_ip_of_another_account_stays_with_its_first_owner(self):
+        self.cfg.proxy_share_max = 1
         second = await self.account("two", 20)
         await self.store.set_proxy_info(second, ip="203.0.113.9")
         with self.exit_ips("203.0.113.9"):

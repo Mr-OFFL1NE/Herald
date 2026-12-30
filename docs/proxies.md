@@ -1,7 +1,8 @@
-# One proxy per account
+# Account proxies
 
-Each account connects to Telegram through its own SOCKS5 proxy. The control
-bot (the panel) always connects directly.
+Each account connects to Telegram through its assigned SOCKS5 proxy. By default,
+up to two accounts can share a proxy or exit IP. The control bot (the panel)
+always connects directly.
 
 The pool is a JSON list of `socks5://user:password@host:port` strings in
 `proxies.json` next to the database. Keep it at mode `0600` and out of git.
@@ -15,6 +16,7 @@ sent to Telegram as a backup, so user names and passwords stay in the pool file.
 | --- | --- | --- |
 | `PROXY_ENABLED` | `1` | `0` connects every account directly and lifts the ad rules below |
 | `PROXY_POOL_FILE` | `proxies.json` beside `DB_PATH` | the pool |
+| `PROXY_SHARE_MAX` | `2` | maximum accounts per proxy or exit IP, with a minimum of `1` |
 | `PROXY_HEALTH_INTERVAL` | `300` | seconds between checks |
 | `PROXY_FAIL_THRESHOLD` | `3` | failures in a row before the proxy is banned and replaced |
 | `PROXY_BAN_HOURS` | `24` | hours a failed proxy or subscription config is not used |
@@ -48,11 +50,13 @@ The configs contain credentials, so the backup sent to Telegram leaves them out.
 `proxy_port_configs` (the config on each port) and `proxy_config_bans` hold only
 SHA-256 hashes of the links.
 
-A proxy in `proxy_bans` does not count as free until `banned_until`.
+A proxy counts as free while its assignments to non-removed accounts and its
+pending reservations total fewer than `PROXY_SHARE_MAX`. A ban excludes it
+until `banned_until`.
 
 ## When an account may advertise
 
-- It is connected through its own proxy and the proxy is healthy: yes.
+- It is connected through its assigned proxy and the proxy is healthy: yes.
 - It has no proxy, or the pool is missing or empty: no.
 - Its proxy failed and it is on the temporary direct connection: yes, with half
   of the daily ads, until `PROXY_DIRECT_MAX`.
@@ -63,18 +67,18 @@ An account receives a working free proxy when it connects.
 
 ## When a proxy fails
 
-A check fails when Telegram cannot be reached through the proxy, or when another
-account already has the same exit IP. The first owner keeps the address. An
-unknown exit IP is no failure; three services are asked for it. A missing or
-broken pool file gives no result and changes nothing.
+A check fails when Telegram cannot be reached through the proxy, or when
+`PROXY_SHARE_MAX` other accounts already have the same exit IP. Up to that many
+accounts can keep the address. An unknown exit IP is allowed after checking
+three services. A missing or broken pool file gives no result.
 
 At `PROXY_FAIL_THRESHOLD` the proxy is banned, and Herald tries in this order:
 
 1. up to three subscription configs on the port of the account. A config whose
-   exit IP is unknown, unchanged or taken is put in `proxy_config_bans`;
+   exit IP is unchanged or at capacity is put in `proxy_config_bans`;
 2. up to three free proxies. One that cannot connect the account, or has an
-   unchanged or taken exit IP, is banned. One with an unknown exit IP is passed
-   over without a ban;
+   unchanged or full exit IP, is banned. A working proxy with an unknown exit IP
+   can be kept;
 3. both again after reading the subscription, when it is due;
 4. a temporary direct connection, with half of the daily ads and only for
    `PROXY_DIRECT_MAX`.
